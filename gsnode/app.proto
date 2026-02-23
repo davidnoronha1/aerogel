@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+message gs_info {
+    string version = 1;
+}
+
+message gs_capability {
+    string name = 1;
+    string features = 3;
+    map<string, string> fields = 2;
+}
+
+message gs_pad_info {
+    string name = 1;
+    string presence = 2;
+    string direction = 3;
+    repeated gs_capability caps = 4;
+}
+
+message gs_element_info {
+    string longname = 1;
+    string name = 6;
+    string class = 2;
+    string icon_name = 3;
+    string description = 4;
+    string documentation_uri = 5;
+    repeated gs_pad_info input_pads = 7;
+    repeated gs_pad_info output_pads = 8;
+    repeated gs_option_info options = 9;
+}
+
+message gs_option_info {
+    string name = 1;
+    string nick = 2;
+    string blurb = 3;
+    string type_name = 4;
+    string default_value = 5;
+    repeated string enum_values = 6;
+    sint64 int_min = 7;
+    sint64 int_max = 8;
+    double double_min = 9;
+    double double_max = 10;
+}
+
+message gs_elements_info {
+    repeated gs_element_info elements = 1;
+}

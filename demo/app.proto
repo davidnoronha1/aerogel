@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+message hello_input {
+    string name = 1;
+}
+
+message hello_output {
+    int32 result = 1;
+}

@@ -15,6 +15,7 @@ namespace Aerogel
             {
                 #region Big freaking list of mime types
                 case "323": return "text/h323";
+                case "svg": return "image/svg+xml";
                 case "3g2": return "video/3gpp2";
                 case "3gp": return "video/3gpp";
                 case "3gp2": return "video/3gpp2";

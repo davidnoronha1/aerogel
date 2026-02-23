@@ -1,0 +1,9 @@
+{
+	"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97",
+	"performInstallOnFirstRun": true,
+	"port": 5183,
+	"installer": {
+		"port": 5183,
+		"appDirectory": "installer"
+	}
+}

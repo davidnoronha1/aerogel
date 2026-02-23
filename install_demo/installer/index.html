@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width,initial-scale=1" />
+	<title>Install PWA</title>
+	<link rel="manifest" href="/manifest.json" />
+	<style>
+		body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; background:#f6f8fa; }
+		.card { text-align:center; padding:2rem; background:#fff; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,.08); width:320px; }
+		#install-btn { display:none; margin-top:1rem; padding:.6rem 1.1rem; border:0; background:#0366d6; color:#fff; border-radius:8px; font-size:1rem; cursor:pointer; }
+		#install-btn[disabled]{ opacity:.6; cursor:default;}
+		small { color:#6b7280; display:block; margin-top:.6rem; }
+	</style>
+</head>
+<body>
+	<div class="card">
+		<h1>Install this app</h1>
+		<p>Make the experience like a native app by installing it on your device.</p>
+		<button id="install-btn" aria-hidden="true">Install</button>
+		<small id="status">Waiting for install availability…</small>
+	</div>
+
+	<script>
+		let deferredPrompt = null;
+		const installBtn = document.getElementById('install-btn');
+		const status = document.getElementById('status');
+
+		// Show the install button when the browser triggers beforeinstallprompt
+		window.addEventListener('beforeinstallprompt', (e) => {
+			e.preventDefault(); // prevent the automatic prompt
+			deferredPrompt = e;
+			installBtn.style.display = 'inline-block';
+			installBtn.setAttribute('aria-hidden', 'false');
+			status.textContent = 'Ready to install';
+		});
+
+		// Handle the user clicking the install button
+		installBtn.addEventListener('click', async () => {
+			if (!deferredPrompt) return;
+			installBtn.disabled = true;
+			deferredPrompt.prompt();
+			const choiceResult = await deferredPrompt.userChoice;
+			if (choiceResult.outcome === 'accepted') {
+				status.textContent = 'Installation accepted';
+			} else {
+				status.textContent = 'Installation dismissed';
+			}
+			deferredPrompt = null;
+			installBtn.style.display = 'none';
+			installBtn.disabled = false;
+		});
+
+		// App installed (native event)
+		window.addEventListener('appinstalled', () => {
+			status.textContent = 'App installed';
+			installBtn.style.display = 'none';
+		});
+
+		// // Optional: register a service worker if you have one (required for many PWA features)
+		// if ('serviceWorker' in navigator) {
+		// 	navigator.serviceWorker.register('/sw.js').catch(() => {
+		// 		// ignore registration errors in demo
+		// 	});
+		// }
+
+		// // iOS note: show manual install instructions if desired (iOS doesn't fire beforeinstallprompt)
+		// if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !window.matchMedia('(display-mode: standalone)').matches) {
+		// 	status.textContent = 'On iOS, use the Share menu → "Add to Home Screen" to install.';
+		// }
+	</script>
+</body>
+</html>

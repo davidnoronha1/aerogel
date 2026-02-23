@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>
+<body>
+    <button>Test Bridge</button>
+    <button id="protobuf_test">Protobuf Test</button>
+    <button id="xcallTest">XCall Test</button>
+    <button id="fcallTest">FCall Test</button>
+    <script src="js_dist/pb_example.js"></script>
+    <script>
+        const button = document.querySelector("button");
+        button.addEventListener("click", () => {
+            window["🦆"].send({ hello: "GAY" })
+            // window["🦆"].callFn("testFunction", { test: 123 });
+        });
+
+        const xcallButton = document.getElementById("xcallTest");
+        xcallButton.addEventListener("click", () => {
+            window["🦆"].xcallFn("test_packing", { value: 42, name: "JACK", is_active: true, child: {age: 10, parent: { first_name: "JAJJA", last_name: "ABAB"} }, numbers: [10, 20, 30, 42]  });
+        });
+
+        const fcallBtn = document.getElementById("fcallTest");
+        fcallBtn.addEventListener("click", () => {
+            window["🦆"].fcallFn("test_unpacking", { name: "JAJAJOJSO" });
+        });
+    </script>
+</body>
+</html>

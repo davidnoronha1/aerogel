@@ -1,5 +1,7 @@
 ﻿using System.CommandLine;
 using System.CommandLine.Invocation;
+using System.Reflection.Metadata;
+using ChromeProtocol.Domains;
 using Microsoft.Extensions.Logging;
 
 namespace Aerogel
@@ -11,6 +13,51 @@ namespace Aerogel
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
+
+        public static async Task Microapp(ILogger _logger, Configuration config)
+        {
+            var tasks = new List<Task>();
+            var appId = config.GetNullable<string>("appId");
+            var fileServer = config.Get("fileServer", true);
+            var port = config.Get("port", 8080);
+            var appDirectory = config.GetNullable<string>("appDirectory");
+            var launchBrowser = config.Get("launchBrowser", true);
+            var loadLibrary = config.GetNullable<IEnumerable<string>>("loadLibrary");
+
+            if (fileServer)
+            {
+                var server = new FileServer(
+                baseDirectory: appDirectory != null ? new DirectoryInfo(appDirectory).FullName : "./www",
+                prefix: $"http://localhost:{port}/",
+                logger: _logger);
+                tasks.Add(server.StartAsync());
+            }
+
+            if (loadLibrary == null || loadLibrary.Count() == 0)
+            {
+                _logger.LogWarning("No native specified to load, only launching browser.");
+            }
+
+            var nativeCapabilities = loadLibrary != null && loadLibrary.Count() > 0 ? new NativeCapability(new FileInfo(loadLibrary.First()), _logger) : null;
+
+
+            if (launchBrowser == true)
+            {
+                var debuggingPort = new Random().Next(10_000, 60_000); // Random port for remote debugging
+                var dataDir = appId != null ? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + $"/aerogel/{appId}" : Path.GetTempPath() + "/aerogel";
+                _logger.LogInformation("Storing browser data in {DataDir} for app with id: {AppId}", dataDir, appId);
+                var browser = new BrowserConn(
+                    logger: _logger,
+                    remoteDebuggingPort: debuggingPort, // Example offset for remote debugging
+                    userDataDir: dataDir,
+                    nativeCapabilities: nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
+                tasks.Add(browser.LaunchWithDebugging($"http://localhost:{port}/"));
+            }
+
+            await Task.WhenAll(tasks);
+            nativeCapabilities?.Dispose();
+        }
+
         public async Task<int> AMain(string[] args)
         {
 
@@ -19,79 +66,36 @@ namespace Aerogel
                 Description = "Aerogel Development Environment",
             };
 
-            var portOption = new Option<int>(
-                name: "--port",
-                description: "Port to run the builtin file server on",
-                getDefaultValue: () => new Random().Next(2000, 8001));
-            command.AddOption(portOption);
-
-            var noServerOption = new Option<bool>(
-                name: "--no-server",
-                description: "Do not start the builtin file server");
-            command.AddOption(noServerOption);
-
-            var launchBrowserOption = new Option<bool>(
-                name: "--launch-browser",
-                description: "Launch the default web browser to the server URL",
-                getDefaultValue: () => true);
-            command.AddOption(launchBrowserOption);
-
-            var appDirectoryOption = new Option<DirectoryInfo>(
-               name: "--app-directory",
-               description: "Directory of the web application to serve",
-               getDefaultValue: () => new DirectoryInfo("./www"));
-            command.AddOption(appDirectoryOption);
-
-            var loadLibraryOption = new Option<List<FileInfo>>(
-                name: "--load-library",
-                description: "Load a specific library (e.g., 'aerogel')"
-            )
+            var configOption = new Option<FileInfo>("--config")
             {
-                AllowMultipleArgumentsPerToken = true
+                Description = "Path to configuration file",
+                Required = true
             };
-            command.AddOption(loadLibraryOption);
+            command.Options.Add(configOption);
 
 
-
-            command.SetHandler(async (port, noServer, launchBrowser, loadLibrary, appDirectory) =>
+            command.SetAction(async (parseResult) =>
             {
-                var tasks = new List<Task>();
-
-
-                if (!noServer)
+                var configFile = parseResult.GetValue(configOption);
+                if (null == configFile)
                 {
-                    var server = new FileServer(
-                    baseDirectory: appDirectory?.FullName ?? "./www",
-                    prefix: $"http://localhost:{port}/",
-                    logger: _logger);
-                    tasks.Add(server.StartAsync());
+                    throw new ArgumentException("Config file not given.");
                 }
-
-                if (loadLibrary == null || loadLibrary.Count == 0)
+                _logger.LogInformation("Loading configuration from {ConfigFile}", configFile.FullName);
+                var config = Configuration.FromFile(configFile);
+                if (config.Get("performInstallOnFirstRun", false))
                 {
-                    _logger.LogWarning("No native specified to load, only launching browser.");
+                    var install = new Installer(_logger, config);
+                    await install.PerformInstallation();
                 }
-
-                var nativeCapabilities = loadLibrary != null && loadLibrary.Count > 0 ? new NativeCapability(loadLibrary.First(), _logger) : null;
-
-
-                if (launchBrowser == true)
+                else
                 {
-                    var debuggingPort = new Random().Next(10_000, 60_000); // Random port for remote debugging
-                    var dataDir = Path.Join(System.IO.Path.GetTempPath(), "aerogel"); // Use system temp path for user data dir
-                    var browser = new BrowserConn(
-                        logger: _logger,
-                        remoteDebuggingPort: debuggingPort, // Example offset for remote debugging
-                        userDataDir: dataDir,
-                        nativeCapabilities: nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
-                    tasks.Add(browser.LaunchWithDebugging($"http://localhost:{port}/"));
+                    await Microapp(_logger,config);
                 }
+            });
 
-                await Task.WhenAll(tasks);
-                nativeCapabilities?.Dispose();
-            }, portOption, noServerOption, launchBrowserOption, loadLibraryOption, appDirectoryOption);
-
-            return await command.InvokeAsync(args);
+            ParseResult result = command.Parse(args);
+            return await result.InvokeAsync();
         }
 
         public static async Task<int> Main(string[] args)

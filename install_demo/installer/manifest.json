@@ -1,0 +1,16 @@
+{
+	"name": "Aerogel Demo",
+	"short_name": "Aerogel",
+	"description": "Demo Progressive Web App for Aerogel installer",
+	"start_url": "http://localhost:5183/",
+	"scope": "http://localhost:5183/",
+	"display": "standalone",
+	"orientation": "portrait",
+	"background_color": "#ffffff",
+	"theme_color": "#0d6efd",
+	"dir": "ltr",
+	"lang": "en-US",
+	"icons": [
+		{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+	]
+}

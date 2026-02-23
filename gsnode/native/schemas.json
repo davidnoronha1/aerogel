@@ -1,0 +1,147 @@
+{
+  "nested": {
+    "gs_info": {
+      "fields": {
+        "version": {
+          "type": "string",
+          "id": 1
+        }
+      }
+    },
+    "gs_capability": {
+      "fields": {
+        "name": {
+          "type": "string",
+          "id": 1
+        },
+        "features": {
+          "type": "string",
+          "id": 3
+        },
+        "fields": {
+          "keyType": "string",
+          "type": "string",
+          "id": 2
+        }
+      }
+    },
+    "gs_pad_info": {
+      "fields": {
+        "name": {
+          "type": "string",
+          "id": 1
+        },
+        "presence": {
+          "type": "string",
+          "id": 2
+        },
+        "direction": {
+          "type": "string",
+          "id": 3
+        },
+        "caps": {
+          "rule": "repeated",
+          "type": "gs_capability",
+          "id": 4
+        }
+      }
+    },
+    "gs_element_info": {
+      "fields": {
+        "longname": {
+          "type": "string",
+          "id": 1
+        },
+        "name": {
+          "type": "string",
+          "id": 6
+        },
+        "class": {
+          "type": "string",
+          "id": 2
+        },
+        "iconName": {
+          "type": "string",
+          "id": 3
+        },
+        "description": {
+          "type": "string",
+          "id": 4
+        },
+        "documentationUri": {
+          "type": "string",
+          "id": 5
+        },
+        "inputPads": {
+          "rule": "repeated",
+          "type": "gs_pad_info",
+          "id": 7
+        },
+        "outputPads": {
+          "rule": "repeated",
+          "type": "gs_pad_info",
+          "id": 8
+        },
+        "options": {
+          "rule": "repeated",
+          "type": "gs_option_info",
+          "id": 9
+        }
+      }
+    },
+    "gs_option_info": {
+      "fields": {
+        "name": {
+          "type": "string",
+          "id": 1
+        },
+        "nick": {
+          "type": "string",
+          "id": 2
+        },
+        "blurb": {
+          "type": "string",
+          "id": 3
+        },
+        "typeName": {
+          "type": "string",
+          "id": 4
+        },
+        "defaultValue": {
+          "type": "string",
+          "id": 5
+        },
+        "enumValues": {
+          "rule": "repeated",
+          "type": "string",
+          "id": 6
+        },
+        "intMin": {
+          "type": "sint64",
+          "id": 7
+        },
+        "intMax": {
+          "type": "sint64",
+          "id": 8
+        },
+        "doubleMin": {
+          "type": "double",
+          "id": 9
+        },
+        "doubleMax": {
+          "type": "double",
+          "id": 10
+        }
+      }
+    },
+    "gs_elements_info": {
+      "fields": {
+        "elements": {
+          "rule": "repeated",
+          "type": "gs_element_info",
+          "id": 1
+        }
+      }
+    }
+  }
+}

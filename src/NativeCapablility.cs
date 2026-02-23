@@ -269,9 +269,19 @@ namespace Aerogel
         public void Dispose()
         {
 
+            FreePtrDelegate freePtrFn;
+            if (!NativeLibrary.TryGetExport(_dllHandle, "__aerogel_free_ptr", out IntPtr freePtr))
+			{
+                _logger.LogDebug("No export for __aerogel_free_ptr -> Skipping cleanup");
+                return;
+			} else
+			{
+                freePtrFn = Marshal.GetDelegateForFunctionPointer<FreePtrDelegate>(freePtr);
+			}
+
             try
             {
-                var freePtrFn = Marshal.GetDelegateForFunctionPointer<FreePtrDelegate>(NativeLibrary.GetExport(_dllHandle, "__aerogel_free_ptr"));
+                // var freePtrFn = Marshal.GetDelegateForFunctionPointer<FreePtrDelegate>(NativeLibrary.GetExport(_dllHandle, "__aerogel_free_ptr"));
 
                 foreach (var ptr in _danglingNativePtrs)
                 {

@@ -1,0 +1,6 @@
+{
+	"loadLibrary": [ "./native/libnative.so" ],
+	"port": 5173,
+	"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97",
+	"fileServer": false
+}

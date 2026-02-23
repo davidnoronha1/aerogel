@@ -1,0 +1,7 @@
+bin
+gsnode/js_dist
+demo/js_dist
+*.so
+builddir
+node_modules
+obj
