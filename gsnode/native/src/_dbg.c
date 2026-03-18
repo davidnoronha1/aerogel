@@ -2,6 +2,7 @@
 #include <stdio.h>
 #define AEROGEL_BEGIN_EXPORT
 #define AEROGEL_EXPORTA(a,b,c)
+#define AEROGEL_EXPORT(a,b,c,d)
 #define AEROGEL_END_EXPORT
 #include "exported.h"
 #include <glib.h>

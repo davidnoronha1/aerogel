@@ -142,6 +142,30 @@
           "id": 1
         }
       }
+    },
+    "gs_run_pipeline_request": {
+      "fields": {
+        "pipeline": {
+          "type": "string",
+          "id": 1
+        }
+      }
+    },
+    "gs_pipeline_output": {
+      "fields": {
+        "output": {
+          "type": "string",
+          "id": 1
+        },
+        "exitCode": {
+          "type": "int32",
+          "id": 2
+        },
+        "error": {
+          "type": "string",
+          "id": 3
+        }
+      }
     }
   }
 }

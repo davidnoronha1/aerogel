@@ -1,11 +1,7 @@
-using System;
-using System.IO;
+
 using System.Net;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using System.Web;
 
 namespace Aerogel
 {
@@ -47,7 +43,7 @@ namespace Aerogel
 
         private async Task HandleRequestAsync(HttpListenerContext context)
         {
-            string? rawUrl = HttpUtility.UrlDecode(context.Request.RawUrl?.TrimStart('/'));
+            string? rawUrl = Uri.UnescapeDataString(context.Request.RawUrl?.TrimStart('/') ?? "");
             if (string.IsNullOrEmpty(rawUrl) || rawUrl == "/")
             {
                 rawUrl = "index.html"; // Default to index.html

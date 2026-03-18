@@ -1,60 +1,130 @@
-import { createRoot } from "react-dom/client";
-import { NodeEditor, type GetSchemes, ClassicPreset } from "rete";
-import { AreaPlugin, AreaExtensions } from "rete-area-plugin";
-import {
-  ConnectionPlugin,
-  Presets as ConnectionPresets,
-} from "rete-connection-plugin";
-import { ReactPlugin, Presets, type ReactArea2D } from "rete-react-plugin";
+import { type Edge, type Node, type XYPosition } from "@xyflow/react";
+import { type gs_element_info as GsElementInfo } from "../proto/types";
+export type NodeProperty = {
+  key: string;
+  value: string;
+};
 
-type Schemes = GetSchemes<
-  ClassicPreset.Node,
-  ClassicPreset.Connection<ClassicPreset.Node, ClassicPreset.Node>
->;
-type AreaExtra = ReactArea2D<Schemes>;
+export type FlowNodeData = {
+  elementInfo: GsElementInfo;
+  properties: NodeProperty[];
+};
 
-export async function createEditor(container: HTMLElement) {
-  const socket = new ClassicPreset.Socket("socket");
+export type FlowNode = Node<FlowNodeData, "gstreamer">;
 
-  const editor = new NodeEditor<Schemes>();
-  const area = new AreaPlugin<Schemes, AreaExtra>(container);
-  const connection = new ConnectionPlugin<Schemes, AreaExtra>();
-  const render = new ReactPlugin<Schemes, AreaExtra>({ createRoot });
+export interface EditorContext {
+  addGsNode: (element: GsElementInfo) => void;
+  generatePipeline: () => string;
+  clear: () => void;
+}
 
-  AreaExtensions.selectableNodes(area, AreaExtensions.selector(), {
-    accumulating: AreaExtensions.accumulateOnCtrl(),
-  });
-
-  render.addPreset(Presets.classic.setup());
-
-  connection.addPreset(ConnectionPresets.classic.setup());
-
-  editor.use(area);
-  area.use(connection);
-  area.use(render);
-
-  AreaExtensions.simpleNodesOrder(area);
-
-  const a = new ClassicPreset.Node("A");
-  a.addControl("a", new ClassicPreset.InputControl("text", { initial: "a" }));
-  a.addOutput("a", new ClassicPreset.Output(socket));
-  await editor.addNode(a);
-
-  const b = new ClassicPreset.Node("B");
-  b.addControl("b", new ClassicPreset.InputControl("text", { initial: "b" }));
-  b.addInput("b", new ClassicPreset.Input(socket));
-  await editor.addNode(b);
-
-  await editor.addConnection(new ClassicPreset.Connection(a, "a", b, "b"));
-
-  await area.translate(a.id, { x: 0, y: 0 });
-  await area.translate(b.id, { x: 270, y: 0 });
-
-  setTimeout(() => {
-    // wait until nodes rendered because they dont have predefined width and height
-    AreaExtensions.zoomAt(area, editor.getNodes());
-  }, 10);
+export function createFlowNode(element: GsElementInfo, position: XYPosition): FlowNode {
   return {
-    destroy: () => area.destroy(),
+    id: crypto.randomUUID(),
+    type: "gstreamer",
+    position,
+    data: {
+      elementInfo: element,
+      properties: [],
+    },
   };
+}
+
+function getElementString(node: FlowNode, nameOverride?: string): string {
+  let elementStr = node.data.elementInfo.name || "";
+
+  if (nameOverride) {
+    elementStr += ` name=${nameOverride}`;
+  }
+
+  if (node.data.properties.length > 0) {
+    const propStrings = node.data.properties.map((property: NodeProperty) => `${property.key}=${property.value}`);
+    elementStr += ` ${propStrings.join(" ")}`;
+  }
+
+  return elementStr;
+}
+
+function sortNodes(nodes: FlowNode[]): FlowNode[] {
+  return [...nodes].sort((a, b) => {
+    if (a.position.x !== b.position.x) {
+      return a.position.x - b.position.x;
+    }
+
+    return a.position.y - b.position.y;
+  });
+}
+
+export function buildPipeline(nodes: FlowNode[], edges: Edge[]): string {
+  if (nodes.length === 0) {
+    return "";
+  }
+
+  const orderedNodes = sortNodes(nodes);
+  const nodeMap = new Map(orderedNodes.map((node) => [node.id, node]));
+
+  const buildBranch = (startNode: FlowNode, visited: Set<string>): string => {
+    const branch: string[] = [];
+    let currentNode: FlowNode | undefined = startNode;
+
+    while (currentNode && !visited.has(currentNode.id)) {
+      const currentNodeId = currentNode.id;
+      visited.add(currentNodeId);
+
+      const outConnections = edges.filter((edge) => edge.source === currentNodeId);
+      const isTee = currentNode.data.elementInfo.name === "tee";
+
+      if (isTee && outConnections.length > 1) {
+        const teeName = `t${currentNode.id.replace(/-/g, "")}`;
+        branch.push(getElementString(currentNode, teeName));
+
+        const branches: string[] = [];
+
+        for (const connection of outConnections) {
+          const nextNode = nodeMap.get(connection.target);
+
+          if (!nextNode) {
+            continue;
+          }
+
+          const padName = connection.sourceHandle || "src_0";
+          const subbranch = buildBranch(nextNode, new Set(visited));
+
+          if (subbranch) {
+            branches.push(`${teeName}.${padName} ! queue ! ${subbranch}`);
+          }
+        }
+
+        return `${branch.join(" ! ")} ${branches.join(" ")}`.trim();
+      }
+
+      branch.push(getElementString(currentNode));
+
+      if (outConnections.length === 0) {
+        break;
+      }
+
+      const [nextConnection] = outConnections.sort((a, b) => {
+        const aIndex = orderedNodes.findIndex((node) => node.id === a.target);
+        const bIndex = orderedNodes.findIndex((node) => node.id === b.target);
+        return aIndex - bIndex;
+      });
+
+      currentNode = nodeMap.get(nextConnection.target);
+    }
+
+    return branch.join(" ! ");
+  };
+
+  const sourceNodes = orderedNodes.filter((node) => !edges.some((edge) => edge.target === node.id));
+
+  if (sourceNodes.length === 0) {
+    return "Error: No source node found.";
+  }
+
+  if (sourceNodes.length > 1) {
+    console.warn("Multiple source nodes found, using the left-most one.");
+  }
+
+  return buildBranch(sourceNodes[0], new Set<string>());
 }

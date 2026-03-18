@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Aerogel
 {
@@ -50,6 +51,19 @@ namespace Aerogel
                 throw new KeyNotFoundException($"Config path '{path}' not found");
 
             return ConvertElement<T>(element, path);
+        }
+
+        public List<T>? GetList<T>(string path)
+        {
+            if (!TryResolvePath(path, out var elements))
+                return null;
+
+            var arr = new List<T>();
+            foreach (var element in elements.EnumerateArray())
+            {
+                arr.Add(ConvertElement<T>(element));
+            }
+            return arr;
         }
 
         // ---------------- DEFAULT VALUE ----------------
@@ -118,7 +132,7 @@ namespace Aerogel
             return true;
         }
 
-        private static T ConvertElement<T>(JsonElement element, string path)
+        private static T ConvertElement<T>(JsonElement element, string path = "")
         {
             try
             {
@@ -137,7 +151,7 @@ namespace Aerogel
                 if (typeof(T) == typeof(bool))
                     return (T)(object)element.GetBoolean();
 
-                return element.Deserialize<T>()!;
+                throw new NotSupportedException($"Type '{typeof(T).Name}' is not supported");
             }
             catch (Exception e)
             {

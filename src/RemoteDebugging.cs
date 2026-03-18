@@ -12,6 +12,12 @@ namespace Aerogel
     {
         static public readonly HttpClient _httpClient = new HttpClient();
     }
+
+    [JsonSerializable(typeof(ConnInfo))]
+    internal partial class ConnInfoContext : JsonSerializerContext
+    {
+    }
+
     public class ConnInfo
     {
         public required string Browser { get; set; }
@@ -45,7 +51,7 @@ namespace Aerogel
             using HttpResponseMessage response = await Util._httpClient.GetAsync(url);
             response.EnsureSuccessStatusCode();
             var json = await response.Content.ReadAsStringAsync();
-            _connInfo = JsonSerializer.Deserialize<ConnInfo>(json) ?? throw new Exception("Failed to deserialize connection info");
+            _connInfo = JsonSerializer.Deserialize(json, ConnInfoContext.Default.ConnInfo) ?? throw new Exception("Failed to deserialize connection info");
         }
 
         public async Task SetupRemoteDebugging()

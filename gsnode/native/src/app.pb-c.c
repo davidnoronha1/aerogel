@@ -283,6 +283,96 @@ void   gs_elements_info__free_unpacked
   assert(message->base.descriptor == &gs_elements_info__descriptor);
   protobuf_c_message_free_unpacked ((ProtobufCMessage*)message, allocator);
 }
+void   gs_run_pipeline_request__init
+                     (GsRunPipelineRequest         *message)
+{
+  static const GsRunPipelineRequest init_value = GS_RUN_PIPELINE_REQUEST__INIT;
+  *message = init_value;
+}
+size_t gs_run_pipeline_request__get_packed_size
+                     (const GsRunPipelineRequest *message)
+{
+  assert(message->base.descriptor == &gs_run_pipeline_request__descriptor);
+  return protobuf_c_message_get_packed_size ((const ProtobufCMessage*)(message));
+}
+size_t gs_run_pipeline_request__pack
+                     (const GsRunPipelineRequest *message,
+                      uint8_t       *out)
+{
+  assert(message->base.descriptor == &gs_run_pipeline_request__descriptor);
+  return protobuf_c_message_pack ((const ProtobufCMessage*)message, out);
+}
+size_t gs_run_pipeline_request__pack_to_buffer
+                     (const GsRunPipelineRequest *message,
+                      ProtobufCBuffer *buffer)
+{
+  assert(message->base.descriptor == &gs_run_pipeline_request__descriptor);
+  return protobuf_c_message_pack_to_buffer ((const ProtobufCMessage*)message, buffer);
+}
+GsRunPipelineRequest *
+       gs_run_pipeline_request__unpack
+                     (ProtobufCAllocator  *allocator,
+                      size_t               len,
+                      const uint8_t       *data)
+{
+  return (GsRunPipelineRequest *)
+     protobuf_c_message_unpack (&gs_run_pipeline_request__descriptor,
+                                allocator, len, data);
+}
+void   gs_run_pipeline_request__free_unpacked
+                     (GsRunPipelineRequest *message,
+                      ProtobufCAllocator *allocator)
+{
+  if(!message)
+    return;
+  assert(message->base.descriptor == &gs_run_pipeline_request__descriptor);
+  protobuf_c_message_free_unpacked ((ProtobufCMessage*)message, allocator);
+}
+void   gs_pipeline_output__init
+                     (GsPipelineOutput         *message)
+{
+  static const GsPipelineOutput init_value = GS_PIPELINE_OUTPUT__INIT;
+  *message = init_value;
+}
+size_t gs_pipeline_output__get_packed_size
+                     (const GsPipelineOutput *message)
+{
+  assert(message->base.descriptor == &gs_pipeline_output__descriptor);
+  return protobuf_c_message_get_packed_size ((const ProtobufCMessage*)(message));
+}
+size_t gs_pipeline_output__pack
+                     (const GsPipelineOutput *message,
+                      uint8_t       *out)
+{
+  assert(message->base.descriptor == &gs_pipeline_output__descriptor);
+  return protobuf_c_message_pack ((const ProtobufCMessage*)message, out);
+}
+size_t gs_pipeline_output__pack_to_buffer
+                     (const GsPipelineOutput *message,
+                      ProtobufCBuffer *buffer)
+{
+  assert(message->base.descriptor == &gs_pipeline_output__descriptor);
+  return protobuf_c_message_pack_to_buffer ((const ProtobufCMessage*)message, buffer);
+}
+GsPipelineOutput *
+       gs_pipeline_output__unpack
+                     (ProtobufCAllocator  *allocator,
+                      size_t               len,
+                      const uint8_t       *data)
+{
+  return (GsPipelineOutput *)
+     protobuf_c_message_unpack (&gs_pipeline_output__descriptor,
+                                allocator, len, data);
+}
+void   gs_pipeline_output__free_unpacked
+                     (GsPipelineOutput *message,
+                      ProtobufCAllocator *allocator)
+{
+  if(!message)
+    return;
+  assert(message->base.descriptor == &gs_pipeline_output__descriptor);
+  protobuf_c_message_free_unpacked ((ProtobufCMessage*)message, allocator);
+}
 static const ProtobufCFieldDescriptor gs_info__field_descriptors[1] =
 {
   {
@@ -846,5 +936,107 @@ const ProtobufCMessageDescriptor gs_elements_info__descriptor =
   gs_elements_info__field_indices_by_name,
   1,  gs_elements_info__number_ranges,
   (ProtobufCMessageInit) gs_elements_info__init,
+  NULL,NULL,NULL    /* reserved[123] */
+};
+static const ProtobufCFieldDescriptor gs_run_pipeline_request__field_descriptors[1] =
+{
+  {
+    "pipeline",
+    1,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_STRING,
+    0,   /* quantifier_offset */
+    offsetof(GsRunPipelineRequest, pipeline),
+    NULL,
+    &protobuf_c_empty_string,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
+};
+static const unsigned gs_run_pipeline_request__field_indices_by_name[] = {
+  0,   /* field[0] = pipeline */
+};
+static const ProtobufCIntRange gs_run_pipeline_request__number_ranges[1 + 1] =
+{
+  { 1, 0 },
+  { 0, 1 }
+};
+const ProtobufCMessageDescriptor gs_run_pipeline_request__descriptor =
+{
+  PROTOBUF_C__MESSAGE_DESCRIPTOR_MAGIC,
+  "gs_run_pipeline_request",
+  "GsRunPipelineRequest",
+  "GsRunPipelineRequest",
+  "",
+  sizeof(GsRunPipelineRequest),
+  1,
+  gs_run_pipeline_request__field_descriptors,
+  gs_run_pipeline_request__field_indices_by_name,
+  1,  gs_run_pipeline_request__number_ranges,
+  (ProtobufCMessageInit) gs_run_pipeline_request__init,
+  NULL,NULL,NULL    /* reserved[123] */
+};
+static const ProtobufCFieldDescriptor gs_pipeline_output__field_descriptors[3] =
+{
+  {
+    "output",
+    1,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_STRING,
+    0,   /* quantifier_offset */
+    offsetof(GsPipelineOutput, output),
+    NULL,
+    &protobuf_c_empty_string,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
+  {
+    "exit_code",
+    2,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_INT32,
+    0,   /* quantifier_offset */
+    offsetof(GsPipelineOutput, exit_code),
+    NULL,
+    NULL,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
+  {
+    "error",
+    3,
+    PROTOBUF_C_LABEL_NONE,
+    PROTOBUF_C_TYPE_STRING,
+    0,   /* quantifier_offset */
+    offsetof(GsPipelineOutput, error),
+    NULL,
+    &protobuf_c_empty_string,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
+};
+static const unsigned gs_pipeline_output__field_indices_by_name[] = {
+  2,   /* field[2] = error */
+  1,   /* field[1] = exit_code */
+  0,   /* field[0] = output */
+};
+static const ProtobufCIntRange gs_pipeline_output__number_ranges[1 + 1] =
+{
+  { 1, 0 },
+  { 0, 3 }
+};
+const ProtobufCMessageDescriptor gs_pipeline_output__descriptor =
+{
+  PROTOBUF_C__MESSAGE_DESCRIPTOR_MAGIC,
+  "gs_pipeline_output",
+  "GsPipelineOutput",
+  "GsPipelineOutput",
+  "",
+  sizeof(GsPipelineOutput),
+  3,
+  gs_pipeline_output__field_descriptors,
+  gs_pipeline_output__field_indices_by_name,
+  1,  gs_pipeline_output__number_ranges,
+  (ProtobufCMessageInit) gs_pipeline_output__init,
   NULL,NULL,NULL    /* reserved[123] */
 };

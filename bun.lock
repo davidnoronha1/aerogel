@@ -1,0 +1,19 @@
+{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "dependencies": {
+        "rete-history-plugin": "^2.1.1",
+      },
+    },
+  },
+  "packages": {
+    "@babel/runtime": ["@babel/runtime@7.28.6", "", {}, "sha512-05WQkdpL9COIMz4LjTxGpPNCdlpyimKppYNoJ5Di5EUObifl8t4tuLuUBBZEpoLYOmfvIWrsp9fCl0HoPRVTdA=="],
+
+    "rete": ["rete@2.0.6", "", { "dependencies": { "@babel/runtime": "^7.21.0" } }, "sha512-kPmlKCGFES2VWtY7Y7SCB8ZeXRMsgX5deza9cu4OwmfM/ZUimd461kC3hRyccoyVxE4POlHUx0gg2jcGfusHFg=="],
+
+    "rete-area-plugin": ["rete-area-plugin@2.1.5", "", { "dependencies": { "@babel/runtime": "^7.21.0" }, "peerDependencies": { "rete": "^2.0.0" } }, "sha512-iquEvwkQlcsO4cmgM3Z37TG0AWaE536dfA+lCJAze5YJzVx4RBaViUCqdB4dUA/utSytpBCkiDC4D3ztM9akGQ=="],
+
+    "rete-history-plugin": ["rete-history-plugin@2.1.1", "", { "dependencies": { "@babel/runtime": "^7.21.0" }, "peerDependencies": { "rete": "^2.0.1", "rete-area-plugin": "^2.0.0" } }, "sha512-Kb2FF51qwl9axSVzusZDJ7ojksg0qPBY3CIhAusHxTLYzO5Di1Nu3cAzHUOHik6kcb3eZI+GYdfqaj/E8xggxQ=="],
+  }
+}

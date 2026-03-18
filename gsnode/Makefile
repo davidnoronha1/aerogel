@@ -4,9 +4,13 @@ setup:
 	cd native && meson setup builddir
 
 build-proto-js:
-	bunx pbjs --target static-module --wrap commonjs -o ./src/proto/app.d.js ./app.proto
-	bunx pbts -o ./src/proto/app.d.ts ./src/proto/app.d.js
-	bunx pbjs --target json -o ./native/schemas.json ./app.proto
+	bunx protobufjs-cli --target static-module --wrap es6 -o ./src/proto/types.js ./app.proto
+	bunx pbts -o ./src/proto/types.ts ./src/proto/types.js
+	bunx protobufjs-cli --target json -o ./native/schemas.json ./app.proto
+
+# 	bunx pbjs -t static-module -w commonjs -o ./src/proto/app.d.js ./app.proto
+# 	bunx pbts -o ./src/proto/app.d.ts -i ./src/proto/app.d.js
+# 	bunx pbjs -t json -o ./native/schemas.json
 
 build-proto-c:
 	protoc-c --c_out=./native/src ./app.proto
@@ -29,6 +33,10 @@ run:
 # 		--no-server \
 # 		--port 5173
 	dotnet run --project .. \
+		--config ./config.json
+
+run-published:
+	../publish/aerogel \
 		--config ./config.json
 
 run-native: build-native

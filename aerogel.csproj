@@ -9,8 +9,11 @@
     <!-- <PublishTrimmed>true</PublishTrimmed> -->
     <OptimizationPreference>Size</OptimizationPreference>
     <!-- <TrimmerRemoveSymbols>true</TrimmerRemoveSymbols> -->
-    <SelfContained>true</SelfContained>
+    <!-- <SelfContained>true</SelfContained> -->
+     <!-- <IlcOptimizationPreference>Size</IlcOptimizationPreference> -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  <IlcGenerateMstatFile>true</IlcGenerateMstatFile>
+  <IlcGenerateDgmlFile>true</IlcGenerateDgmlFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,5 +24,29 @@
     <PackageReference Include="Microsoft.Extensions.Logging" Version="9.0.5" />
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="9.0.5" />
   </ItemGroup>
+
+   <!--
+  <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
+  <DebuggerSupport>false</DebuggerSupport>
+  <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+  <EnableUnsafeUTF7Encoding>false</EnableUnsafeUTF7Encoding>
+  <EventSourceSupport>false</EventSourceSupport>
+  <Http3Support>false</Http3Support>
+  <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+  <InvariantGlobalization>true</InvariantGlobalization>
+  <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+  <MetricsSupport>false</MetricsSupport>
+  <StackTraceSupport>false</StackTraceSupport>
+  <UseNativeHttpHandler>true</UseNativeHttpHandler>
+  <UseSizeOptimizedLinq>true</UseSizeOptimizedLinq>
+  <UseSystemResourceKeys>true</UseSystemResourceKeys>
+  <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
+  -->
+
+  <ItemGroup>
+    <!-- <TrimmableAssembly Include="Aerogel" /> -->
+  </ItemGroup>
+
+  
 
 </Project>

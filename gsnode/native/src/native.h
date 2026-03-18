@@ -102,7 +102,8 @@ typedef struct {
 #define AEROGEL_END_EXPORT \
     { .funcPtr = NULL, .name = NULL, .input_type = NULL, .output_type = NULL } \
 }; \
-extern struct AerogelFnDef *__aerogel_export_functions(void) { \
+struct AerogelFnDef *__aerogel_export_functions(void) { \
+    printf("[native] Exporting %d functions from native library:\n", (int)(sizeof(__aerogel_fn_defs) / sizeof(__aerogel_fn_defs[0]) - 1)); \
     return __aerogel_fn_defs; \
 }
 

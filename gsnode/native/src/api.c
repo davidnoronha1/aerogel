@@ -6,6 +6,10 @@
 #include "gst/gstvalue.h"
 #include "native.h"
 #include <gst/gst.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
 
 bool gs_init_done = false;
 
@@ -261,4 +265,173 @@ void get_gs_elements(GsElementsInfo *elements_info) {
   elements_info->elements =
       (GsElementInfo **)g_array_free(elements_array, FALSE);
   g_list_free(orig_features);
+}
+
+typedef struct {
+  GstElement *pipeline;
+  GMainLoop *loop;
+  GString *debug_output;
+  gchar *error_message;
+  gint exit_code;
+} PipelineThreadData;
+
+static gboolean bus_message_handler(GstBus *bus, GstMessage *msg, gpointer user_data) {
+  PipelineThreadData *data = (PipelineThreadData *)user_data;
+  
+  switch (GST_MESSAGE_TYPE(msg)) {
+    case GST_MESSAGE_ERROR: {
+      GError *err;
+      gchar *debug_info;
+      gst_message_parse_error(msg, &err, &debug_info);
+      data->error_message = g_strdup_printf("%s: %s", err->message, debug_info ? debug_info : "none");
+      g_error_free(err);
+      g_free(debug_info);
+      data->exit_code = -1;
+      g_main_loop_quit(data->loop);
+      break;
+    }
+    case GST_MESSAGE_EOS:
+      data->exit_code = 0;
+      g_main_loop_quit(data->loop);
+      break;
+    case GST_MESSAGE_WARNING: {
+      GError *err;
+      gchar *debug_info;
+      gst_message_parse_warning(msg, &err, &debug_info);
+      g_warning("Warning: %s: %s", err->message, debug_info ? debug_info : "none");
+      g_error_free(err);
+      g_free(debug_info);
+      break;
+    }
+    default:
+      break;
+  }
+  
+  return TRUE;
+}
+
+static gboolean timeout_callback(gpointer user_data) {
+  PipelineThreadData *data = (PipelineThreadData *)user_data;
+  g_print("Pipeline timeout reached\n");
+  g_main_loop_quit(data->loop);
+  return G_SOURCE_REMOVE;
+}
+
+static gpointer pipeline_thread_func(gpointer user_data) {
+  PipelineThreadData *data = (PipelineThreadData *)user_data;
+  
+  // Create main loop
+  data->loop = g_main_loop_new(NULL, FALSE);
+
+  // Get bus and add watch
+  GstBus *bus = gst_element_get_bus(data->pipeline);
+  gst_bus_add_watch(bus, bus_message_handler, data);
+  
+  // Set pipeline to playing
+  GstStateChangeReturn ret = gst_element_set_state(data->pipeline, GST_STATE_PLAYING);
+  if (ret == GST_STATE_CHANGE_FAILURE) {
+    data->error_message = g_strdup("Failed to set pipeline to playing state");
+    data->exit_code = -1;
+    
+    // Still need to set to NULL for cleanup
+    gst_element_set_state(data->pipeline, GST_STATE_NULL);
+    GstState state;
+    gst_element_get_state(data->pipeline, &state, NULL, GST_SECOND);
+    
+    gst_bus_remove_watch(bus);
+    gst_object_unref(bus);
+    g_main_loop_unref(data->loop);
+    return NULL;
+  }
+  
+  // Add timeout (5 seconds)
+  g_timeout_add_seconds(5, timeout_callback, data);
+  
+  // Run main loop
+  g_main_loop_run(data->loop);
+  
+  
+  // Read any remaining data from stderr channel
+
+  
+  // Cleanup - set to NULL and wait for state change to complete
+  GstStateChangeReturn cleanup_ret = gst_element_set_state(data->pipeline, GST_STATE_NULL);
+  if (cleanup_ret != GST_STATE_CHANGE_FAILURE) {
+    // Wait for state change to complete (with 5 second timeout)
+    GstState state;
+    gst_element_get_state(data->pipeline, &state, NULL, 5 * GST_SECOND);
+  }
+  
+  // Remove bus watch before unreffing
+  gst_bus_remove_watch(bus);
+  gst_object_unref(bus);
+  g_main_loop_unref(data->loop);
+  
+  return NULL;
+}
+
+void run_pipeline(GsRunPipelineRequest *request, GsPipelineOutput *output) {
+  if (!gs_init_done) {
+    gst_init(NULL, NULL);
+    gs_init_done = true;
+  }
+
+  gs_pipeline_output__init(output);
+  
+  if (!request->pipeline || strlen(request->pipeline) == 0) {
+    output->exit_code = -1;
+    output->error = g_strdup("Pipeline string is empty");
+    return;
+  }
+
+  // Set GST_DEBUG to 3
+  g_setenv("GST_DEBUG", "3", TRUE);
+
+  GError *error = NULL;
+  GstElement *pipeline = gst_parse_launch(request->pipeline, &error);
+  
+  if (error) {
+    output->exit_code = -1;
+    output->error = g_strdup(error->message);
+    g_error_free(error);
+    return;
+  }
+
+  if (!pipeline) {
+    output->exit_code = -1;
+    output->error = g_strdup("Failed to create pipeline");
+    return;
+  }
+
+
+  
+  // Prepare thread data
+  PipelineThreadData thread_data = {
+    .pipeline = pipeline,
+    .loop = NULL,
+    .debug_output = g_string_new(""),
+    .error_message = NULL,
+    .exit_code = 0
+  };
+  
+  // Run pipeline in thread
+  GThread *thread = g_thread_new("pipeline-thread", pipeline_thread_func, &thread_data);
+  g_thread_join(thread);
+  
+  // Set output from data collected during pipeline run
+  if (thread_data.debug_output->len > 0) {
+    output->output = g_string_free(thread_data.debug_output, FALSE); // FALSE = don't free the string data
+  } else {
+    output->output = g_strdup("No debug output captured");
+    g_string_free(thread_data.debug_output, TRUE);
+  }
+  
+  output->exit_code = thread_data.exit_code;
+  if (thread_data.error_message) {
+    output->error = thread_data.error_message;
+  } else {
+    output->error = g_strdup("");
+  }
+
+  gst_object_unref(pipeline);
 }

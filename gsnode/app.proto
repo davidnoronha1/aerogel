@@ -45,3 +45,13 @@ message gs_option_info {
 message gs_elements_info {
     repeated gs_element_info elements = 1;
 }
+
+message gs_run_pipeline_request {
+    string pipeline = 1;
+}
+
+message gs_pipeline_output {
+    string output = 1;
+    int32 exit_code = 2;
+    string error = 3;
+}

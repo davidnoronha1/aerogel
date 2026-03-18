@@ -10,13 +10,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@xyflow/react": "^12.8.5",
+    "protobufjs-cli": "^2.0.0",
     "react": "^19.2.3",
-    "react-dom": "^19.2.3",
-    "rete": "^2.0.6",
-    "rete-area-plugin": "^2.1.5",
-    "rete-connection-plugin": "^2.0.5",
-    "rete-react-plugin": "^2.1.0",
-    "rete-render-utils": "^2.0.3"
+    "react-dom": "^19.2.3"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",

@@ -1,8 +1,7 @@
 ﻿using System.CommandLine;
-using System.CommandLine.Invocation;
-using System.Reflection.Metadata;
-using ChromeProtocol.Domains;
 using Microsoft.Extensions.Logging;
+
+
 
 namespace Aerogel
 {
@@ -22,7 +21,7 @@ namespace Aerogel
             var port = config.Get("port", 8080);
             var appDirectory = config.GetNullable<string>("appDirectory");
             var launchBrowser = config.Get("launchBrowser", true);
-            var loadLibrary = config.GetNullable<IEnumerable<string>>("loadLibrary");
+            var loadLibrary = config.GetList<string>("loadLibrary");
 
             if (fileServer)
             {

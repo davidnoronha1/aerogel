@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
 namespace Aerogel

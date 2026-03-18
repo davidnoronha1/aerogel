@@ -44,13 +44,6 @@ namespace Aerogel
 
             switch (newWork.Kind)
             {
-                case 0: // Send
-                    var result = nativeCapability?.PassMessage(JsonSerializer.Serialize(newWork.Message));
-                    await SendMessage(newWork.Token, result);
-                    break;
-                case 1: // Call
-                    _logger.LogWarning("Received OLD CALL WORK ITEM: {WorkItem}", newWork);
-                    break;
                 case 2:
                     var blobReq = await _pageClient.SendCommandAsync(Runtime.Evaluate($"window['🦆'].blobStore.pop()", ReturnByValue: false));
                     var blobId = blobReq.Result.ObjectId;
@@ -61,18 +54,6 @@ namespace Aerogel
                     _logger.LogDebug("Received blob content of length {Length} for work item {WorkItem}, Base64 content: {Base64Content}", blobContent.Length, newWork, blobData.Data);
                     string outputBase64 = nativeCapability.CallByteFn(newWork.FunctionName, blobContent);
                     await SendMessage(newWork.Token, outputBase64);
-                    break;
-                case 3:
-                    _logger.LogWarning("Received WORK ITEM KIND 3 (FastCall) {WorkItem}", newWork);
-                    var jsonDocument = JsonDocument.Parse(newWork.Message.ToString());
-                    var outputJson = nativeCapability.FastFnCall(newWork.FunctionName, jsonDocument);
-                    await SendMessage(newWork.Token, outputJson);
-                    break;
-                case 4:
-                    _logger.LogWarning("Received WORK ITEM KIND 4 (FastByteCall) {WorkItem}", newWork);
-                    jsonDocument = JsonDocument.Parse(newWork.Message.ToString());
-                    var outputStr = nativeCapability?.FastByteFnCall(newWork.FunctionName, jsonDocument);
-                    await SendMessage(newWork.Token, outputStr);
                     break;
                 default:
                     _logger.LogWarning("Received unknown work item kind: {Kind}", newWork.Kind);

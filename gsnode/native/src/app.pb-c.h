@@ -22,6 +22,8 @@ typedef struct GsPadInfo GsPadInfo;
 typedef struct GsElementInfo GsElementInfo;
 typedef struct GsOptionInfo GsOptionInfo;
 typedef struct GsElementsInfo GsElementsInfo;
+typedef struct GsRunPipelineRequest GsRunPipelineRequest;
+typedef struct GsPipelineOutput GsPipelineOutput;
 
 
 /* --- enums --- */
@@ -127,6 +129,28 @@ struct  GsElementsInfo
 #define GS_ELEMENTS_INFO__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&gs_elements_info__descriptor) \
     , 0,NULL }
+
+
+struct  GsRunPipelineRequest
+{
+  ProtobufCMessage base;
+  char *pipeline;
+};
+#define GS_RUN_PIPELINE_REQUEST__INIT \
+ { PROTOBUF_C_MESSAGE_INIT (&gs_run_pipeline_request__descriptor) \
+    , (char *)protobuf_c_empty_string }
+
+
+struct  GsPipelineOutput
+{
+  ProtobufCMessage base;
+  char *output;
+  int32_t exit_code;
+  char *error;
+};
+#define GS_PIPELINE_OUTPUT__INIT \
+ { PROTOBUF_C_MESSAGE_INIT (&gs_pipeline_output__descriptor) \
+    , (char *)protobuf_c_empty_string, 0, (char *)protobuf_c_empty_string }
 
 
 /* GsInfo methods */
@@ -246,6 +270,44 @@ GsElementsInfo *
 void   gs_elements_info__free_unpacked
                      (GsElementsInfo *message,
                       ProtobufCAllocator *allocator);
+/* GsRunPipelineRequest methods */
+void   gs_run_pipeline_request__init
+                     (GsRunPipelineRequest         *message);
+size_t gs_run_pipeline_request__get_packed_size
+                     (const GsRunPipelineRequest   *message);
+size_t gs_run_pipeline_request__pack
+                     (const GsRunPipelineRequest   *message,
+                      uint8_t             *out);
+size_t gs_run_pipeline_request__pack_to_buffer
+                     (const GsRunPipelineRequest   *message,
+                      ProtobufCBuffer     *buffer);
+GsRunPipelineRequest *
+       gs_run_pipeline_request__unpack
+                     (ProtobufCAllocator  *allocator,
+                      size_t               len,
+                      const uint8_t       *data);
+void   gs_run_pipeline_request__free_unpacked
+                     (GsRunPipelineRequest *message,
+                      ProtobufCAllocator *allocator);
+/* GsPipelineOutput methods */
+void   gs_pipeline_output__init
+                     (GsPipelineOutput         *message);
+size_t gs_pipeline_output__get_packed_size
+                     (const GsPipelineOutput   *message);
+size_t gs_pipeline_output__pack
+                     (const GsPipelineOutput   *message,
+                      uint8_t             *out);
+size_t gs_pipeline_output__pack_to_buffer
+                     (const GsPipelineOutput   *message,
+                      ProtobufCBuffer     *buffer);
+GsPipelineOutput *
+       gs_pipeline_output__unpack
+                     (ProtobufCAllocator  *allocator,
+                      size_t               len,
+                      const uint8_t       *data);
+void   gs_pipeline_output__free_unpacked
+                     (GsPipelineOutput *message,
+                      ProtobufCAllocator *allocator);
 /* --- per-message closures --- */
 
 typedef void (*GsInfo_Closure)
@@ -269,6 +331,12 @@ typedef void (*GsOptionInfo_Closure)
 typedef void (*GsElementsInfo_Closure)
                  (const GsElementsInfo *message,
                   void *closure_data);
+typedef void (*GsRunPipelineRequest_Closure)
+                 (const GsRunPipelineRequest *message,
+                  void *closure_data);
+typedef void (*GsPipelineOutput_Closure)
+                 (const GsPipelineOutput *message,
+                  void *closure_data);
 
 /* --- services --- */
 
@@ -282,6 +350,8 @@ extern const ProtobufCMessageDescriptor gs_pad_info__descriptor;
 extern const ProtobufCMessageDescriptor gs_element_info__descriptor;
 extern const ProtobufCMessageDescriptor gs_option_info__descriptor;
 extern const ProtobufCMessageDescriptor gs_elements_info__descriptor;
+extern const ProtobufCMessageDescriptor gs_run_pipeline_request__descriptor;
+extern const ProtobufCMessageDescriptor gs_pipeline_output__descriptor;
 
 PROTOBUF_C__END_DECLS
 
