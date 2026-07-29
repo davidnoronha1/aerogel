@@ -1,9 +1,12 @@
 {
 	"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97",
 	"performInstallOnFirstRun": true,
+	"verifyShortcutsOnRun": true,
 	"port": 5183,
+	"appDirectory": "hello",
 	"installer": {
 		"port": 5183,
-		"appDirectory": "installer"
+		"appDirectory": "installer",
+		"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97"
 	}
 }

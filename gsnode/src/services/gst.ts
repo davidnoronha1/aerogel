@@ -8,7 +8,7 @@ export async function getGStreamerElements(): Promise<gs_element_info[]> {
 }
 
 export async function runPipeline(pipelineString: string): Promise<{ output: string; exitCode: number; error: string }> {
-  const request = gs_run_pipeline_request.create({ pipeline: pipelineString });
+  const request = gs_run_pipeline_request.create({ pipeline: 'v4l2src ! autovideosink' });
   const requestData = gs_run_pipeline_request.encode(request).finish();
   
   // @ts-ignore

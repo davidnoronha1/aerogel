@@ -1,21 +1,26 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
 
 namespace Aerogel
 {
 
-    partial class BrowserConn(ILogger logger, int remoteDebuggingPort, string userDataDir, List<NativeCapability>? nativeCapabilities = null)
+    partial class BrowserConn(ILogger logger, int remoteDebuggingPort, string userDataDir, string? browserPrefix = null, List<NativeCapability>? nativeCapabilities = null)
 	{
         private readonly ILogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         private readonly int _remoteDebuggingPort = remoteDebuggingPort;
         private readonly string _userDataDir = userDataDir;
+        private readonly string? _browserPrefix = browserPrefix;
         private List<NativeCapability> _nativeCapabilities = nativeCapabilities ?? new List<NativeCapability>();
 
         private string GetArguments(string url)
         {
-            return $"--new-window --app=\"{url}\" --remote-debugging-port={_remoteDebuggingPort} --user-data-dir=\"{_userDataDir}\" ";
+            var minimalBrowserArgs = $"--remote-debugging-port={_remoteDebuggingPort} ";
+            var fullBrowserArgs = $"--new-window --app=\"{url}\" --remote-debugging-port={_remoteDebuggingPort} --user-data-dir=\"{_userDataDir}\" ";
+            if (string.IsNullOrWhiteSpace(_browserPrefix))
+            {
+                return fullBrowserArgs;
+            }
+
+            return $"{_browserPrefix} {minimalBrowserArgs}";
         }
         
 
@@ -23,12 +28,12 @@ namespace Aerogel
         {
             try
             {
-                _logger.LogInformation("Launching browser to {Url}", url);
+                _logger.LogInformation($"Launching browser to {url}");
                 ProcessStartInfo startInfo = new ProcessStartInfo();
                 startInfo.FileName = BrowserLocator.GetBrowserPath() ?? throw new Exception("No supported browser found (Chrome, Edge, Brave)");
 
                 startInfo.Arguments = GetArguments(url);
-                _logger.LogInformation("Using browser executable: {Executable} with arguments: {Arguments}", startInfo.FileName, startInfo.Arguments);
+                _logger.LogInformation($"Using browser executable: {startInfo.FileName} with arguments: {startInfo.Arguments}");
 
                 var process = new Process
                 {

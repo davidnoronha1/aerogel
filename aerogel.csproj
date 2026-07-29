@@ -5,27 +5,16 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <!-- <PublishAot>true</PublishAot> -->
-    <!-- <PublishTrimmed>true</PublishTrimmed> -->
+    <PublishAot>true</PublishAot>
+    <PublishTrimmed>true</PublishTrimmed>
     <OptimizationPreference>Size</OptimizationPreference>
-    <!-- <TrimmerRemoveSymbols>true</TrimmerRemoveSymbols> -->
-    <!-- <SelfContained>true</SelfContained> -->
-     <!-- <IlcOptimizationPreference>Size</IlcOptimizationPreference> -->
+    <TrimmerRemoveSymbols>true</TrimmerRemoveSymbols>
+    <SelfContained>true</SelfContained>
+     <IlcOptimizationPreference>Size</IlcOptimizationPreference>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   <IlcGenerateMstatFile>true</IlcGenerateMstatFile>
   <IlcGenerateDgmlFile>true</IlcGenerateDgmlFile>
-  </PropertyGroup>
 
-  <ItemGroup>
-    <PackageReference Include="ChromeProtocol.Domains" Version="2.1.0.1367902" />
-    <PackageReference Include="ChromeProtocol.Runtime" Version="2.1.0" />
-    <PackageReference Include="NJsonSchema" Version="11.3.2" />
-    <PackageReference Include="System.CommandLine" Version="2.0.2" />
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="9.0.5" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="9.0.5" />
-  </ItemGroup>
-
-   <!--
   <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
   <DebuggerSupport>false</DebuggerSupport>
   <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
@@ -41,10 +30,21 @@
   <UseSizeOptimizedLinq>true</UseSizeOptimizedLinq>
   <UseSystemResourceKeys>true</UseSystemResourceKeys>
   <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+  <ProjectReference Include="../cdp/CdpClient.csproj" />
+    <PackageReference Include="NJsonSchema" Version="11.3.2" />
+    <PackageReference Include="System.CommandLine" Version="2.0.2" />
+  </ItemGroup>
+
+   <!--
+ 
   -->
 
   <ItemGroup>
-    <!-- <TrimmableAssembly Include="Aerogel" /> -->
+    <TrimmableAssembly Include="Aerogel" />
+     
   </ItemGroup>
 
   

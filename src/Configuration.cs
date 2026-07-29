@@ -1,9 +1,4 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace Aerogel
 {
@@ -19,10 +14,11 @@ namespace Aerogel
 
             // JsonElement is tied to the parent JsonDocument, so we must clone
             var doc = JsonDocument.Parse(element.GetRawText());
-            return new Configuration(doc);
+            return new Configuration(doc, filePath);
         }
 
         private readonly JsonDocument _doc;
+        public readonly string? filePath;
 
         public static Configuration FromFile(FileInfo configFile)
         {
@@ -30,7 +26,7 @@ namespace Aerogel
                 throw new FileNotFoundException("Config file not found", configFile.FullName);
 
             using var stream = configFile.OpenRead();
-            return new Configuration(JsonDocument.Parse(stream));
+            return new Configuration(JsonDocument.Parse(stream), configFile.FullName);
         }
 
         public static Configuration FromString(string jsonDoc)
@@ -38,10 +34,23 @@ namespace Aerogel
             return new Configuration(JsonDocument.Parse(jsonDoc));
         }
 
-        public Configuration(JsonDocument doc)
+        public Configuration(JsonDocument doc, string? _filePath = null)
         {
+            filePath = _filePath;
             _doc = doc;
         }
+
+        // ---------------- MICROAPP CONFIG ----------------
+
+        public string? AppId => GetNullable<string>("appId");
+        public bool FileServer => Get("fileServer", true);
+        public int Port => Get("port", 8080);
+        public string? AppDirectory => GetNullable<string>("appDirectory");
+        public bool LaunchBrowser => Get("launchBrowser", true);
+        public List<string>? LoadLibrary => GetList<string>("loadLibrary");
+        public string BrowserDataDir => AppId != null ? 
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "aerogel", AppId) : 
+            Path.Combine(Path.GetTempPath(), "aerogel");
 
         // ---------------- REQUIRED ----------------
 

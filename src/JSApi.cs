@@ -1,6 +1,3 @@
-using ChromeProtocol.Domains;
-using Microsoft.Extensions.Logging;
-
 namespace Aerogel
 {
   partial class BrowserConn
@@ -72,10 +69,11 @@ namespace Aerogel
 
     void RegisterBinding()
     {
-      _pageClient.SubscribeAsync<Runtime.BindingCalled>(async ret =>
+      _pageClient.On("Runtime.bindingCalled", async ret =>
       {
-        var payload = ret.Payload;
-        // _logger.LogDebug("Received binding call: {Payload}", payload);
+        _logger.LogDebug($"Received binding call: {ret}");
+        var payload = ret.GetProperty("payload").GetString() ?? "";
+        
         switch (payload.Trim())
         {
           case "recv":

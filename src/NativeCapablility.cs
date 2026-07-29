@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Microsoft.Extensions.Logging;
 
 namespace Aerogel
 {
@@ -37,15 +36,15 @@ namespace Aerogel
         ILogger _logger;
         private List<IntPtr> _danglingNativePtrs = [];
         private bool _usingProtobufs = true;
-        public NativeCapability(FileInfo dllFile, ILogger _logger)
+        public NativeCapability(FileInfo dllFile, ILogger logger)
         {
-            this._logger = _logger ?? throw new ArgumentNullException(nameof(_logger));
+            this._logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _dllPath = dllFile.FullName;
 
             if (dllFile == null) throw new ArgumentNullException(nameof(dllFile));
             if (!dllFile.Exists) throw new FileNotFoundException("DLL file not found", dllFile.FullName);
 
-            _logger.LogInformation("Loading native library from {DllPath}", _dllPath);
+            _logger.LogInformation("Loading native library from ", _dllPath);
             if (!NativeLibrary.TryLoad(dllFile.FullName, out _dllHandle))
                 throw new Exception($"Failed to load native library: {dllFile.FullName}");
 
@@ -55,7 +54,7 @@ namespace Aerogel
                     throw new Exception("Function '__aerogel_export_functions' not found in native library.");
                 }
 
-                _logger.LogInformation("Using protobuf-based export function definitions from native library. {}", fnPtr);
+                _logger.LogInformation("Using protobuf-based export function definitions from native library. ", fnPtr);
                 var exportDelegate = Marshal.GetDelegateForFunctionPointer<AerogelExportFunctionsDelegate>(fnPtr);
                 IntPtr defsPtr = exportDelegate();
 
@@ -110,7 +109,7 @@ namespace Aerogel
 
         public string CallByteFn(string name, Span<byte> input)
         {
-            _logger.LogDebug("Calling CallByteFn for function '{Name}' with input length: {InputLength}", name, input.Length);
+            _logger.LogDebug($"Calling CallByteFn for function '{name}' with input length: {input.Length}");
             var func = GetFunction(name);
             if (func == null)
             {

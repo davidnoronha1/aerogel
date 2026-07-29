@@ -1,10 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using ChromeProtocol.Runtime.Messaging.WebSockets;
-using Microsoft.Extensions.Logging;
-using ChromeProtocol.Domains;
-using static ChromeProtocol.Domains.Target;
-using ChromeProtocol.Runtime.Messaging;
+using CdpClient;
 
 namespace Aerogel
 {
@@ -40,7 +36,7 @@ namespace Aerogel
 
     partial class BrowserConn
     {
-        private DefaultProtocolClient _protocolClient;
+        private CdpSession _protocolClient;
         private ConnInfo _connInfo;
 
         private async Task GetConnectionInfo()
@@ -56,34 +52,38 @@ namespace Aerogel
 
         public async Task SetupRemoteDebugging()
         {
-            _logger.LogInformation("Setting up remote debugging on port {Port}", _remoteDebuggingPort);
+            _logger.LogInformation($"Setting up remote debugging on port {_remoteDebuggingPort}");
             await GetConnectionInfo();
             _logger.LogInformation($"Connected to browser: {_connInfo.Browser} (Protocol Version: {_connInfo.ProtocolVersion})");
-            _protocolClient = new DefaultProtocolClient(new Uri(_connInfo.WebSocketDebuggerUrl.Replace("localhost", "127.0.0.1")), _logger);
-            await _protocolClient.ConnectAsync();
+            _protocolClient = await CdpSession.ConnectAsync(_connInfo.WebSocketDebuggerUrl.Replace("localhost", "127.0.0.1")); // (new Uri(_connInfo.WebSocketDebuggerUrl.Replace("localhost", "127.0.0.1")), _logger);
+            // await _protocolClient.ConnectAsync();
 
             await SetupAPI();
         }
 
-        private SessionIDType _sessionId;
-        private IScopedProtocolClient _pageClient;
-        private Browser.WindowIDType _windowId;
+        private string? _sessionId;
+        private CdpScopedSession _pageClient;
+        private int? _windowId;
         private async Task SetupAPI()
         {
             try
             {
-                var targets = await _protocolClient.SendCommandAsync(Target.GetTargets());
-                var targetClient = targets.TargetInfos.FirstOrDefault(t => t.Type == "page");
-                _sessionId = (await _protocolClient.SendCommandAsync(Target.AttachToTarget(targetClient.TargetId, true))).SessionId;
-                _pageClient = _protocolClient.CreateScoped(_sessionId.Value);
+                var targets = await _protocolClient.SendAsync("Target.getTargets");
+                var targetClient = targets.GetProperty("targetInfos").EnumerateArray().FirstOrDefault(t => t.GetProperty("type").GetString() == "page");
+                _sessionId = (await _protocolClient.SendAsync("Target.attachToTarget", 
+                                        ("targetId", targetClient.GetProperty("targetId").GetString()),
+                                        ("flatten", true))).GetProperty("sessionId").GetString();
+                _pageClient = _protocolClient.CreateScoped(_sessionId);
 
-                _windowId = (await _pageClient.SendCommandAsync(Browser.GetWindowForTarget())).WindowId;
-                await _pageClient.SendCommandAsync(Page.Enable());
-                await _pageClient.SendCommandAsync(Runtime.AddBinding("🦆💬"));
-                await _pageClient.SendCommandAsync(Page.AddScriptToEvaluateOnNewDocument(this.JSApiSource, null, null, true));
-                await _pageClient.SendCommandAsync(Runtime.Enable());
+                _logger.LogInformation($"Got target client session id {_sessionId}");
+
+                _windowId = (await _pageClient.SendAsync("Browser.getWindowForTarget")).GetProperty("windowId").GetInt32();
+                await _pageClient.SendAsync("Page.enable");
+                await _pageClient.SendAsync("Runtime.addBinding", ("name", "🦆💬"));
+                await _pageClient.SendAsync("Page.addScriptToEvaluateOnNewDocument", ("source", this.JSApiSource), ("persistScript", true));
+                await _pageClient.SendAsync("Runtime.enable");
                 RegisterBinding();
-                _logger.LogInformation("Remote debugging API setup complete. Session ID: {SessionId}, Window ID: {WindowId}", _sessionId, _windowId);
+                _logger.LogInformation($"Remote debugging API setup complete. Session ID: {_sessionId}, Window ID: {_windowId}");
             }
             catch (Exception ex)
             {

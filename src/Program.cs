@@ -1,7 +1,4 @@
 ﻿using System.CommandLine;
-using Microsoft.Extensions.Logging;
-
-
 
 namespace Aerogel
 {
@@ -13,18 +10,19 @@ namespace Aerogel
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
-        public static async Task Microapp(ILogger _logger, Configuration config)
+        public static async Task Microapp(ILogger _logger, Configuration config, string? browserPrefix = null)
         {
             var tasks = new List<Task>();
-            var appId = config.GetNullable<string>("appId");
-            var fileServer = config.Get("fileServer", true);
-            var port = config.Get("port", 8080);
-            var appDirectory = config.GetNullable<string>("appDirectory");
-            var launchBrowser = config.Get("launchBrowser", true);
-            var loadLibrary = config.GetList<string>("loadLibrary");
+            var appId = config.AppId;
+            var fileServer = config.FileServer;
+            var port = config.Port;
+            var appDirectory = config.AppDirectory;
+            var launchBrowser = config.LaunchBrowser;
+            var loadLibrary = config.LoadLibrary;
 
             if (fileServer)
             {
+                _logger.LogInformation("Starting file server for app with id: {AppId} on port {Port} serving directory: {AppDirectory}", appId, port, appDirectory ?? "./www");
                 var server = new FileServer(
                 baseDirectory: appDirectory != null ? new DirectoryInfo(appDirectory).FullName : "./www",
                 prefix: $"http://localhost:{port}/",
@@ -43,13 +41,14 @@ namespace Aerogel
             if (launchBrowser == true)
             {
                 var debuggingPort = new Random().Next(10_000, 60_000); // Random port for remote debugging
-                var dataDir = appId != null ? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + $"/aerogel/{appId}" : Path.GetTempPath() + "/aerogel";
-                _logger.LogInformation("Storing browser data in {DataDir} for app with id: {AppId}", dataDir, appId);
+                var dataDir = config.BrowserDataDir;
+                _logger.LogInformation($"Storing browser data in {dataDir} for app with id: {appId}");
                 var browser = new BrowserConn(
-                    logger: _logger,
-                    remoteDebuggingPort: debuggingPort, // Example offset for remote debugging
-                    userDataDir: dataDir,
-                    nativeCapabilities: nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
+                    _logger,
+                    debuggingPort, // Example offset for remote debugging
+                    dataDir,
+                    browserPrefix,
+                    nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
                 tasks.Add(browser.LaunchWithDebugging($"http://localhost:{port}/"));
             }
 
@@ -65,31 +64,66 @@ namespace Aerogel
                 Description = "Aerogel Development Environment",
             };
 
-            var configOption = new Option<FileInfo>("--config")
+            var configOption = new Option<string>("--config")
             {
                 Description = "Path to configuration file",
                 Required = true
             };
+            var workingDirOption = new Option<DirectoryInfo?>("--workingDir")
+            {
+                Description = "Working directory to switch to before startup"
+            };
+            var browserPrefixOption = new Option<string?>("--browserPrefix")
+            {
+                Description = "Prefix browser arguments with this value"
+            };
             command.Options.Add(configOption);
+            command.Options.Add(workingDirOption);
+            command.Options.Add(browserPrefixOption);
 
 
             command.SetAction(async (parseResult) =>
             {
+                var workingDir = parseResult.GetValue(workingDirOption);
+                if (workingDir != null)
+                {
+                    if (!workingDir.Exists)
+                    {
+                        throw new DirectoryNotFoundException($"Working directory not found: {workingDir.FullName}");
+                    }
+
+                    Directory.SetCurrentDirectory(workingDir.FullName);
+                    _logger.LogInformation("Changed working directory to {WorkingDir}", workingDir.FullName);
+                }
+
                 var configFile = parseResult.GetValue(configOption);
-                if (null == configFile)
+                var browserPrefix = parseResult.GetValue(browserPrefixOption);
+                if (string.IsNullOrWhiteSpace(configFile))
                 {
                     throw new ArgumentException("Config file not given.");
                 }
-                _logger.LogInformation("Loading configuration from {ConfigFile}", configFile.FullName);
-                var config = Configuration.FromFile(configFile);
+                var configFileInfo = new FileInfo(configFile);
+                _logger.LogInformation("Loading configuration from ", configFileInfo.FullName);
+                var config = Configuration.FromFile(configFileInfo);
                 if (config.Get("performInstallOnFirstRun", false))
                 {
                     var install = new Installer(_logger, config);
-                    await install.PerformInstallation();
+                    if (!Directory.Exists(config.BrowserDataDir))
+                    {
+                        _logger.LogInformation("No browser data dir found, assuming is first run, starting installation");
+                        await install.PerformInstallation();
+                    }
+                    else if (config.Get("verifyShortcutsOnRun", false))
+                    {
+                        _logger.LogInformation("Verifying shortcuts on run");
+                        await install.InstallShortcuts();
+                        await Microapp(_logger, config, browserPrefix);
+                    }
+                    
                 }
                 else
                 {
-                    await Microapp(_logger,config);
+                    await Microapp(_logger, config, browserPrefix);
                 }
             });
 
@@ -99,8 +133,7 @@ namespace Aerogel
 
         public static async Task<int> Main(string[] args)
         {
-            using ILoggerFactory factory = LoggerFactory.Create(builder => builder.AddFilter("aerogel", LogLevel.Debug).AddConsole());
-            ILogger logger = factory.CreateLogger("aerogel");
+            ILogger logger = new ILogger();
             var app = new Application(logger);
             return await app.AMain(args);
         }
