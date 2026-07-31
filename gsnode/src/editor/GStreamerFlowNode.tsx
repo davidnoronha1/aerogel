@@ -1,13 +1,19 @@
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
 import { memo, useState, useCallback } from "react";
-import { type FlowNode, type NodeProperty } from "./logic";
+import { type FlowNode, type NodeProperty, isRequestPad, instantiatePadId } from "./logic";
+import type { Igs_pad_info } from "../proto/types";
 
 function getHandleTop(index: number, total: number): string {
-  if (total <= 1) {
-    return "50%";
-  }
-
+  if (total <= 1) return "50%";
   return `${((index + 1) / (total + 1)) * 100}%`;
+}
+
+function getPadHandleIds(pad: Igs_pad_info, instanceCount: number): string[] {
+  if (isRequestPad(pad)) {
+    const count = Math.max(1, instanceCount + 1);
+    return Array.from({ length: count }, (_, i) => instantiatePadId(pad.name ?? `pad_%u`, i));
+  }
+  return [pad.name ?? "pad"];
 }
 
 export const GStreamerFlowNode = memo(function GStreamerFlowNode({ id, data, selected }: NodeProps<FlowNode>) {
@@ -23,12 +29,18 @@ export const GStreamerFlowNode = memo(function GStreamerFlowNode({ id, data, sel
 
   const handlePropertyChange = useCallback((key: string, value: string, defaultValue: string) => {
     const newProps: NodeProperty[] = data.properties.filter((p) => p.key !== key);
-    // Only store if it differs from the default (keep list clean)
     if (value !== "" && value !== defaultValue) {
       newProps.push({ key, value });
     }
     updateNodeData(id, { properties: newProps });
   }, [data.properties, id, updateNodeData]);
+
+  const inputHandles = inputs.flatMap((pad) =>
+    getPadHandleIds(pad, data.instancePads[pad.name ?? ""] ?? 0).map((hid) => ({ pad, hid })),
+  );
+  const outputHandles = outputs.flatMap((pad) =>
+    getPadHandleIds(pad, data.instancePads[pad.name ?? ""] ?? 0).map((hid) => ({ pad, hid })),
+  );
 
   return (
     <div className={`gst-node${selected ? " gst-node--selected" : ""}`}>
@@ -42,31 +54,31 @@ export const GStreamerFlowNode = memo(function GStreamerFlowNode({ id, data, sel
       <div className="gst-node__pads">
         <div className="gst-node__column gst-node__column--inputs">
           <div className="gst-node__label">Inputs</div>
-          {inputs.length === 0 && <div className="gst-node__empty">None</div>}
-          {inputs.map((pad, index) => (
-            <div key={`in-${pad.name}-${index}`} className="gst-node__pad gst-node__pad--input">
+          {inputHandles.length === 0 && <div className="gst-node__empty">None</div>}
+          {inputHandles.map(({ hid }, index) => (
+            <div key={hid} className="gst-node__pad gst-node__pad--input">
               <Handle
-                id={pad.name || `input-${index}`}
+                id={hid}
                 type="target"
                 position={Position.Left}
-                style={{ top: getHandleTop(index, inputs.length) }}
+                style={{ top: getHandleTop(index, inputHandles.length) }}
               />
-              <span>{pad.name || `input-${index}`}</span>
+              <span>{hid}</span>
             </div>
           ))}
         </div>
 
         <div className="gst-node__column gst-node__column--outputs">
           <div className="gst-node__label">Outputs</div>
-          {outputs.length === 0 && <div className="gst-node__empty">None</div>}
-          {outputs.map((pad, index) => (
-            <div key={`out-${pad.name}-${index}`} className="gst-node__pad gst-node__pad--output">
-              <span>{pad.name || `output-${index}`}</span>
+          {outputHandles.length === 0 && <div className="gst-node__empty">None</div>}
+          {outputHandles.map(({ hid }, index) => (
+            <div key={hid} className="gst-node__pad gst-node__pad--output">
+              <span>{hid}</span>
               <Handle
-                id={pad.name || `output-${index}`}
+                id={hid}
                 type="source"
                 position={Position.Right}
-                style={{ top: getHandleTop(index, outputs.length) }}
+                style={{ top: getHandleTop(index, outputHandles.length) }}
               />
             </div>
           ))}
@@ -86,13 +98,13 @@ export const GStreamerFlowNode = memo(function GStreamerFlowNode({ id, data, sel
           {propsOpen && (
             <div className="gst-node__props-list nodrag nopan">
               {options.map((opt) => {
-                const key = opt.name || "";
+                const key = opt.name ?? "";
                 const currentVal = getPropertyValue(key);
                 const defaultVal = opt.defaultValue ?? "";
                 const displayVal = currentVal !== "" ? currentVal : defaultVal;
                 return (
                   <div key={key} className="gst-node__prop-row">
-                    <label className="gst-node__prop-label" title={opt.blurb || ""}>
+                    <label className="gst-node__prop-label" title={opt.blurb ?? ""}>
                       {opt.nick || opt.name || key}
                     </label>
                     {opt.enumValues && opt.enumValues.length > 0 ? (

@@ -48,6 +48,15 @@
 	color: #94a3b8;
 }
 
+.toolbar__stop {
+	background: #7f1d1d;
+	color: #fca5a5;
+	border: 1px solid #b91c1c;
+}
+.toolbar__stop:hover {
+	background: #991b1b;
+}
+
 .sidebar {
 	width: 250px;
 	height: 100%;
@@ -366,4 +375,267 @@
 .debug-panel__output {
 	margin: 0;
 	white-space: pre-wrap;
+}
+
+/* ── Editor shell needs relative positioning for the dialog overlay ── */
+.editor-shell {
+	position: relative;
+}
+
+/* ── Sidebar presets ────────────────────────────────────────────────── */
+.sidebar__presets {
+	margin-bottom: 10px;
+	border: 1px solid rgba(148, 163, 184, 0.14);
+	border-radius: 10px;
+	padding: 8px;
+	background: rgba(15, 23, 42, 0.6);
+}
+
+.sidebar__presets-label {
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: #64748b;
+	margin-bottom: 6px;
+}
+
+.preset-card {
+	border-radius: 8px;
+	overflow: hidden;
+}
+
+.preset-card__toggle {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	padding: 6px 8px;
+	background: rgba(30, 41, 59, 0.8);
+	border: 1px solid rgba(148, 163, 184, 0.14);
+	border-radius: 8px;
+	color: #cbd5e1;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+	text-align: left;
+}
+
+.preset-card__toggle:hover {
+	background: rgba(30, 41, 59, 0.98);
+	border-color: rgba(96, 165, 250, 0.3);
+}
+
+.preset-card__body {
+	padding: 10px 6px 6px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.preset-card__label {
+	font-size: 10px;
+	color: #94a3b8;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+}
+
+.preset-card__coords {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 6px;
+}
+
+.preset-card__coord {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.preset-card__add {
+	margin-top: 4px;
+	padding: 7px;
+	border-radius: 8px;
+	background: rgba(96, 165, 250, 0.18);
+	border: 1px solid rgba(96, 165, 250, 0.35);
+	color: #93c5fd;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.preset-card__add:hover {
+	background: rgba(96, 165, 250, 0.3);
+	color: #bfdbfe;
+}
+
+/* ── Sidebar tree ───────────────────────────────────────────────────── */
+.tree-branch {
+	display: flex;
+	flex-direction: column;
+}
+
+.tree-branch__toggle {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	padding: 5px 8px;
+	background: rgba(30, 41, 59, 0.6);
+	border: 1px solid rgba(148, 163, 184, 0.1);
+	border-radius: 8px;
+	color: #cbd5e1;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+	text-align: left;
+	margin: 2px 0;
+}
+
+.tree-branch__toggle:hover {
+	background: rgba(30, 41, 59, 0.95);
+	border-color: rgba(96, 165, 250, 0.25);
+}
+
+.tree-branch__chevron {
+	display: inline-block;
+	font-size: 8px;
+	color: #64748b;
+	transition: transform 0.18s ease;
+	flex-shrink: 0;
+}
+
+.tree-branch__chevron--open {
+	transform: rotate(90deg);
+}
+
+.tree-branch__label {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.tree-branch__count {
+	padding: 1px 5px;
+	border-radius: 999px;
+	background: rgba(96, 165, 250, 0.1);
+	color: #93c5fd;
+	font-size: 10px;
+	flex-shrink: 0;
+}
+
+.tree-branch__children {
+	padding-left: 10px;
+	border-left: 1px solid rgba(148, 163, 184, 0.1);
+	margin-left: 9px;
+}
+
+/* ── Converter dialog ───────────────────────────────────────────────── */
+.converter-dialog-backdrop {
+	position: absolute;
+	inset: 0;
+	background: rgba(0, 0, 0, 0.5);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	z-index: 1000;
+}
+
+.converter-dialog {
+	background: rgba(15, 23, 42, 0.98);
+	border: 1px solid rgba(96, 165, 250, 0.35);
+	border-radius: 16px;
+	padding: 20px 24px;
+	min-width: 300px;
+	max-width: 420px;
+	box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.converter-dialog__title {
+	font-size: 15px;
+	font-weight: 700;
+	color: #f8fafc;
+	margin-bottom: 8px;
+}
+
+.converter-dialog__reason {
+	font-size: 12px;
+	color: #fca5a5;
+	font-family: ui-monospace, Menlo, monospace;
+	margin-bottom: 14px;
+	padding: 6px 10px;
+	background: rgba(239, 68, 68, 0.1);
+	border-radius: 8px;
+	word-break: break-all;
+}
+
+.converter-dialog__label {
+	font-size: 10px;
+	color: #94a3b8;
+	text-transform: uppercase;
+	letter-spacing: 0.07em;
+	font-weight: 700;
+	margin-bottom: 8px;
+}
+
+.converter-dialog__suggestions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 14px;
+}
+
+.converter-dialog__suggestion {
+	padding: 6px 12px;
+	border-radius: 8px;
+	background: rgba(96, 165, 250, 0.15);
+	border: 1px solid rgba(96, 165, 250, 0.35);
+	color: #93c5fd;
+	font-size: 12px;
+	font-family: ui-monospace, Menlo, monospace;
+	cursor: pointer;
+}
+
+.converter-dialog__suggestion:hover {
+	background: rgba(96, 165, 250, 0.28);
+	border-color: #60a5fa;
+	color: #bfdbfe;
+}
+
+.converter-dialog__actions {
+	display: flex;
+	gap: 8px;
+	justify-content: flex-end;
+	margin-top: 4px;
+}
+
+.converter-dialog__connect-anyway {
+	padding: 6px 14px;
+	border-radius: 8px;
+	background: rgba(148, 163, 184, 0.1);
+	border: 1px solid rgba(148, 163, 184, 0.22);
+	color: #94a3b8;
+	font-size: 12px;
+	cursor: pointer;
+}
+
+.converter-dialog__connect-anyway:hover {
+	background: rgba(148, 163, 184, 0.2);
+	color: #cbd5e1;
+}
+
+.converter-dialog__cancel {
+	padding: 6px 14px;
+	border-radius: 8px;
+	background: rgba(239, 68, 68, 0.1);
+	border: 1px solid rgba(239, 68, 68, 0.22);
+	color: #fca5a5;
+	font-size: 12px;
+	cursor: pointer;
+}
+
+.converter-dialog__cancel:hover {
+	background: rgba(239, 68, 68, 0.2);
 }

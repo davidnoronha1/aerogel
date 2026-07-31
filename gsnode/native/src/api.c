@@ -123,17 +123,28 @@ void _get_gs_element_options(GsElementInfo *element_info,
   guint n_properties;
   GType type;
 
-  type = gst_element_factory_get_element_type(factory);
-  if (!type)
+  // factory->type is 0 until the plugin is actually loaded; load it first.
+  GstPluginFeature *loaded = gst_plugin_feature_load(GST_PLUGIN_FEATURE(factory));
+  if (!loaded)
     return;
+  GstElementFactory *lf = GST_ELEMENT_FACTORY(loaded);
+
+  type = gst_element_factory_get_element_type(lf);
+  if (!type) {
+    gst_object_unref(loaded);
+    return;
+  }
 
   klass = g_type_class_ref(type);
-  if (!klass)
+  if (!klass) {
+    gst_object_unref(loaded);
     return;
+  }
 
   pspecs = g_object_class_list_properties(klass, &n_properties);
   if (!pspecs) {
     g_type_class_unref(klass);
+    gst_object_unref(loaded);
     return;
   }
 
@@ -220,6 +231,7 @@ void _get_gs_element_options(GsElementInfo *element_info,
 
   g_free(pspecs);
   g_type_class_unref(klass);
+  gst_object_unref(loaded);
 }
 
 void get_gs_elements(GsElementsInfo *elements_info) {
@@ -267,171 +279,169 @@ void get_gs_elements(GsElementsInfo *elements_info) {
   g_list_free(orig_features);
 }
 
+// ── Pipeline run / stop ──────────────────────────────────────────────────────
+
+G_LOCK_DEFINE_STATIC(active_loop);
+static GMainLoop *g_active_loop = NULL;
+
+// Thread-safe log capture
+G_LOCK_DEFINE_STATIC(log_buf);
+static GString *g_log_buf = NULL;
+#define LOG_MAX (512 * 1024)
+
+static void pipeline_log_fn(GstDebugCategory *cat, GstDebugLevel level,
+                             const gchar *file, const gchar *fn,
+                             gint line, GObject *obj,
+                             GstDebugMessage *msg, gpointer ud) {
+  (void)file; (void)fn; (void)line; (void)obj; (void)ud;
+  G_LOCK(log_buf);
+  if (g_log_buf && g_log_buf->len < LOG_MAX) {
+    g_string_append_printf(g_log_buf, "%s %s: %s\n",
+                           gst_debug_level_get_name(level),
+                           gst_debug_category_get_name(cat),
+                           gst_debug_message_get(msg));
+  }
+  G_UNLOCK(log_buf);
+}
+
 typedef struct {
   GstElement *pipeline;
-  GMainLoop *loop;
-  GString *debug_output;
-  gchar *error_message;
-  gint exit_code;
-} PipelineThreadData;
+  GMainLoop  *loop;
+  gint        exit_code;
+  gchar      *error_message;
+} RunData;
 
-static gboolean bus_message_handler(GstBus *bus, GstMessage *msg, gpointer user_data) {
-  PipelineThreadData *data = (PipelineThreadData *)user_data;
-  
+static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer ud) {
+  (void)bus;
+  RunData *d = (RunData *)ud;
   switch (GST_MESSAGE_TYPE(msg)) {
     case GST_MESSAGE_ERROR: {
-      GError *err;
-      gchar *debug_info;
-      gst_message_parse_error(msg, &err, &debug_info);
-      data->error_message = g_strdup_printf("%s: %s", err->message, debug_info ? debug_info : "none");
-      g_error_free(err);
-      g_free(debug_info);
-      data->exit_code = -1;
-      g_main_loop_quit(data->loop);
+      GError *err; gchar *dbg;
+      gst_message_parse_error(msg, &err, &dbg);
+      d->error_message = g_strdup_printf("%s\n%s", err->message, dbg ? dbg : "");
+      G_LOCK(log_buf);
+      if (g_log_buf) g_string_append_printf(g_log_buf, "ERROR: %s\n", err->message);
+      G_UNLOCK(log_buf);
+      g_error_free(err); g_free(dbg);
+      d->exit_code = 1;
+      g_main_loop_quit(d->loop);
       break;
     }
     case GST_MESSAGE_EOS:
-      data->exit_code = 0;
-      g_main_loop_quit(data->loop);
+      G_LOCK(log_buf);
+      if (g_log_buf) g_string_append(g_log_buf, "EOS\n");
+      G_UNLOCK(log_buf);
+      d->exit_code = 0;
+      g_main_loop_quit(d->loop);
       break;
-    case GST_MESSAGE_WARNING: {
-      GError *err;
-      gchar *debug_info;
-      gst_message_parse_warning(msg, &err, &debug_info);
-      g_warning("Warning: %s: %s", err->message, debug_info ? debug_info : "none");
-      g_error_free(err);
-      g_free(debug_info);
+    case GST_MESSAGE_STATE_CHANGED: {
+      if (GST_MESSAGE_SRC(msg) == GST_OBJECT(d->pipeline)) {
+        GstState old_s, new_s;
+        gst_message_parse_state_changed(msg, &old_s, &new_s, NULL);
+        G_LOCK(log_buf);
+        if (g_log_buf)
+          g_string_append_printf(g_log_buf, "State: %s → %s\n",
+                                 gst_element_state_get_name(old_s),
+                                 gst_element_state_get_name(new_s));
+        G_UNLOCK(log_buf);
+      }
       break;
     }
-    default:
-      break;
+    default: break;
   }
-  
   return TRUE;
 }
 
-static gboolean timeout_callback(gpointer user_data) {
-  PipelineThreadData *data = (PipelineThreadData *)user_data;
-  g_print("Pipeline timeout reached\n");
-  g_main_loop_quit(data->loop);
-  return G_SOURCE_REMOVE;
-}
+static gpointer run_thread(gpointer ud) {
+  RunData *d = (RunData *)ud;
+  GstBus *bus = gst_element_get_bus(d->pipeline);
+  gst_bus_add_watch(bus, bus_cb, d);
 
-static gpointer pipeline_thread_func(gpointer user_data) {
-  PipelineThreadData *data = (PipelineThreadData *)user_data;
-  
-  // Create main loop
-  data->loop = g_main_loop_new(NULL, FALSE);
-
-  // Get bus and add watch
-  GstBus *bus = gst_element_get_bus(data->pipeline);
-  gst_bus_add_watch(bus, bus_message_handler, data);
-  
-  // Set pipeline to playing
-  GstStateChangeReturn ret = gst_element_set_state(data->pipeline, GST_STATE_PLAYING);
+  GstStateChangeReturn ret = gst_element_set_state(d->pipeline, GST_STATE_PLAYING);
   if (ret == GST_STATE_CHANGE_FAILURE) {
-    data->error_message = g_strdup("Failed to set pipeline to playing state");
-    data->exit_code = -1;
-    
-    // Still need to set to NULL for cleanup
-    gst_element_set_state(data->pipeline, GST_STATE_NULL);
-    GstState state;
-    gst_element_get_state(data->pipeline, &state, NULL, GST_SECOND);
-    
+    d->error_message = g_strdup("Failed to set pipeline to PLAYING");
+    d->exit_code = 1;
     gst_bus_remove_watch(bus);
     gst_object_unref(bus);
-    g_main_loop_unref(data->loop);
     return NULL;
   }
-  
-  // Add timeout (5 seconds)
-  g_timeout_add_seconds(5, timeout_callback, data);
-  
-  // Run main loop
-  g_main_loop_run(data->loop);
-  
-  
-  // Read any remaining data from stderr channel
 
-  
-  // Cleanup - set to NULL and wait for state change to complete
-  GstStateChangeReturn cleanup_ret = gst_element_set_state(data->pipeline, GST_STATE_NULL);
-  if (cleanup_ret != GST_STATE_CHANGE_FAILURE) {
-    // Wait for state change to complete (with 5 second timeout)
-    GstState state;
-    gst_element_get_state(data->pipeline, &state, NULL, 5 * GST_SECOND);
-  }
-  
-  // Remove bus watch before unreffing
+  g_main_loop_run(d->loop);
+
+  gst_element_set_state(d->pipeline, GST_STATE_NULL);
+  GstState state;
+  gst_element_get_state(d->pipeline, &state, NULL, 5 * GST_SECOND);
   gst_bus_remove_watch(bus);
   gst_object_unref(bus);
-  g_main_loop_unref(data->loop);
-  
   return NULL;
 }
 
 void run_pipeline(GsRunPipelineRequest *request, GsPipelineOutput *output) {
-  if (!gs_init_done) {
-    gst_init(NULL, NULL);
-    gs_init_done = true;
-  }
-
+  if (!gs_init_done) { gst_init(NULL, NULL); gs_init_done = true; }
   gs_pipeline_output__init(output);
-  
-  if (!request->pipeline || strlen(request->pipeline) == 0) {
-    output->exit_code = -1;
+
+  if (!request->pipeline || !*request->pipeline) {
+    output->exit_code = 1;
     output->error = g_strdup("Pipeline string is empty");
     return;
   }
 
-  // Set GST_DEBUG to 3
   g_setenv("GST_DEBUG", "3", TRUE);
 
-  GError *error = NULL;
-  GstElement *pipeline = gst_parse_launch(request->pipeline, &error);
-  
-  if (error) {
-    output->exit_code = -1;
-    output->error = g_strdup(error->message);
-    g_error_free(error);
+  // Set up log capture
+  G_LOCK(log_buf);
+  if (g_log_buf) g_string_free(g_log_buf, TRUE);
+  g_log_buf = g_string_new("");
+  G_UNLOCK(log_buf);
+
+  gst_debug_set_active(TRUE);
+  gst_debug_add_log_function(pipeline_log_fn, NULL, NULL);
+
+  GError *err = NULL;
+  GstElement *pipeline = gst_parse_launch(request->pipeline, &err);
+  if (err || !pipeline) {
+    output->exit_code = 1;
+    output->error = g_strdup(err ? err->message : "Failed to create pipeline");
+    if (err) g_error_free(err);
+    gst_debug_remove_log_function(pipeline_log_fn);
     return;
   }
 
-  if (!pipeline) {
-    output->exit_code = -1;
-    output->error = g_strdup("Failed to create pipeline");
-    return;
-  }
+  GMainLoop *loop = g_main_loop_new(NULL, FALSE);
 
+  G_LOCK(active_loop);
+  g_active_loop = loop;
+  G_UNLOCK(active_loop);
 
-  
-  // Prepare thread data
-  PipelineThreadData thread_data = {
-    .pipeline = pipeline,
-    .loop = NULL,
-    .debug_output = g_string_new(""),
-    .error_message = NULL,
-    .exit_code = 0
-  };
-  
-  // Run pipeline in thread
-  GThread *thread = g_thread_new("pipeline-thread", pipeline_thread_func, &thread_data);
-  g_thread_join(thread);
-  
-  // Set output from data collected during pipeline run
-  if (thread_data.debug_output->len > 0) {
-    output->output = g_string_free(thread_data.debug_output, FALSE); // FALSE = don't free the string data
-  } else {
-    output->output = g_strdup("No debug output captured");
-    g_string_free(thread_data.debug_output, TRUE);
-  }
-  
-  output->exit_code = thread_data.exit_code;
-  if (thread_data.error_message) {
-    output->error = thread_data.error_message;
-  } else {
-    output->error = g_strdup("");
-  }
+  RunData d = { .pipeline = pipeline, .loop = loop, .exit_code = 0, .error_message = NULL };
 
+  GThread *t = g_thread_new("gst-run", run_thread, &d);
+  g_thread_join(t);
+
+  G_LOCK(active_loop);
+  g_active_loop = NULL;
+  G_UNLOCK(active_loop);
+
+  gst_debug_remove_log_function(pipeline_log_fn);
+  g_main_loop_unref(loop);
   gst_object_unref(pipeline);
+
+  G_LOCK(log_buf);
+  output->output  = g_string_free(g_log_buf, FALSE);
+  g_log_buf = NULL;
+  G_UNLOCK(log_buf);
+
+  output->exit_code   = d.exit_code;
+  output->error       = d.error_message ? d.error_message : g_strdup("");
+}
+
+void stop_pipeline(GsInfo *output) {
+  G_LOCK(active_loop);
+  if (g_active_loop) {
+    g_main_loop_quit(g_active_loop);
+    output->version = g_strdup("stopping");
+  } else {
+    output->version = g_strdup("no pipeline running");
+  }
+  G_UNLOCK(active_loop);
 }

@@ -39,21 +39,32 @@ namespace Aerogel
         private CdpSession _protocolClient;
         private ConnInfo _connInfo;
 
-        private async Task GetConnectionInfo()
+        private async Task GetConnectionInfo(CancellationToken ct = default)
         {
-            // _logger.LogInformation("Setting up remote debugging on port {Port}", _remoteDebuggingPort);
             var url = $"http://127.0.0.1:{_remoteDebuggingPort}/json/version";
-            // _logger.LogInformation("Fetching connection info from {Url}", url);
-            using HttpResponseMessage response = await Util._httpClient.GetAsync(url);
-            response.EnsureSuccessStatusCode();
-            var json = await response.Content.ReadAsStringAsync();
-            _connInfo = JsonSerializer.Deserialize(json, ConnInfoContext.Default.ConnInfo) ?? throw new Exception("Failed to deserialize connection info");
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using HttpResponseMessage response = await Util._httpClient.GetAsync(url, ct);
+                    response.EnsureSuccessStatusCode();
+                    var json = await response.Content.ReadAsStringAsync(ct);
+                    _connInfo = JsonSerializer.Deserialize(json, ConnInfoContext.Default.ConnInfo) ?? throw new Exception("Failed to deserialize connection info");
+                    return;
+                }
+                catch (HttpRequestException) when (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(200, ct);
+                }
+            }
         }
 
-        public async Task SetupRemoteDebugging()
+        public async Task SetupRemoteDebugging(CancellationToken ct = default)
         {
             _logger.LogInformation($"Setting up remote debugging on port {_remoteDebuggingPort}");
-            await GetConnectionInfo();
+            await GetConnectionInfo(ct);
             _logger.LogInformation($"Connected to browser: {_connInfo.Browser} (Protocol Version: {_connInfo.ProtocolVersion})");
             _protocolClient = await CdpSession.ConnectAsync(_connInfo.WebSocketDebuggerUrl.Replace("localhost", "127.0.0.1")); // (new Uri(_connInfo.WebSocketDebuggerUrl.Replace("localhost", "127.0.0.1")), _logger);
             // await _protocolClient.ConnectAsync();

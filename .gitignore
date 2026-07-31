@@ -1,5 +1,6 @@
 bin
 gsnode/js_dist
+gsnode/dist
 demo/js_dist
 *.so
 builddir

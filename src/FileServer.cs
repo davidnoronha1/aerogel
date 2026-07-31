@@ -1,6 +1,7 @@
 
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 namespace Aerogel
 {
     class FileServer
@@ -8,12 +9,14 @@ namespace Aerogel
         private readonly HttpListener _listener = new();
         private readonly string _baseDirectory;
         private readonly string _prefix;
+        private readonly string _origin;
         private readonly ILogger _logger;
 
         public FileServer(ILogger logger, string baseDirectory = "./", string prefix = "http://localhost:8080/")
         {
             _baseDirectory = Path.GetFullPath(baseDirectory);
             _prefix = prefix;
+            _origin = new Uri(_prefix).GetLeftPart(UriPartial.Authority);
             _listener.Prefixes.Add(_prefix);
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
@@ -70,11 +73,35 @@ namespace Aerogel
             }
             else if (File.Exists(requestedPath))
             {
-                await ServeFileAsync(context, requestedPath);
+                if (rawUrl.EndsWith("manifest.json", StringComparison.OrdinalIgnoreCase))
+                    await ServeManifestAsync(context, requestedPath);
+                else
+                    await ServeFileAsync(context, requestedPath);
             }
             else
             {
                 await SendResponseAsync(context, 404, "404 - Not Found");
+            }
+        }
+
+        private async Task ServeManifestAsync(HttpListenerContext context, string filePath)
+        {
+            try
+            {
+                string content = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+                content = Regex.Replace(content, @"https?://localhost:\d+", _origin);
+                byte[] bytes = Encoding.UTF8.GetBytes(content);
+                context.Response.ContentType = "application/manifest+json";
+                context.Response.ContentLength64 = bytes.Length;
+                await context.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
+            }
+            catch
+            {
+                await SendResponseAsync(context, 500, "500 - Internal Server Error");
+            }
+            finally
+            {
+                context.Response.OutputStream.Close();
             }
         }
 
