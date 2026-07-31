@@ -1,0 +1,191 @@
+{
+  "nested": {
+    "start_scan_request": {
+      "fields": {
+        "path": {
+          "type": "string",
+          "id": 1
+        }
+      }
+    },
+    "scan_ack": {
+      "fields": {
+        "ok": {
+          "type": "bool",
+          "id": 1
+        },
+        "error": {
+          "type": "string",
+          "id": 2
+        },
+        "rootNodeId": {
+          "type": "uint32",
+          "id": 3,
+          "protoName": "root_node_id"
+        }
+      }
+    },
+    "scan_progress": {
+      "fields": {
+        "done": {
+          "type": "bool",
+          "id": 1
+        },
+        "filesScanned": {
+          "type": "uint32",
+          "id": 2,
+          "protoName": "files_scanned"
+        },
+        "dirsScanned": {
+          "type": "uint32",
+          "id": 3,
+          "protoName": "dirs_scanned"
+        },
+        "bytesScanned": {
+          "type": "uint64",
+          "id": 4,
+          "protoName": "bytes_scanned"
+        },
+        "currentPath": {
+          "type": "string",
+          "id": 5,
+          "protoName": "current_path"
+        }
+      }
+    },
+    "get_tree_node_request": {
+      "fields": {
+        "nodeId": {
+          "type": "uint32",
+          "id": 1,
+          "protoName": "node_id"
+        }
+      }
+    },
+    "tree_node_child": {
+      "fields": {
+        "nodeId": {
+          "type": "uint32",
+          "id": 1,
+          "protoName": "node_id"
+        },
+        "name": {
+          "type": "string",
+          "id": 2
+        },
+        "size": {
+          "type": "uint64",
+          "id": 3
+        },
+        "isDir": {
+          "type": "bool",
+          "id": 4,
+          "protoName": "is_dir"
+        },
+        "isSymlink": {
+          "type": "bool",
+          "id": 5,
+          "protoName": "is_symlink"
+        },
+        "complete": {
+          "type": "bool",
+          "id": 6
+        },
+        "isAggregate": {
+          "type": "bool",
+          "id": 7,
+          "protoName": "is_aggregate"
+        }
+      }
+    },
+    "tree_node_children": {
+      "fields": {
+        "ok": {
+          "type": "bool",
+          "id": 1
+        },
+        "error": {
+          "type": "string",
+          "id": 2
+        },
+        "children": {
+          "rule": "repeated",
+          "type": "tree_node_child",
+          "id": 3
+        },
+        "totalChildCount": {
+          "type": "uint32",
+          "id": 4,
+          "protoName": "total_child_count"
+        }
+      }
+    },
+    "get_node_path_request": {
+      "fields": {
+        "nodeId": {
+          "type": "uint32",
+          "id": 1,
+          "protoName": "node_id"
+        }
+      }
+    },
+    "node_path_result": {
+      "fields": {
+        "ok": {
+          "type": "bool",
+          "id": 1
+        },
+        "path": {
+          "type": "string",
+          "id": 2
+        }
+      }
+    },
+    "path_request": {
+      "fields": {
+        "path": {
+          "type": "string",
+          "id": 1
+        }
+      }
+    },
+    "op_result": {
+      "fields": {
+        "ok": {
+          "type": "bool",
+          "id": 1
+        },
+        "error": {
+          "type": "string",
+          "id": 2
+        }
+      }
+    },
+    "pick_folder_result": {
+      "fields": {
+        "result": {
+          "type": "status",
+          "id": 1
+        },
+        "path": {
+          "type": "string",
+          "id": 2
+        },
+        "error": {
+          "type": "string",
+          "id": 3
+        }
+      },
+      "nested": {
+        "status": {
+          "values": {
+            "OK": 0,
+            "CANCELLED": 1,
+            "UNAVAILABLE": 2,
+            "ERROR": 3
+          }
+        }
+      }
+    }
+  }
+}
