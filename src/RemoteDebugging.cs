@@ -1,14 +1,10 @@
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CdpClient;
 
 namespace Aerogel
 {
-    partial class Util
-    {
-        static public readonly HttpClient _httpClient = new HttpClient();
-    }
-
     [JsonSerializable(typeof(ConnInfo))]
     internal partial class ConnInfoContext : JsonSerializerContext
     {
@@ -48,13 +44,11 @@ namespace Aerogel
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    using HttpResponseMessage response = await Util._httpClient.GetAsync(url, ct);
-                    response.EnsureSuccessStatusCode();
-                    var json = await response.Content.ReadAsStringAsync(ct);
+                    var json = await Util.HttpGetAsync(url, ct);
                     _connInfo = JsonSerializer.Deserialize(json, ConnInfoContext.Default.ConnInfo) ?? throw new Exception("Failed to deserialize connection info");
                     return;
                 }
-                catch (HttpRequestException) when (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+                catch (Exception ex) when (ex is SocketException or IOException or HttpStatusException && DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
                 {
                     await Task.Delay(200, ct);
                 }
@@ -90,10 +84,18 @@ namespace Aerogel
 
                 _windowId = (await _pageClient.SendAsync("Browser.getWindowForTarget")).GetProperty("windowId").GetInt32();
                 await _pageClient.SendAsync("Page.enable");
-                await _pageClient.SendAsync("Runtime.addBinding", ("name", "🦆💬"));
+                // CDP is now purely the control plane: attach, inject, window management.
+                // No Runtime.addBinding and no Runtime.enable — the outbox/blobStore
+                // signalling those existed for is gone, and application data goes over the
+                // bridge socket instead.
                 await _pageClient.SendAsync("Page.addScriptToEvaluateOnNewDocument", ("source", BuildJSApiSource()), ("persistScript", true));
-                await _pageClient.SendAsync("Runtime.enable");
-                RegisterBinding();
+
+                // The browser is launched with --app=<url>, so the first document is already
+                // loading by the time we attach — and addScriptToEvaluateOnNewDocument only
+                // affects documents created *after* it is registered. Without this reload the
+                // shim is missing from the very first page, which is a startup race that
+                // happens to be won or lost on timing.
+                await _pageClient.SendAsync("Page.reload");
                 _logger.LogInformation($"Remote debugging API setup complete. Session ID: {_sessionId}, Window ID: {_windowId}");
             }
             catch (Exception ex)

@@ -33,6 +33,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The browser-side arena runtime ships as a resource so it stays real, lintable
+         JavaScript instead of a string literal inside JSApi.cs. -->
+    <EmbeddedResource Include="runtime/aerogel.js" LogicalName="aerogel.js" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- This project lives at the repo root, so the SDK's default **/*.cs glob would
          otherwise compile the vendored CDP sources into the host as well as reference
          the assembly, giving CS0436 on every type. -->
@@ -42,8 +48,6 @@
   <ItemGroup>
   <!-- Vendored into this repo (was ../cdp, an untracked sibling directory). -->
   <ProjectReference Include="cdp/CdpClient.csproj" />
-    <PackageReference Include="NJsonSchema" Version="11.3.2" />
-    <PackageReference Include="System.CommandLine" Version="2.0.2" />
   </ItemGroup>
 
    <!--

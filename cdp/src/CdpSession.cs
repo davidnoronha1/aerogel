@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
-using System.Net.WebSockets;
-using System.Text;
+using System.Net.Sockets;
 using System.Text.Json;
 
 namespace CdpClient
@@ -31,19 +30,18 @@ namespace CdpClient
     /// </summary>
     public class CdpSession : IDisposable
     {
-        private readonly ClientWebSocket _socket;
+        private readonly RawWebSocket _socket;
         private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
         private readonly ConcurrentDictionary<string, List<Subscription>> _handlers = new();
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private readonly CancellationTokenSource _cts = new();
         private int _nextId;
 
-        private CdpSession(ClientWebSocket socket) => _socket = socket;
+        private CdpSession(RawWebSocket socket) => _socket = socket;
 
         public static async Task<CdpSession> ConnectAsync(string url, CancellationToken ct = default)
         {
-            var socket = new ClientWebSocket();
-            await socket.ConnectAsync(new Uri(url), ct);
+            var socket = await RawWebSocket.ConnectAsync(new Uri(url), ct);
             var session = new CdpSession(socket);
             _ = session.ReadLoopAsync();
             return session;
@@ -66,7 +64,7 @@ namespace CdpClient
             await _sendLock.WaitAsync(_cts.Token);
             try
             {
-                await _socket.SendAsync(payload, WebSocketMessageType.Text, true, _cts.Token);
+                await _socket.SendAsync(payload, WsMessageType.Text, true, _cts.Token);
             }
             catch
             {
@@ -129,16 +127,16 @@ namespace CdpClient
             var chunk = new byte[64 * 1024];
             try
             {
-                while (_socket.State == WebSocketState.Open && !_cts.IsCancellationRequested)
+                while (_socket.State == WsState.Open && !_cts.IsCancellationRequested)
                 {
                     // CDP messages get large — the legacy bridge path pushes base64 payloads
                     // through Runtime.evaluate — so reassemble fragments before parsing.
                     using var ms = new MemoryStream();
-                    WebSocketReceiveResult result;
+                    WsReceiveResult result;
                     do
                     {
                         result = await _socket.ReceiveAsync(chunk, _cts.Token);
-                        if (result.MessageType == WebSocketMessageType.Close) return;
+                        if (result.MessageType == WsMessageType.Close) return;
                         ms.Write(chunk, 0, result.Count);
                     } while (!result.EndOfMessage);
 
@@ -146,7 +144,8 @@ namespace CdpClient
                 }
             }
             catch (OperationCanceledException) { }
-            catch (WebSocketException) { }
+            catch (IOException) { }
+            catch (SocketException) { }
             finally
             {
                 FailAllPending(new IOException("CDP connection closed"));

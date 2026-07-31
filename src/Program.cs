@@ -1,6 +1,4 @@
-﻿using System.CommandLine;
-
-namespace Aerogel
+﻿namespace Aerogel
 {
     class Application
     {
@@ -36,7 +34,11 @@ namespace Aerogel
             int bridgePort = port;
 
             if (nativeCapabilities != null)
+            {
                 bridge = new BridgeServer(nativeCapabilities, _logger, appOrigin);
+                // Lets native code publish bulk buffers as blob handles (ag_blob).
+                bridge.InstallHostApi();
+            }
 
             if (fileServer)
             {
@@ -82,79 +84,96 @@ namespace Aerogel
             nativeCapabilities?.Dispose();
         }
 
-        public async Task<int> AMain(string[] args)
+        /// Minimal hand-rolled replacement for System.CommandLine: this app only ever needs
+        /// three flat "--name value" / "--name=value" options, so pulling in a general-purpose
+        /// parser costs more binary size than it's worth.
+        private static Dictionary<string, string?> ParseOptions(string[] args, params string[] knownOptions)
         {
+            var known = new HashSet<string>(knownOptions, StringComparer.Ordinal);
+            var result = new Dictionary<string, string?>(StringComparer.Ordinal);
 
-            var command = new RootCommand
+            for (int i = 0; i < args.Length; i++)
             {
-                Description = "Aerogel Development Environment",
-            };
+                var arg = args[i];
+                if (!arg.StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException($"Unexpected argument: {arg}");
 
-            var configOption = new Option<string>("--config")
-            {
-                Description = "Path to configuration file",
-                Required = true
-            };
-            var workingDirOption = new Option<DirectoryInfo?>("--workingDir")
-            {
-                Description = "Working directory to switch to before startup"
-            };
-            var browserPrefixOption = new Option<string?>("--browserPrefix")
-            {
-                Description = "Prefix browser arguments with this value"
-            };
-            command.Options.Add(configOption);
-            command.Options.Add(workingDirOption);
-            command.Options.Add(browserPrefixOption);
-
-
-            command.SetAction(async (parseResult) =>
-            {
-                var workingDir = parseResult.GetValue(workingDirOption);
-                if (workingDir != null)
+                string name;
+                string? value;
+                var eqIdx = arg.IndexOf('=');
+                if (eqIdx >= 0)
                 {
-                    if (!workingDir.Exists)
-                    {
-                        throw new DirectoryNotFoundException($"Working directory not found: {workingDir.FullName}");
-                    }
-
-                    Directory.SetCurrentDirectory(workingDir.FullName);
-                    _logger.LogInformation("Changed working directory to {WorkingDir}", workingDir.FullName);
-                }
-
-                var configFile = parseResult.GetValue(configOption);
-                var browserPrefix = parseResult.GetValue(browserPrefixOption);
-                if (string.IsNullOrWhiteSpace(configFile))
-                {
-                    throw new ArgumentException("Config file not given.");
-                }
-                var configFileInfo = new FileInfo(configFile);
-                _logger.LogInformation("Loading configuration from ", configFileInfo.FullName);
-                var config = Configuration.FromFile(configFileInfo);
-                if (config.Get("performInstallOnFirstRun", false))
-                {
-                    var install = new Installer(_logger, config);
-                    if (!Directory.Exists(config.BrowserDataDir))
-                    {
-                        _logger.LogInformation("No browser data dir found, assuming is first run, starting installation");
-                        await install.PerformInstallation();
-                    }
-                    else if (config.Get("verifyShortcutsOnRun", false))
-                    {
-                        _logger.LogInformation("Verifying shortcuts on run");
-                        await install.InstallShortcuts();
-                        await Microapp(_logger, config, browserPrefix);
-                    }
-                    
+                    name = arg.Substring(2, eqIdx - 2);
+                    value = arg.Substring(eqIdx + 1);
                 }
                 else
                 {
+                    name = arg.Substring(2);
+                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        value = args[++i];
+                    }
+                    else
+                    {
+                        value = null;
+                    }
+                }
+
+                if (!known.Contains(name))
+                    throw new ArgumentException($"Unknown option: --{name}");
+
+                result[name] = value;
+            }
+
+            return result;
+        }
+
+        public async Task<int> AMain(string[] args)
+        {
+            var options = ParseOptions(args, "config", "workingDir", "browserPrefix");
+
+            if (options.TryGetValue("workingDir", out var workingDirPath) && workingDirPath != null)
+            {
+                var workingDir = new DirectoryInfo(workingDirPath);
+                if (!workingDir.Exists)
+                {
+                    throw new DirectoryNotFoundException($"Working directory not found: {workingDir.FullName}");
+                }
+
+                Directory.SetCurrentDirectory(workingDir.FullName);
+                _logger.LogInformation("Changed working directory to {WorkingDir}", workingDir.FullName);
+            }
+
+            options.TryGetValue("config", out var configFile);
+            options.TryGetValue("browserPrefix", out var browserPrefix);
+            if (string.IsNullOrWhiteSpace(configFile))
+            {
+                throw new ArgumentException("Config file not given.");
+            }
+            var configFileInfo = new FileInfo(configFile);
+            _logger.LogInformation("Loading configuration from ", configFileInfo.FullName);
+            var config = Configuration.FromFile(configFileInfo);
+            if (config.Get("performInstallOnFirstRun", false))
+            {
+                var install = new Installer(_logger, config);
+                if (!Directory.Exists(config.BrowserDataDir))
+                {
+                    _logger.LogInformation("No browser data dir found, assuming is first run, starting installation");
+                    await install.PerformInstallation();
+                }
+                else if (config.Get("verifyShortcutsOnRun", false))
+                {
+                    _logger.LogInformation("Verifying shortcuts on run");
+                    await install.InstallShortcuts();
                     await Microapp(_logger, config, browserPrefix);
                 }
-            });
+            }
+            else
+            {
+                await Microapp(_logger, config, browserPrefix);
+            }
 
-            ParseResult result = command.Parse(args);
-            return await result.InvokeAsync();
+            return 0;
         }
 
         public static async Task<int> Main(string[] args)

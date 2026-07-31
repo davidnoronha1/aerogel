@@ -4,8 +4,11 @@ using System.Text;
 using System.Text.RegularExpressions;
 namespace Aerogel
 {
-    class FileServer
+    partial class FileServer
     {
+        [GeneratedRegex(@"https?://localhost:\d+")]
+        private static partial Regex LocalhostOriginRegex();
+
         private readonly HttpListener _listener = new();
         private readonly string _baseDirectory;
         private readonly string _prefix;
@@ -100,7 +103,7 @@ namespace Aerogel
             try
             {
                 string content = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
-                content = Regex.Replace(content, @"https?://localhost:\d+", _origin);
+                content = LocalhostOriginRegex().Replace(content, _origin);
                 byte[] bytes = Encoding.UTF8.GetBytes(content);
                 context.Response.ContentType = "application/manifest+json";
                 context.Response.ContentLength64 = bytes.Length;
