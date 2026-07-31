@@ -46,4 +46,4 @@ run-published:
 run-native: build-native
 	./native/builddir/native
 
-build: build-proto build-native
+build: build-native

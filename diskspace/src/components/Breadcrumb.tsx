@@ -12,7 +12,7 @@ export default function Breadcrumb({ trail, onJump }: BreadcrumbProps) {
   return (
     <div className="breadcrumb">
       {trail.map((entry, i) => (
-        <span key={entry.nodeId} className="breadcrumb__segment">
+        <span key={`${i}-${entry.nodeId}`} className="breadcrumb__segment">
           <button
             className="breadcrumb__button"
             disabled={i === trail.length - 1}

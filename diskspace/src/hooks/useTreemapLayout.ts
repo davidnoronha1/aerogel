@@ -104,3 +104,50 @@ function worstRatioForRow(row: ScaledItem[], rowSum: number, shortSide: number):
   }
   return worst;
 }
+
+// ---------------------------------------------------------------------------
+// Area compression
+// ---------------------------------------------------------------------------
+//
+// A folder is often dominated by one entry (node_modules at 94%), which squashes
+// every sibling into an unreadable sliver. The obvious fix — clamp the biggest
+// tile to some maximum share — is wrong, and badly so: clamping frees area that
+// has to go *somewhere*, and with few siblings it lands on whatever is left. A
+// folder holding an 88.5 MB binary and a 24 B stub gave the stub 40% of the
+// canvas, because it was the only other child. A cap is not monotonic in size.
+//
+// Instead, compress the dynamic range: displayed area is proportional to
+// size^gamma. That is strictly monotonic (bigger is always bigger, and equal
+// sizes are always equal), so size never stops mattering, while a big gamma
+// gap still shrinks dramatically:
+//
+//   88.5 MB vs 24 B   true ratio 3.7e6 : 1   at gamma 0.7  ->  ~4e4 : 1  (invisible)
+//   94% vs 199 others                        at gamma 0.7  ->  ~50% vs 50%
+//
+// Sizes are normalised before the power so the result is scale-invariant: the
+// same folder lays out identically whether measured in bytes or megabytes.
+
+export interface CompressedItem extends LayoutInput {
+  /** True when this tile is drawn materially smaller than its true share, so the
+   *  renderer can mark it — the only case a viewer is likely to misread. */
+  shrunk: boolean;
+}
+
+export function compressAreas(items: LayoutInput[], gamma: number): CompressedItem[] {
+  const plain = () => items.map((i) => ({ ...i, shrunk: false }));
+  if (items.length <= 1 || !(gamma > 0) || gamma >= 1) return plain();
+
+  const values = items.map((i) => (i.value > 0 ? i.value : 0));
+  const total = values.reduce((a, b) => a + b, 0);
+  if (total <= 0) return plain();
+
+  const weights = values.map((v) => Math.pow(v / total, gamma));
+  const wsum = weights.reduce((a, b) => a + b, 0);
+  if (!(wsum > 0)) return plain();
+
+  return items.map((it, i) => {
+    const trueFrac = values[i] / total;
+    const shown = weights[i] / wsum;
+    return { ...it, value: shown, shrunk: trueFrac > 0.05 && shown < trueFrac * 0.75 };
+  });
+}

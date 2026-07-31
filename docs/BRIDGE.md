@@ -194,8 +194,10 @@ exist here.
 
 - *You want the browser to consume them* (image, video, font, a file to
   download, anything you'd hand to `createImageBitmap`): use a **blob handle**.
-  Set flag bit 0 on the request; the host calls the native fn, parks the
-  `(ptr, len)` in a one-shot handle table, and returns a URL:
+  Native calls `ag_blob(data, len, "image/png", AG_BLOB_OWNED)`, which routes to
+  the host through the callback table installed at load, parks the `(ptr, len,
+  mime)` in a one-shot table, and returns a `u64` the message carries as a `blob`
+  field. The JS accessor turns it into a URL:
 
   ```
   GET /_aerogel/blob/{id}
@@ -212,7 +214,21 @@ exist here.
 
 ---
 
-## 4. The schema layer — three positions, cheapest first
+## 4. The schema layer — implemented: flat arena
+
+**Status: done.** `runtime/aerogel.h` + `runtime/aerogel.js` implement the flat
+arena described as option (c) below, and `diskspace` runs on it. There is no
+`app.proto`, no `protoc-c`, no `protobufjs-cli`, no `pbts`, and no generated
+files: the schema is C macros in `native/src/schema.h`, and the layout is
+published at runtime from descriptors the compiler filled in.
+
+`demo/` and `gsnode/` still use protobuf-c and their own `native.h`. That works
+unchanged — the bridge only moves bytes, and `callFn` remains the raw layer
+beneath the schema-driven `call`.
+
+The original three options are kept below for the reasoning.
+
+### The options as originally assessed
 
 Do this **after** step 1, and measure first (§5). If the transport fix moves you
 from ~1 ms to ~30 µs per call, the format may genuinely stop mattering.

@@ -1,10 +1,11 @@
+using System.Reflection;
+
 namespace Aerogel
 {
   partial class BrowserConn
   {
     /// <summary>
-    /// ws:// URL of the bridge data plane, or null when the file server is disabled — in
-    /// which case the shim silently falls back to the legacy CDP path below.
+    /// ws:// URL of the bridge data plane.
     /// </summary>
     public string? BridgeUrl { get; set; }
 
@@ -16,58 +17,64 @@ namespace Aerogel
     public string? BridgeToken { get; set; }
 
     /// <summary>
-    /// http:// origin of the bridge listener. Equal to the app's own origin when the file
-    /// server hosts the bridge; a separate port when Vite is serving the page. blobUrl()
-    /// prefixes handle paths with this so the URL works in both cases.
+    /// http:// origin of the bridge listener — equal to the app's own origin when the file
+    /// server hosts the bridge, a separate port when Vite is serving the page. Blob handle
+    /// fields are resolved against this.
     /// </summary>
     public string? BridgeOrigin { get; set; }
 
+    /// <summary>
+    /// The arena runtime (runtime/aerogel.js) ships as an embedded resource rather than a
+    /// string literal here, so it stays real, lintable JavaScript.
+    /// </summary>
+    private static string LoadRuntimeJs()
+    {
+      var asm = Assembly.GetExecutingAssembly();
+      var name = Array.Find(asm.GetManifestResourceNames(), n => n.EndsWith("aerogel.js", StringComparison.Ordinal))
+                 ?? throw new InvalidOperationException("Embedded resource 'aerogel.js' not found.");
+      using var stream = asm.GetManifestResourceStream(name)!;
+      using var reader = new StreamReader(stream);
+      return reader.ReadToEnd();
+    }
+
     private string BuildJSApiSource() =>
-        JSApiTemplate
+        LoadRuntimeJs() + "\n" + ShimTemplate
             .Replace("__AEROGEL_BRIDGE_URL__", BridgeUrl ?? "")
             .Replace("__AEROGEL_BRIDGE_ORIGIN__", BridgeOrigin ?? "")
             .Replace("__AEROGEL_BRIDGE_TOKEN__", BridgeToken ?? "");
 
-    // Kept verbatim from the original shim: callFn(name, Uint8Array) -> Promise<Uint8Array>.
-    // diskscan.ts and gst.ts are unchanged; they just stop paying for five CDP round-trips
-    // and two base64 conversions per call.
-    private const string JSApiTemplate = """
-      console.log(
-       "%c🦆 DUCKTAPE API LOADED",
-       "font-size: 32px; font-weight: bold; color: #FF7F50;"
-       );
+    // Two layers, deliberately:
+    //
+    //   callFn(name, Uint8Array) -> Promise<Uint8Array>   raw bytes, format-agnostic
+    //   call(name, object)       -> Promise<View>         arena messages, schema-driven
+    //
+    // The bridge only ever moves bytes, so callFn works for any encoding — it is what
+    // gsnode and demo still use with protobuf. call() is the flat-arena layer built on top,
+    // using descriptors the native library emits at load time.
+    private const string ShimTemplate = """
       window["🦆"] = {
-        // --- legacy CDP fallback state (used only if the bridge socket is unavailable) ---
-        outbox: [],
-        callbacks: {},
-        blobStore: [],
-        nBlobId: 0,
-        nId: 0,
-
-        // --- bridge data plane ---
         _url: "__AEROGEL_BRIDGE_URL__",
         _origin: "__AEROGEL_BRIDGE_ORIGIN__",
         _token: "__AEROGEL_BRIDGE_TOKEN__",
         _ws: null,
-        _fnIds: null,
+        _fns: null,
+        _schema: null,
         manifest: null,
         _pending: new Map(),
-        _tok: 1,
-        _ready: null,
+        _tok: 0,
+        ready: null,
 
         _connect() {
-          if (!this._url) return Promise.resolve(false);
-          return new Promise((resolve) => {
+          return new Promise((resolve, reject) => {
             let ws;
             try {
               ws = new WebSocket(this._url);
             } catch (e) {
-              console.warn("[🦆] bridge unavailable, using CDP fallback", e);
-              return resolve(false);
+              return reject(new Error("[🦆] could not open the bridge socket: " + e.message));
             }
             ws.binaryType = "arraybuffer";
             let settled = false;
-            const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+            const fail = (m) => { if (!settled) { settled = true; reject(new Error(m)); } };
 
             ws.onopen = () => ws.send(this._token);
 
@@ -75,136 +82,99 @@ namespace Aerogel
               // The one text frame is the post-handshake manifest; everything after is binary.
               if (typeof ev.data === "string") {
                 this.manifest = JSON.parse(ev.data);
-                this._fnIds = new Map(this.manifest.functions.map((f) => [f.name, f.id]));
+                this._fns = new Map(this.manifest.functions.map((f) => [f.name, f]));
+                this._schema = AEROGEL.compileSchema(this.manifest.messages || [], this._origin);
                 this._ws = ws;
-                console.log(`[🦆] bridge ready, ${this.manifest.functions.length} native fns`);
-                return done(true);
+                settled = true;
+                console.log(
+                  `%c🦆 aerogel ready`,
+                  "font-weight:bold;color:#FF7F50",
+                  `${this.manifest.functions.length} fns, ${(this.manifest.messages || []).length} messages`
+                );
+                return resolve(this);
               }
               this._onFrame(ev.data);
             };
 
-            ws.onerror = () => {
-              if (!settled) console.warn("[🦆] bridge socket failed; falling back to the CDP path");
-              done(false);
-            };
+            ws.onerror = () => fail("[🦆] bridge socket error");
             ws.onclose = () => {
               this._ws = null;
-              for (const p of this._pending.values()) p.reject(new Error("bridge closed"));
+              for (const p of this._pending.values()) p.reject(new Error("[🦆] bridge closed"));
               this._pending.clear();
-              if (!settled) console.warn("[🦆] bridge rejected the connection (bad token?); falling back to the CDP path");
-              done(false);
+              fail("[🦆] bridge rejected the connection (bad token or origin)");
             };
           });
         },
 
         // response frame: u32 token | u16 status | u16 flags | payload
-        _onFrame(buf) {
-          const view = new DataView(buf);
-          const token = view.getUint32(0, true);
-          const status = view.getUint16(4, true);
-          const flags = view.getUint16(6, true);
-          const body = new Uint8Array(buf, 8);
+        _onFrame(frame) {
+          const v = new DataView(frame, 0, 8);
+          const token = v.getUint32(0, true);
+          const status = v.getUint16(4, true);
           const p = this._pending.get(token);
           if (!p) return;
           this._pending.delete(token);
-          if (status === 1) p.reject(new Error(new TextDecoder().decode(body)));
-          // Blob handle: absolute so it works when the bridge is on its own port (Vite mode).
-          else if (flags & 1) p.resolve(this._origin + new TextDecoder().decode(body));
-          else p.resolve(body);
+          if (status === 1) {
+            p.reject(new Error(new TextDecoder().decode(new Uint8Array(frame, 8))));
+          } else {
+            p.resolve(frame);
+          }
         },
 
+        _nextToken() {
+          // Token 0 is reserved for unsolicited pushes from the host.
+          this._tok = (this._tok + 1) >>> 0 || 1;
+          return this._tok;
+        },
+
+        _await(token, ws, payload) {
+          return new Promise((resolve, reject) => {
+            this._pending.set(token, { resolve, reject });
+            ws.send(payload);
+          });
+        },
+
+        // --- raw byte layer -------------------------------------------------
         // request frame: u32 token | u16 fnId | u16 flags | payload
-        _send(name, params, flags) {
-          const fnId = this._fnIds.get(name);
-          if (fnId === undefined) {
-            return Promise.reject(new Error(`[🦆] unknown native function '${name}'`));
-          }
+        async callFn(name, params) {
+          await this.ready;
+          const fn = this._fns.get(name);
+          if (!fn) throw new Error(`[🦆] unknown native function '${name}'`);
           const body = params
             ? (params instanceof Uint8Array ? params : new Uint8Array(params))
             : new Uint8Array(0);
           const frame = new Uint8Array(8 + body.length);
-          const view = new DataView(frame.buffer);
-          const token = this._tok = (this._tok + 1) >>> 0;
-          view.setUint32(0, token, true);
-          view.setUint16(4, fnId, true);
-          view.setUint16(6, flags, true);
+          const v = new DataView(frame.buffer);
+          const token = this._nextToken();
+          v.setUint32(0, token, true);
+          v.setUint16(4, fn.id, true);
+          v.setUint16(6, 0, true);
           frame.set(body, 8);
-          return new Promise((resolve, reject) => {
-            this._pending.set(token, { resolve, reject });
-            this._ws.send(frame);
-          });
+          const reply = await this._await(token, this._ws, frame);
+          return new Uint8Array(reply, 8);
         },
 
-        async callFn(name, params) {
-          const ok = await this._ready;
-          if (!ok || !this._ws) return this._legacyCallFn(name, params);
-          return this._send(name, params, 0);
-        },
+        // --- arena message layer --------------------------------------------
+        // Resolves to a lazy view over the reply. Nothing is decoded until a
+        // field is read, so walking 50 000 sizes costs no string allocations.
+        async call(name, input) {
+          await this.ready;
+          const fn = this._fns.get(name);
+          if (!fn) throw new Error(`[🦆] unknown native function '${name}'`);
+          if (!this._schema) throw new Error(`[🦆] '${name}' needs a message schema; none was published`);
 
-        // Bulk native -> browser. Resolves to a URL instead of bytes: hand it to <img>,
-        // createImageBitmap, or fetch(...).arrayBuffer(). The payload streams through the
-        // browser's network stack straight off the native pointer and never enters the JS
-        // heap unless you ask for it. One-shot — the handle is freed after the first read.
-        async blobUrl(name, params) {
-          const ok = await this._ready;
-          if (!ok || !this._ws) throw new Error("[🦆] blobUrl requires the bridge socket");
-          return this._send(name, params, 1);
-        },
+          const arena = fn.inputType === "void"
+            ? this._schema.empty()
+            : this._schema.write(fn.inputType, input || {});
 
-        // --- legacy CDP path -------------------------------------------------------------
-        // Five round-trips, base64 both ways, truncates at 1 MB. Retained only so configs
-        // with fileServer: false keep working.
-        _legacyCallFn(name, params) {
-          const tkn = this.nId++;
-          const blobTkn = this.nBlobId++;
-          this.blobStore.push(new Blob([params]));
-          this.outbox.push({ tkn: tkn, fn: name, msg: blobTkn, kind: 2 });
-          window["🦆💬"]("recv");
-          return new Promise((res) => {
-            window["🦆"].callbacks[tkn.toString()] = res;
-          });
-        },
-        recv(data) {
-          const tkn = data.tkn;
-          const resp = data.msg;
-          const buffer = Uint8Array.from(atob(resp), (c) => c.charCodeAt(0));
-          window["🦆"].callbacks[tkn.toString()](buffer);
-          delete window["🦆"].callbacks[tkn.toString()];
+          const token = this._nextToken();
+          const reply = await this._await(token, this._ws, arena.finish(token, fn.id, 0));
+          return this._schema.read(fn.outputType, reply);
         },
       };
 
-      window["🦆"]._ready = window["🦆"]._connect();
-      window["🦆💬"]('ready');
-      setTimeout(() => {
-        document.dispatchEvent(new CustomEvent("DUCKApiLoaded"));
-        document.addEventListener("DOMContentLoaded", () => {
-          if (Object.hasOwn(window, "on-🦆")) {
-              window["on-🦆"]()
-          }
-        });
-      }, 1000);
+      window["🦆"].ready = window["🦆"]._connect();
+      window["🦆"].ready.catch((e) => console.error(e.message));
       """;
-
-    void RegisterBinding()
-    {
-      _pageClient.On("Runtime.bindingCalled", async ret =>
-      {
-        _logger.LogDebug($"Received binding call: {ret}");
-        var payload = ret.GetProperty("payload").GetString() ?? "";
-
-        switch (payload.Trim())
-        {
-          case "recv":
-            await RecieveNewWorkItem();
-            break;
-          case "ready":
-            _logger.LogInformation("DUCK API is ready in the browser.");
-            break;
-          default:
-            _logger.LogWarning("Unknown binding call received: {Payload}", payload);
-            break;
-        }
-      });
-    }
   }
 }

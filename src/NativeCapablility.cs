@@ -31,6 +31,58 @@ namespace Aerogel
             public required AerogelFunctionDelegate Delegate { get; set; }
         }
 
+        // --- flat-arena message descriptors ------------------------------------------
+        //
+        // Mirrors ag_field / ag_msg in runtime/aerogel.h. The native library emits these
+        // with offsetof(), so the C compiler is the authority on layout and neither the
+        // host nor the browser ever models C padding rules. This is what replaces the
+        // protoc / protobufjs-cli codegen step: the schema ships at runtime.
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AgField
+        {
+            public IntPtr name;
+            public byte type;
+            public byte elemType;
+            public uint offset;
+            public IntPtr msg;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AgMsg
+        {
+            public IntPtr name;
+            public uint size;
+            public uint align;
+            public uint nFields;
+            public IntPtr fields;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr AerogelExportMessagesDelegate();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void AerogelSetHostDelegate(IntPtr hostApi);
+
+        public sealed class MessageField
+        {
+            public required string Name { get; init; }
+            public required byte Type { get; init; }
+            public required byte ElemType { get; init; }
+            public required uint Offset { get; init; }
+            public string? Msg { get; init; }
+        }
+
+        public sealed class MessageDef
+        {
+            public required string Name { get; init; }
+            public required uint Size { get; init; }
+            public required uint Align { get; init; }
+            public required List<MessageField> Fields { get; init; }
+        }
+
+        public List<MessageDef> Messages { get; } = new();
+
         public List<AerogelFunction> ExportedFunctions { get; } = new();
         string _dllPath;
         ILogger _logger;
@@ -54,7 +106,7 @@ namespace Aerogel
                     throw new Exception("Function '__aerogel_export_functions' not found in native library.");
                 }
 
-                _logger.LogInformation("Using protobuf-based export function definitions from native library. ", fnPtr);
+                _logger.LogInformation("Reading exported function table from native library.");
                 var exportDelegate = Marshal.GetDelegateForFunctionPointer<AerogelExportFunctionsDelegate>(fnPtr);
                 IntPtr defsPtr = exportDelegate();
 
@@ -85,8 +137,86 @@ namespace Aerogel
                 }
             }
 
+            LoadMessageDescriptors();
             PrintLoadedFunctions();
-            // TestPacking();
+        }
+
+        /// <summary>
+        /// Reads the message descriptor table, if the library publishes one. Libraries still
+        /// using protobuf-c simply don't export this and get an empty list — the bridge only
+        /// moves bytes, so both formats coexist over one transport.
+        /// </summary>
+        private void LoadMessageDescriptors()
+        {
+            if (!NativeLibrary.TryGetExport(_dllHandle, "__aerogel_export_messages", out IntPtr fnPtr))
+            {
+                _logger.LogInformation("Library publishes no message schema (protobuf-style library).");
+                return;
+            }
+
+            var listPtr = Marshal.GetDelegateForFunctionPointer<AerogelExportMessagesDelegate>(fnPtr)();
+            if (listPtr == IntPtr.Zero) return;
+
+            // Two passes: collect the ag_msg pointers, then resolve nested/element message
+            // references by pointer identity so fields can name their target.
+            var msgPtrs = new List<IntPtr>();
+            for (int i = 0; ; i++)
+            {
+                var p = Marshal.ReadIntPtr(listPtr, i * IntPtr.Size);
+                if (p == IntPtr.Zero) break;
+                msgPtrs.Add(p);
+            }
+
+            var nameByPtr = new Dictionary<IntPtr, string>();
+            foreach (var p in msgPtrs)
+                nameByPtr[p] = Marshal.PtrToStringAnsi(Marshal.PtrToStructure<AgMsg>(p).name) ?? "?";
+
+            int fieldSize = Marshal.SizeOf<AgField>();
+            foreach (var p in msgPtrs)
+            {
+                var m = Marshal.PtrToStructure<AgMsg>(p);
+                var fields = new List<MessageField>((int)m.nFields);
+                for (int i = 0; i < m.nFields; i++)
+                {
+                    var f = Marshal.PtrToStructure<AgField>(IntPtr.Add(m.fields, i * fieldSize));
+                    fields.Add(new MessageField
+                    {
+                        Name = Marshal.PtrToStringAnsi(f.name) ?? "?",
+                        Type = f.type,
+                        ElemType = f.elemType,
+                        Offset = f.offset,
+                        Msg = f.msg != IntPtr.Zero && nameByPtr.TryGetValue(f.msg, out var n) ? n : null,
+                    });
+                }
+
+                Messages.Add(new MessageDef
+                {
+                    Name = nameByPtr[p],
+                    Size = m.size,
+                    Align = m.align,
+                    Fields = fields,
+                });
+            }
+
+            _logger.LogInformation($"Loaded {Messages.Count} message descriptors from {_dllPath}");
+        }
+
+        // Kept alive for the process lifetime: the native side stores this pointer.
+        private IntPtr _hostApiBlock = IntPtr.Zero;
+
+        /// <summary>
+        /// Hands the library its callback table, so native code can publish bulk buffers as
+        /// blob handles (ag_blob in runtime/aerogel.h) instead of inlining them in a message.
+        /// </summary>
+        public unsafe void InstallHostApi(delegate* unmanaged[Cdecl]<IntPtr, uint, IntPtr, int, ulong> publishBlob)
+        {
+            if (!NativeLibrary.TryGetExport(_dllHandle, "__aerogel_set_host", out IntPtr setHost))
+                return;
+
+            _hostApiBlock = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(_hostApiBlock, 0, (IntPtr)publishBlob);
+            Marshal.GetDelegateForFunctionPointer<AerogelSetHostDelegate>(setHost)(_hostApiBlock);
+            _logger.LogInformation("Installed host API (blob publishing) into native library.");
         }
 
         internal static Span<byte> ReadNBytesFromPtr(IntPtr ptr, int count)

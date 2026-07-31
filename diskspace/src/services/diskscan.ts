@@ -1,29 +1,32 @@
-import {
-  start_scan_request,
-  scan_ack,
-  scan_progress,
-  get_tree_node_request,
-  tree_node_children,
-  get_node_path_request,
-  node_path_result,
-  path_request,
-  op_result,
-  pick_folder_result,
-} from "../proto/types";
+// Native call surface.
+//
+// There is no generated code here any more: no app.proto, no protoc-c, no
+// protobufjs static module. The native library publishes its message layout at
+// load time (see native/src/schema.h and runtime/aerogel.h) and the browser
+// runtime compiles accessors from it at handshake. `call()` returns a lazy view
+// over the reply buffer — fields are read straight out of the ArrayBuffer when
+// touched, with no decode pass.
+
+/** A field view over an arena message: camelCase getters, read on access.
+ *  Genuinely untyped at compile time — the field set comes from the descriptor
+ *  the native library publishes at runtime, not from anything TypeScript sees. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MessageView = Record<string, any>;
 
 declare global {
   interface Window {
     "🦆": {
+      /** Schema-driven call: writes an arena request, resolves to a view over the reply. */
+      call(name: string, input?: Record<string, unknown>): Promise<MessageView>;
+      /** Raw byte layer, for libraries that bring their own encoding. */
       callFn(name: string, params?: Uint8Array): Promise<Uint8Array>;
+      ready: Promise<unknown>;
     };
   }
 }
 
-// A plain (non-protobuf-class) shape with size/nodeId normalized to `number` —
-// uint64 fields decode as `number | Long` in the generated types, but this app
-// never bundles the `long` package, so protobufjs's own fallback already hands
-// back plain numbers at runtime (see proto/types.js's `$util.Long ? ... : 0`
-// branch); coercing here just makes that guarantee visible to the type system.
+const duck = () => window["🦆"];
+
 export interface TreeNodeChild {
   nodeId: number;
   name: string;
@@ -34,27 +37,9 @@ export interface TreeNodeChild {
   isAggregate: boolean;
 }
 
-// The native glue's unpack-failure path sets outputDataSize to 0 and leaves
-// outputData uninitialized (see native/src/native.h's AEROGEL_EXPORT macro) —
-// every caller must check for that before handing the buffer to .decode().
-function assertNonEmpty(name: string, response: Uint8Array): void {
-  if (!response || response.length === 0) {
-    throw new Error(`Native call '${name}' returned no data (bad input or native-side error)`);
-  }
-}
-
-async function call(name: string, params?: Uint8Array): Promise<Uint8Array> {
-  const response = await window["🦆"].callFn(name, params);
-  assertNonEmpty(name, response);
-  return response;
-}
-
 export async function startScan(path: string): Promise<{ ok: boolean; error: string; rootNodeId: number }> {
-  const request = start_scan_request.create({ path });
-  const requestData = start_scan_request.encode(request).finish();
-  const response = await call("start_scan", requestData);
-  const result = scan_ack.decode(response);
-  return { ok: result.ok, error: result.error || "", rootNodeId: result.rootNodeId || 0 };
+  const r = await duck().call("start_scan", { path });
+  return { ok: r.ok, error: r.error, rootNodeId: r.rootNodeId };
 }
 
 export async function scanStep(): Promise<{
@@ -64,14 +49,13 @@ export async function scanStep(): Promise<{
   bytesScanned: number;
   currentPath: string;
 }> {
-  const response = await call("scan_step");
-  const result = scan_progress.decode(response);
+  const r = await duck().call("scan_step");
   return {
-    done: result.done,
-    filesScanned: result.filesScanned || 0,
-    dirsScanned: result.dirsScanned || 0,
-    bytesScanned: Number(result.bytesScanned || 0),
-    currentPath: result.currentPath || "",
+    done: r.done,
+    filesScanned: r.filesScanned,
+    dirsScanned: r.dirsScanned,
+    bytesScanned: r.bytesScanned,
+    currentPath: r.currentPath,
   };
 }
 
@@ -81,40 +65,34 @@ export async function getTreeNode(nodeId: number): Promise<{
   children: TreeNodeChild[];
   totalChildCount: number;
 }> {
-  const request = get_tree_node_request.create({ nodeId });
-  const requestData = get_tree_node_request.encode(request).finish();
-  const response = await call("get_tree_node", requestData);
-  const result = tree_node_children.decode(response);
+  const r = await duck().call("get_tree_node", { nodeId });
+  // Materialised into plain objects because App.tsx keeps these in React state
+  // and filters them. For a hot path that only needs one or two fields, the view
+  // itself can be walked directly (`r.children.at(i).size`) with no allocation.
   return {
-    ok: result.ok,
-    error: result.error || "",
-    children: (result.children || []).map((c) => ({
-      nodeId: c.nodeId || 0,
-      name: c.name || "",
-      size: Number(c.size || 0),
-      isDir: !!c.isDir,
-      isSymlink: !!c.isSymlink,
-      complete: !!c.complete,
-      isAggregate: !!c.isAggregate,
-    })),
-    totalChildCount: result.totalChildCount || 0,
+    ok: r.ok,
+    error: r.error,
+    children: r.ok ? r.children.map((c: MessageView) => ({
+      nodeId: c.nodeId,
+      name: c.name,
+      size: c.size,
+      isDir: c.isDir,
+      isSymlink: c.isSymlink,
+      complete: c.complete,
+      isAggregate: c.isAggregate,
+    })) : [],
+    totalChildCount: r.totalChildCount,
   };
 }
 
 export async function getNodePath(nodeId: number): Promise<{ ok: boolean; path: string }> {
-  const request = get_node_path_request.create({ nodeId });
-  const requestData = get_node_path_request.encode(request).finish();
-  const response = await call("get_node_path", requestData);
-  const result = node_path_result.decode(response);
-  return { ok: result.ok, path: result.path || "" };
+  const r = await duck().call("get_node_path", { nodeId });
+  return { ok: r.ok, path: r.path };
 }
 
 async function pathOp(fnName: string, path: string): Promise<{ ok: boolean; error: string }> {
-  const request = path_request.create({ path });
-  const requestData = path_request.encode(request).finish();
-  const response = await call(fnName, requestData);
-  const result = op_result.decode(response);
-  return { ok: result.ok, error: result.error || "" };
+  const r = await duck().call(fnName, { path });
+  return { ok: r.ok, error: r.error };
 }
 
 export const revealInFileManager = (path: string) => pathOp("reveal_in_file_manager", path);
@@ -123,11 +101,12 @@ export const openWithDefaultApp = (path: string) => pathOp("open_with_default_ap
 
 export type PickFolderStatus = "OK" | "CANCELLED" | "UNAVAILABLE" | "ERROR";
 
+// Mirrors the status values in native/src/schema.h.
+const PICK_FOLDER_STATUS: PickFolderStatus[] = ["OK", "CANCELLED", "UNAVAILABLE", "ERROR"];
+
 export async function pickFolder(): Promise<{ status: PickFolderStatus; path: string; error: string }> {
-  const response = await call("pick_folder");
-  const result = pick_folder_result.decode(response);
-  const status = pick_folder_result.status[result.result] as PickFolderStatus;
-  return { status, path: result.path || "", error: result.error || "" };
+  const r = await duck().call("pick_folder");
+  return { status: PICK_FOLDER_STATUS[r.result] ?? "ERROR", path: r.path, error: r.error };
 }
 
 // Sentinel node id for the synthetic "N smaller items" aggregate row — must never

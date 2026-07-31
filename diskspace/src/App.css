@@ -300,3 +300,59 @@
 	background: rgba(96, 165, 250, 0.1);
 	border-color: transparent;
 }
+
+/* Zoom readout for the treemap ZUI. Sits over the canvas, out of the way. */
+.treemap__zoom {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 9px;
+  font-size: 11px;
+  color: #cbd5e1;
+  background: rgba(2, 6, 23, 0.72);
+  border: 1px solid #1e293b;
+  border-radius: 5px;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.treemap__zoom-reset {
+  padding: 1px 7px;
+  font-size: 11px;
+  color: #e2e8f0;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.treemap__zoom-reset:hover {
+  background: #334155;
+}
+
+/* "Hide hidden" toggle in the toolbar. */
+.toolbar__toggle {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin-left: auto;
+	padding: 4px 10px;
+	font-size: 12px;
+	color: #cbd5e1;
+	white-space: nowrap;
+	cursor: pointer;
+	user-select: none;
+}
+
+.toolbar__toggle input {
+	margin: 0;
+	cursor: pointer;
+	accent-color: #3b82f6;
+}
+
+.toolbar__toggle:hover {
+	color: #f1f5f9;
+}

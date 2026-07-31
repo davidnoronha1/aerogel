@@ -2,7 +2,8 @@ project('native', 'c',
   version : '0.1',
   default_options : ['warning_level=3', 'c_std=c11'])
 
-protobuf_c = dependency('libprotobuf-c')
+# The flat-arena runtime. No libprotobuf-c, no generated sources.
+aerogel_inc = include_directories('../../runtime', 'src')
 
 platform_srcs = []
 if host_machine.system() in ['linux', 'darwin']
@@ -23,16 +24,14 @@ library('native',
   'src/exports.c',
   'src/scan.c',
   'src/os_hooks.c',
-  'src/app.pb-c.c',
   platform_srcs,
-  dependencies: [ protobuf_c ],
+  include_directories: aerogel_inc,
   install: true)
 
 executable('native',
   'src/_dbg.c',
   'src/scan.c',
   'src/os_hooks.c',
-  'src/app.pb-c.c',
   platform_srcs,
-  dependencies: [ protobuf_c ],
+  include_directories: aerogel_inc,
   install: true)

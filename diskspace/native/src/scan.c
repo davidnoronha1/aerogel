@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "app.pb-c.h"
+#include "aerogel.h"
 #include "platform_fs.h"
 
 // ---------------------------------------------------------------------------
@@ -82,10 +82,6 @@ static char g_path_scratch[4096];
 
 // Reused every get_tree_node call — bounds memory and avoids per-call
 // malloc/free bookkeeping for the repeated-field array. protobuf-c generates
-// `size_t n_children; TreeNodeChild **children;` for repeated fields, so we
-// need both a struct array and a pointer array.
-static TreeNodeChild g_child_scratch[MAX_CHILDREN + 1];
-static TreeNodeChild *g_child_ptrs[MAX_CHILDREN + 1];
 
 // ---------------------------------------------------------------------------
 // Arena helpers
@@ -218,31 +214,33 @@ static bool resolve_path(scan_state *s, uint32_t node_id, const char **out) {
 // RPC: start_scan
 // ---------------------------------------------------------------------------
 
-void start_scan(const StartScanRequest *input, ScanAck *output) {
-    const char *path = (input && input->path && *input->path) ? input->path : NULL;
-    if (!path) {
+void start_scan(aerogel_arena *a, const start_scan_request *input, scan_ack *output) {
+    // Wire strings are not null-terminated; copy out before use.
+    char path_buf[4096];
+    if (!ag_read_str((const uint8_t *)input, input->path, path_buf, sizeof path_buf) || !path_buf[0]) {
         output->ok = false;
-        output->error = "Path is empty";
+        output->error = ag_str(a, "Path is empty");
         return;
     }
+    const char *path = path_buf;
 
     uint64_t root_dev;
     bool is_dir;
     if (!platform_stat_root(path, &root_dev, &is_dir)) {
         output->ok = false;
-        output->error = (char *)platform_last_error();
+        output->error = ag_str(a, platform_last_error());
         return;
     }
     if (!is_dir) {
         output->ok = false;
-        output->error = "Not a directory";
+        output->error = ag_str(a, "Not a directory");
         return;
     }
 
     platform_dir *root_dir = platform_opendir(path);
     if (!root_dir) {
         output->ok = false;
-        output->error = (char *)platform_last_error();
+        output->error = ag_str(a, platform_last_error());
         return;
     }
 
@@ -261,7 +259,7 @@ void start_scan(const StartScanRequest *input, ScanAck *output) {
     g_scan = s;
 
     output->ok = true;
-    output->error = "";
+    output->error = ag_str(a, "");
     output->root_node_id = 0;
 }
 
@@ -275,14 +273,14 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-void scan_step(ScanProgress *output) {
+void scan_step(aerogel_arena *a, scan_progress *output) {
     scan_state *s = g_scan;
     if (!s || s->done) {
         output->done = true;
         output->files_scanned = s ? s->files_scanned : 0;
         output->dirs_scanned = s ? s->dirs_scanned : 0;
         output->bytes_scanned = s ? s->bytes_scanned : 0;
-        output->current_path = "";
+        output->current_path = ag_str(a, "");
         return;
     }
 
@@ -362,9 +360,9 @@ void scan_step(ScanProgress *output) {
 
     if (!s->done && s->stack_len > 0) {
         const char *cur;
-        output->current_path = resolve_path(s, s->stack[s->stack_len - 1].node_id, &cur) ? (char *)cur : "";
+        output->current_path = ag_str(a, resolve_path(s, s->stack[s->stack_len - 1].node_id, &cur) ? cur : "");
     } else {
-        output->current_path = "";
+        output->current_path = ag_str(a, "");
     }
 }
 
@@ -372,23 +370,19 @@ void scan_step(ScanProgress *output) {
 // RPC: get_tree_node
 // ---------------------------------------------------------------------------
 
-void get_tree_node(const GetTreeNodeRequest *input, TreeNodeChildren *output) {
+void get_tree_node(aerogel_arena *a, const get_tree_node_request *input, tree_node_children *output) {
     scan_state *s = g_scan;
     uint32_t node_id = input ? input->node_id : 0;
 
     if (!s || node_id >= s->node_count || node_id == AGGREGATE_NODE_ID) {
         output->ok = false;
-        output->error = "Invalid node id";
-        output->n_children = 0;
-        output->children = NULL;
+        output->error = ag_str(a, "Invalid node id");
         output->total_child_count = 0;
         return;
     }
     if (!(s->nodes[node_id].flags & NODE_FLAG_IS_DIR)) {
         output->ok = false;
-        output->error = "Node is not a directory";
-        output->n_children = 0;
-        output->children = NULL;
+        output->error = ag_str(a, "Node is not a directory");
         output->total_child_count = 0;
         return;
     }
@@ -426,44 +420,51 @@ void get_tree_node(const GetTreeNodeRequest *input, TreeNodeChildren *output) {
     }
 
     uint32_t emit_count = all_count < MAX_CHILDREN ? all_count : MAX_CHILDREN;
-    for (uint32_t i = 0; i < emit_count; i++) {
-        uint32_t id = all_ids[i];
-        TreeNodeChild *c = &g_child_scratch[i];
-        tree_node_child__init(c);
-        c->node_id = id;
-        c->name = (char *)node_name(s, id);
-        c->size = s->nodes[id].size;
-        c->is_dir = (s->nodes[id].flags & NODE_FLAG_IS_DIR) != 0;
-        c->is_symlink = (s->nodes[id].flags & NODE_FLAG_IS_SYMLINK) != 0;
-        c->complete = (s->nodes[id].flags & NODE_FLAG_SUBTREE_DONE) != 0;
-        c->is_aggregate = false;
-        g_child_ptrs[i] = c;
-    }
 
     for (uint32_t i = emit_count; i < all_count; i++) {
         total_size_of_rest += s->nodes[all_ids[i]].size;
     }
 
-    uint32_t out_count = emit_count;
-    if (total_count > emit_count) {
-        TreeNodeChild *agg = &g_child_scratch[emit_count];
-        tree_node_child__init(agg);
-        agg->node_id = AGGREGATE_NODE_ID;
-        static char agg_label[64];
+    bool has_aggregate = total_count > emit_count;
+    uint32_t out_count = emit_count + (has_aggregate ? 1 : 0);
+
+    // No scratch array and no pointer table: the children land directly in the
+    // arena, contiguously, which is what lets the JS side view them in place.
+    uint32_t children_off = AG_ARRAY(a, tree_node_child, out_count, &output->children);
+    if (a->failed) return;
+
+    for (uint32_t i = 0; i < emit_count; i++) {
+        uint32_t id = all_ids[i];
+        // ag_str may realloc the arena, so take the name first and only then
+        // re-derive the element pointer. Holding `c` across ag_str would leave a
+        // dangling pointer — the one sharp edge of the arena format.
+        aerogel_str name = ag_str(a, node_name(s, id));
+        tree_node_child *c = AG_AT(a, children_off, tree_node_child, i);
+        c->node_id      = id;
+        c->name         = name;
+        c->size         = s->nodes[id].size;
+        c->is_dir       = (s->nodes[id].flags & NODE_FLAG_IS_DIR) != 0;
+        c->is_symlink   = (s->nodes[id].flags & NODE_FLAG_IS_SYMLINK) != 0;
+        c->complete     = (s->nodes[id].flags & NODE_FLAG_SUBTREE_DONE) != 0;
+        c->is_aggregate = false;
+    }
+
+    if (has_aggregate) {
+        char agg_label[64];
         snprintf(agg_label, sizeof(agg_label), "%u smaller items", total_count - emit_count);
-        agg->name = agg_label;
-        agg->size = total_size_of_rest;
-        agg->is_dir = false;
-        agg->is_symlink = false;
-        agg->complete = true;
+        aerogel_str name = ag_str(a, agg_label);
+        tree_node_child *agg = AG_AT(a, children_off, tree_node_child, emit_count);
+        agg->node_id      = AGGREGATE_NODE_ID;
+        agg->name         = name;
+        agg->size         = total_size_of_rest;
+        agg->is_dir       = false;
+        agg->is_symlink   = false;
+        agg->complete     = true;
         agg->is_aggregate = true;
-        g_child_ptrs[out_count++] = agg;
     }
 
     output->ok = true;
-    output->error = "";
-    output->n_children = out_count;
-    output->children = g_child_ptrs;
+    output->error = ag_str(a, "");
     output->total_child_count = total_count;
 }
 
@@ -471,23 +472,22 @@ void get_tree_node(const GetTreeNodeRequest *input, TreeNodeChildren *output) {
 // RPC: get_node_path
 // ---------------------------------------------------------------------------
 
-void get_node_path(const GetNodePathRequest *input, NodePathResult *output) {
+void get_node_path(aerogel_arena *a, const get_node_path_request *input, node_path_result *output) {
     scan_state *s = g_scan;
     uint32_t node_id = input ? input->node_id : AGGREGATE_NODE_ID;
 
     const char *path;
     if (!s || !resolve_path(s, node_id, &path)) {
         output->ok = false;
-        output->path = "";
+        output->path = ag_str(a, "");
         return;
     }
     output->ok = true;
-    output->path = (char *)path;
+    output->path = ag_str(a, path);
 }
 
 // ---------------------------------------------------------------------------
 // Cleanup export
 // ---------------------------------------------------------------------------
 
-// __aerogel_free_ptr now lives in native.h (one definition per library, emitted in
-// the single TU that includes it) so every app gets it without opting in.
+// __aerogel_free_ptr lives in runtime/aerogel_export.h, emitted once per library.
