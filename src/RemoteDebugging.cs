@@ -91,7 +91,7 @@ namespace Aerogel
                 _windowId = (await _pageClient.SendAsync("Browser.getWindowForTarget")).GetProperty("windowId").GetInt32();
                 await _pageClient.SendAsync("Page.enable");
                 await _pageClient.SendAsync("Runtime.addBinding", ("name", "🦆💬"));
-                await _pageClient.SendAsync("Page.addScriptToEvaluateOnNewDocument", ("source", this.JSApiSource), ("persistScript", true));
+                await _pageClient.SendAsync("Page.addScriptToEvaluateOnNewDocument", ("source", BuildJSApiSource()), ("persistScript", true));
                 await _pageClient.SendAsync("Runtime.enable");
                 RegisterBinding();
                 _logger.LogInformation($"Remote debugging API setup complete. Session ID: {_sessionId}, Window ID: {_windowId}");

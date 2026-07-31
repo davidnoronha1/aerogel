@@ -120,7 +120,7 @@ namespace Aerogel
             IntPtr outputPtr;
             uint outputLen;
 
-            
+
 
             unsafe {
                 fixed (byte* inputPtr = input)
@@ -141,6 +141,98 @@ namespace Aerogel
             return Convert.ToBase64String(ReadNBytesFromPtr(outputPtr, (int)outputLen));
 
             // NativeLibrary.Free(outputPtr); // Assuming the native function allocates memory for output
+        }
+
+        /// <summary>
+        /// Invokes a native function and hands back the raw (ptr, len) it allocated, without
+        /// copying. The caller owns the pointer and MUST pass it to <see cref="FreeOutput"/>
+        /// once the bytes have been consumed.
+        ///
+        /// This is the path the WebSocket bridge uses. Unlike <see cref="CallByteFn"/> it does
+        /// no base64 conversion and does not park the pointer on <c>_danglingNativePtrs</c> —
+        /// that list only ever grew, so every call through the CDP path leaked until Dispose().
+        /// </summary>
+        public (IntPtr Ptr, uint Len) CallRaw(string name, ReadOnlySpan<byte> input)
+        {
+            var func = GetFunction(name)
+                ?? throw new Exception($"Function '{name}' not found in native library.");
+
+            IntPtr outputPtr;
+            uint outputLen;
+
+            unsafe
+            {
+                fixed (byte* inputPtr = input)
+                {
+                    // A null input pointer is fine for AEROGEL_EXPORTA (no-input) functions —
+                    // their glue never dereferences inputData.
+                    func.Delegate((IntPtr)inputPtr, (uint)input.Length, out outputPtr, out outputLen);
+                }
+            }
+
+            if (outputPtr == IntPtr.Zero) outputLen = 0;
+            return (outputPtr, outputLen);
+        }
+
+        /// <summary>
+        /// Copies a native result into managed memory and frees it immediately.
+        /// </summary>
+        public byte[] CallBytes(string name, ReadOnlySpan<byte> input)
+        {
+            var (ptr, len) = CallRaw(name, input);
+            if (ptr == IntPtr.Zero) return Array.Empty<byte>();
+            try
+            {
+                // len == 0 still has to be freed: the glue does an unconditional
+                // malloc(*outputDataSize), and malloc(0) returns a non-null pointer on
+                // glibc. Zero-length results are routine under proto3 — an all-defaults
+                // message like op_result{ok:false, error:""} encodes to nothing — so
+                // returning early here would leak on every plain failure.
+                if (len == 0) return Array.Empty<byte>();
+
+                var managed = new byte[len];
+                Marshal.Copy(ptr, managed, 0, (int)len);
+                return managed;
+            }
+            finally
+            {
+                FreeOutput(ptr);
+            }
+        }
+
+        private FreePtrDelegate? _freePtr;
+        private bool _freePtrResolved;
+        private bool _warnedNoFreePtr;
+
+        /// <summary>
+        /// Releases a buffer allocated by a native function. No-op (with a one-time warning)
+        /// if the library does not export <c>__aerogel_free_ptr</c> — calling the host's own
+        /// free() on a pointer from another CRT is not safe on Windows.
+        /// </summary>
+        public void FreeOutput(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero) return;
+
+            if (!_freePtrResolved)
+            {
+                _freePtrResolved = true;
+                if (NativeLibrary.TryGetExport(_dllHandle, "__aerogel_free_ptr", out IntPtr fp))
+                    _freePtr = Marshal.GetDelegateForFunctionPointer<FreePtrDelegate>(fp);
+            }
+
+            if (_freePtr == null)
+            {
+                if (!_warnedNoFreePtr)
+                {
+                    _warnedNoFreePtr = true;
+                    _logger.LogWarning(
+                        "Native library does not export '__aerogel_free_ptr'; call results will leak. Rebuild against the current native.h.");
+                }
+                return;
+            }
+
+            try { _freePtr(ptr); }
+            catch (Exception ex) { _logger.LogError(ex, "Failed to free native pointer."); }
         }
 
         public AerogelFunction? GetFunction(string name)

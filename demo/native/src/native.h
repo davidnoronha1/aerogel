@@ -54,6 +54,13 @@ typedef struct {
 } aerogel_float;
 #define _af(x) (aerogel_float){ .value = (x), .header = 'f' }
 
+// Frees a buffer the glue malloc'd for a function's packed output (see the
+// AEROGEL_EXPORT macros below). The host calls this immediately after writing the
+// bytes to the wire, so results no longer accumulate for the life of the process.
+// Never call it on the scan arena or other library-owned storage.
+static inline void __aerogel_free_ptr_impl(void *ptr) { free(ptr); }
+void __aerogel_free_ptr(void *ptr) { __aerogel_free_ptr_impl(ptr); }
+
 #define AEROGEL_MESSAGE_HANDLER void __aerogel_message_handler(uint8_t *inputData, uint32_t inputDataSize, uint8_t **outputData, uint32_t *outputDataSize) 
 
 #define AEROGEL_BEGIN_EXPORT

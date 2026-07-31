@@ -20,16 +20,6 @@ namespace Aerogel
             var launchBrowser = config.LaunchBrowser;
             var loadLibrary = config.LoadLibrary;
 
-            if (fileServer)
-            {
-                _logger.LogInformation("Starting file server for app with id: {AppId} on port {Port} serving directory: {AppDirectory}", appId, port, appDirectory ?? "./www");
-                var server = new FileServer(
-                baseDirectory: appDirectory != null ? new DirectoryInfo(appDirectory).FullName : "./www",
-                prefix: $"http://localhost:{port}/",
-                logger: _logger);
-                tasks.Add(server.StartAsync());
-            }
-
             if (loadLibrary == null || loadLibrary.Count() == 0)
             {
                 _logger.LogWarning("No native specified to load, only launching browser.");
@@ -37,6 +27,36 @@ namespace Aerogel
 
             var nativeCapabilities = loadLibrary != null && loadLibrary.Count() > 0 ? new NativeCapability(new FileInfo(loadLibrary.First()), _logger) : null;
 
+            // The page always lives at http://localhost:{port} — served by our own file server
+            // when fileServer is true, and by Vite otherwise. Either way that is the origin
+            // the bridge accepts connections from.
+            var appOrigin = $"http://localhost:{port}";
+
+            BridgeServer? bridge = null;
+            int bridgePort = port;
+
+            if (nativeCapabilities != null)
+                bridge = new BridgeServer(nativeCapabilities, _logger, appOrigin);
+
+            if (fileServer)
+            {
+                _logger.LogInformation("Starting file server for app with id: {AppId} on port {Port} serving directory: {AppDirectory}", appId, port, appDirectory ?? "./www");
+                var server = new FileServer(
+                baseDirectory: appDirectory != null ? new DirectoryInfo(appDirectory).FullName : "./www",
+                prefix: $"{appOrigin}/",
+                logger: _logger);
+                // Same origin as the app: no extra port, no CORS.
+                server.Bridge = bridge;
+                tasks.Add(server.StartAsync());
+            }
+            else if (bridge != null)
+            {
+                // Vite owns {port}, so the bridge needs its own listener. Every app config
+                // ships fileServer:false, which makes this the normal path — the bridge must
+                // not depend on the file server being enabled.
+                bridgePort = BridgeServer.FindFreePort();
+                tasks.Add(bridge.RunStandaloneAsync(bridgePort));
+            }
 
             if (launchBrowser == true)
             {
@@ -49,7 +69,13 @@ namespace Aerogel
                     dataDir,
                     browserPrefix,
                     nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
-                tasks.Add(browser.LaunchWithDebugging($"http://localhost:{port}/"));
+                if (bridge != null)
+                {
+                    browser.BridgeUrl = $"ws://localhost:{bridgePort}{BridgeServer.WsPath}";
+                    browser.BridgeOrigin = $"http://localhost:{bridgePort}";
+                    browser.BridgeToken = bridge.Secret;
+                }
+                tasks.Add(browser.LaunchWithDebugging($"{appOrigin}/"));
             }
 
             await Task.WhenAll(tasks);

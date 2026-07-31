@@ -12,6 +12,14 @@ namespace Aerogel
         private readonly string _origin;
         private readonly ILogger _logger;
 
+        /// <summary>
+        /// When set, requests under /_aerogel/ are handed to the bridge (WebSocket data plane
+        /// and blob handles) instead of being resolved against the served directory.
+        /// </summary>
+        public BridgeServer? Bridge { get; set; }
+
+        public string Origin => _origin;
+
         public FileServer(ILogger logger, string baseDirectory = "./", string prefix = "http://localhost:8080/")
         {
             _baseDirectory = Path.GetFullPath(baseDirectory);
@@ -44,6 +52,9 @@ namespace Aerogel
 
         private async Task HandleRequestAsync(HttpListenerContext context)
         {
+            if (Bridge != null && Bridge.TryHandle(context))
+                return;
+
             string? rawUrl = Uri.UnescapeDataString(context.Request.RawUrl?.TrimStart('/') ?? "");
             if (string.IsNullOrEmpty(rawUrl) || rawUrl == "/")
             {

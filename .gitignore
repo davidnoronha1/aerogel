@@ -2,7 +2,10 @@ bin
 gsnode/js_dist
 gsnode/dist
 demo/js_dist
+diskspace/dist
 *.so
+*.dylib
+*.dll
 builddir
 node_modules
 obj
