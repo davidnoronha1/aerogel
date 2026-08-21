@@ -5,26 +5,39 @@
 // It drives the same arena API the glue does, so it also doubles as a check
 // that messages round-trip: every result is written into a real arena and read
 // back through the same {offset,length} indirection the browser uses.
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <stdatomic.h>
 
-// The export table itself lives in exports.c; here we only want the prototypes.
+// The export table itself lives in exports.c; here we only want the
+// prototypes, so every export macro is a no-op.
 #define AEROGEL_BEGIN_EXPORT
 #define AEROGEL_EXPORTA(a, b)
 #define AEROGEL_EXPORT(a, b, c)
+#define AEROGEL_EXPORT_ASYNC(a, b, c)
+#define AEROGEL_EXPORTA_ASYNC(a, b)
 #define AEROGEL_END_EXPORT
 #include "exported.h"
+
+// start_scan is async (see runtime/aerogel_export.h): normally
+// AEROGEL_EXPORT_ASYNC generates start_scan_complete in exports.c's
+// translation unit, which this harness doesn't build — so it supplies its
+// own, just recording the result for main()'s wait loop below.
+static atomic_bool g_scan_done = false;
+static scan_result g_scan_result;
+
+void start_scan_complete(uint32_t token, const scan_result *value) {
+    (void)token;
+    g_scan_result = *value;
+    g_scan_done = true; // atomic store; synchronizes-with main()'s load below
+}
 
 // Strings in a message are {offset,length} into the message buffer, so printing
 // one means bounding it with "%.*s" rather than treating it as a C string.
 #define AGS(base, s) (int)(s).len, (const char *)(base) + (s).off
-
-static void print_progress(const uint8_t *base, const scan_progress *p) {
-    printf("  progress: done=%d files=%u dirs=%u bytes=%llu current=%.*s\n",
-           p->done, p->files_scanned, p->dirs_scanned,
-           (unsigned long long)p->bytes_scanned, AGS(base, p->current_path));
-}
 
 static void print_children(uint32_t node_id, int depth) {
     aerogel_arena a;
@@ -80,33 +93,24 @@ int main(int argc, char **argv) {
     req_local.path = ag_str(&in, path);
     memcpy(in.buf + in_root, &req_local, sizeof req_local);
 
-    aerogel_arena a;
-    ag_arena_init(&a, 512);
-    AG_RESERVE_ROOT(&a, scan_ack);
-    scan_ack ack = {0};
-    start_scan(&a, (const start_scan_request *)in.buf, &ack);
-    if (!ack.ok) {
-        fprintf(stderr, "start_scan failed: %.*s\n", AGS(a.buf, ack.error));
+    // start_scan spawns a background thread and replies later via
+    // start_scan_complete, exactly like the real bridge — this harness just
+    // polls a flag instead of holding a WebSocket token open.
+    start_scan((const start_scan_request *)in.buf, /*token=*/1);
+
+    while (!g_scan_done) {
+        struct timespec ts = { 0, 5 * 1000 * 1000 }; // 5ms
+        nanosleep(&ts, NULL);
+    }
+    free(in.buf);
+
+    if (!g_scan_result.ok) {
+        fprintf(stderr, "start_scan failed\n");
         return 1;
     }
-    printf("scan started, root_node_id=%u\n", ack.root_node_id);
-    free(in.buf);
-    free(a.buf);
-
-    int steps = 0;
-    for (;;) {
-        aerogel_arena p;
-        ag_arena_init(&p, 512);
-        AG_RESERVE_ROOT(&p, scan_progress);
-        scan_progress progress = {0};
-        scan_step(&p, &progress);
-        steps++;
-        if (steps <= 5 || progress.done) print_progress(p.buf, &progress);
-        bool done = progress.done;
-        free(p.buf);
-        if (done) break;
-    }
-    printf("scan finished in %d scan_step() calls\n\n", steps);
+    printf("scan finished: files=%u dirs=%u bytes=%llu root_node_id=%u\n\n",
+           g_scan_result.files_scanned, g_scan_result.dirs_scanned,
+           (unsigned long long)g_scan_result.bytes_scanned, g_scan_result.root_node_id);
 
     printf("root children:\n");
     print_children(0, 1);

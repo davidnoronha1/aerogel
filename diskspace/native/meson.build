@@ -20,18 +20,27 @@ elif host_machine.system() == 'windows'
   platform_srcs += 'src/os_hooks_windows.c'
 endif
 
+thread_dep = []
+if host_machine.system() != 'windows'
+  thread_dep = dependency('threads')
+endif
+
 library('native',
   'src/exports.c',
   'src/scan.c',
   'src/os_hooks.c',
+  'src/platform_thread.c',
   platform_srcs,
   include_directories: aerogel_inc,
+  dependencies: thread_dep,
   install: true)
 
 executable('native',
   'src/_dbg.c',
   'src/scan.c',
   'src/os_hooks.c',
+  'src/platform_thread.c',
   platform_srcs,
   include_directories: aerogel_inc,
+  dependencies: thread_dep,
   install: true)

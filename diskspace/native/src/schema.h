@@ -16,17 +16,16 @@
 #define FIELDS_start_scan_request(F, M, A, AS) \
     F(str, path)
 
-#define FIELDS_scan_ack(F, M, A, AS) \
-    F(bool, ok)                  \
-    F(str,  error)               \
+// The lone reply to start_scan — delivered once, whenever the background scan
+// thread finishes (or immediately, on a synchronous validation failure). No
+// live progress: scalar-only, so it can go through fn##_complete's flat
+// memcpy (see aerogel_export.h) with no ag_str()/arena involved.
+#define FIELDS_scan_result(F, M, A, AS) \
+    F(bool, ok)                     \
+    F(u32,  files_scanned)          \
+    F(u32,  dirs_scanned)           \
+    F(u64,  bytes_scanned)          \
     F(u32,  root_node_id)
-
-#define FIELDS_scan_progress(F, M, A, AS) \
-    F(bool, done)                     \
-    F(u32,  files_scanned)            \
-    F(u32,  dirs_scanned)             \
-    F(u64,  bytes_scanned)            \
-    F(str,  current_path)
 
 // --- lazy tree access ---
 
@@ -73,8 +72,7 @@
 #endif // DISKSPACE_FIELDS
 
 AEROGEL_MESSAGE(start_scan_request,    FIELDS_start_scan_request)
-AEROGEL_MESSAGE(scan_ack,              FIELDS_scan_ack)
-AEROGEL_MESSAGE(scan_progress,         FIELDS_scan_progress)
+AEROGEL_MESSAGE(scan_result,           FIELDS_scan_result)
 AEROGEL_MESSAGE(get_tree_node_request, FIELDS_get_tree_node_request)
 AEROGEL_MESSAGE(tree_node_child,       FIELDS_tree_node_child)
 AEROGEL_MESSAGE(tree_node_children,    FIELDS_tree_node_children)
