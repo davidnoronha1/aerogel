@@ -28,7 +28,12 @@ namespace Aerogel
             public required string Name { get; set; }
             public required string InputType { get; set; }
             public required string OutputType { get; set; }
-            public required AerogelFunctionDelegate Delegate { get; set; }
+            // Exactly one of these is set: sync functions call Delegate and reply
+            // immediately; async functions call AsyncDelegate and reply later, via
+            // NativeCapability.AsyncResultReceived, keyed by the token passed in.
+            public AerogelFunctionDelegate? Delegate { get; set; }
+            public AerogelAsyncFunctionDelegate? AsyncDelegate { get; set; }
+            public bool IsAsync => AsyncDelegate != null;
         }
 
         // --- flat-arena message descriptors ------------------------------------------
@@ -82,6 +87,28 @@ namespace Aerogel
         }
 
         public List<MessageDef> Messages { get; } = new();
+
+        // --- async functions -------------------------------------------------------------
+        //
+        // Declared by the native library via AEROGEL_EXPORT_ASYNC/AEROGEL_EXPORTA_ASYNC in
+        // its exported.h (see runtime/aerogel_export.h) — not hardcoded here. An async
+        // function's call ABI is (input, inputLen, token) -> void; it replies later, on any
+        // thread, via the async_result host callback, rather than returning synchronously.
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate void AerogelAsyncFunctionDelegate(IntPtr input, uint inputLen, uint token);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AerogelAsyncFnDef
+        {
+            public IntPtr funcPtr;
+            public IntPtr name;
+            public IntPtr inputType;
+            public IntPtr outputType;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr AerogelExportAsyncFunctionsDelegate();
 
         public List<AerogelFunction> ExportedFunctions { get; } = new();
         string _dllPath;
@@ -138,7 +165,42 @@ namespace Aerogel
             }
 
             LoadMessageDescriptors();
+            LoadAsyncFunctions();
             PrintLoadedFunctions();
+        }
+
+        /// <summary>
+        /// Reads the async function table a library declares via AEROGEL_EXPORT_ASYNC /
+        /// AEROGEL_EXPORTA_ASYNC in its exported.h, merging entries into the same
+        /// ExportedFunctions list used for sync calls (one fnId space, one manifest) — each
+        /// entry just carries an AsyncDelegate instead of a Delegate. Absent entirely on
+        /// libraries with no async functions (every current one except diskspace) —
+        /// aerogel_export.h always emits the export function, just with an empty table, so
+        /// this is unconditional once the export itself exists.
+        /// </summary>
+        private void LoadAsyncFunctions()
+        {
+            if (!NativeLibrary.TryGetExport(_dllHandle, "__aerogel_export_async_functions", out IntPtr fnPtr))
+                return;
+
+            var exportDelegate = Marshal.GetDelegateForFunctionPointer<AerogelExportAsyncFunctionsDelegate>(fnPtr);
+            IntPtr defsPtr = exportDelegate();
+            if (defsPtr == IntPtr.Zero) return;
+
+            int structSize = Marshal.SizeOf<AerogelAsyncFnDef>();
+            for (int index = 0; ; index++)
+            {
+                var def = Marshal.PtrToStructure<AerogelAsyncFnDef>(IntPtr.Add(defsPtr, index * structSize));
+                if (def.name == IntPtr.Zero) break;
+
+                ExportedFunctions.Add(new AerogelFunction
+                {
+                    Name = Marshal.PtrToStringAnsi(def.name) ?? "?",
+                    InputType = Marshal.PtrToStringAnsi(def.inputType) ?? "void",
+                    OutputType = Marshal.PtrToStringAnsi(def.outputType) ?? "?",
+                    AsyncDelegate = Marshal.GetDelegateForFunctionPointer<AerogelAsyncFunctionDelegate>(def.funcPtr),
+                });
+            }
         }
 
         /// <summary>
@@ -208,15 +270,55 @@ namespace Aerogel
         /// Hands the library its callback table, so native code can publish bulk buffers as
         /// blob handles (ag_blob in runtime/aerogel.h) instead of inlining them in a message.
         /// </summary>
-        public unsafe void InstallHostApi(delegate* unmanaged[Cdecl]<IntPtr, uint, IntPtr, int, ulong> publishBlob)
+        public unsafe void InstallHostApi(
+            delegate* unmanaged[Cdecl]<IntPtr, uint, IntPtr, int, ulong> publishBlob,
+            delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint, void> sendMessage,
+            delegate* unmanaged[Cdecl]<uint, IntPtr, uint, void> asyncResult)
         {
             if (!NativeLibrary.TryGetExport(_dllHandle, "__aerogel_set_host", out IntPtr setHost))
                 return;
 
-            _hostApiBlock = Marshal.AllocHGlobal(IntPtr.Size);
+            // Layout must match aerogel_host_api in runtime/aerogel.h exactly: publish_blob,
+            // send_message, async_result, in that order, all plain function pointers.
+            _hostApiBlock = Marshal.AllocHGlobal(IntPtr.Size * 3);
             Marshal.WriteIntPtr(_hostApiBlock, 0, (IntPtr)publishBlob);
+            Marshal.WriteIntPtr(_hostApiBlock, IntPtr.Size, (IntPtr)sendMessage);
+            Marshal.WriteIntPtr(_hostApiBlock, IntPtr.Size * 2, (IntPtr)asyncResult);
             Marshal.GetDelegateForFunctionPointer<AerogelSetHostDelegate>(setHost)(_hostApiBlock);
-            _logger.LogInformation("Installed host API (blob publishing) into native library.");
+            _logger.LogInformation("Installed host API (blob publishing, message send, async results) into native library.");
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void OnMessageDelegate(IntPtr topic, IntPtr data, uint len);
+
+        private OnMessageDelegate? _onMessage;
+        private bool _onMessageResolved;
+
+        /// <summary>
+        /// Delivers a JS -> native message to the library's optional __aerogel_on_message
+        /// export. Returns false (silently) if the library never declared one — most don't,
+        /// and that's a normal, supported choice, not an error.
+        /// </summary>
+        public bool TrySendMessageToNative(string topic, ReadOnlySpan<byte> data)
+        {
+            if (!_onMessageResolved)
+            {
+                _onMessageResolved = true;
+                if (NativeLibrary.TryGetExport(_dllHandle, "__aerogel_on_message", out IntPtr fp))
+                    _onMessage = Marshal.GetDelegateForFunctionPointer<OnMessageDelegate>(fp);
+            }
+            if (_onMessage == null) return false;
+
+            var topicBytes = System.Text.Encoding.UTF8.GetBytes(topic + "\0");
+            unsafe
+            {
+                fixed (byte* topicPtr = topicBytes)
+                fixed (byte* dataPtr = data)
+                {
+                    _onMessage((IntPtr)topicPtr, (IntPtr)dataPtr, (uint)data.Length);
+                }
+            }
+            return true;
         }
 
         internal static Span<byte> ReadNBytesFromPtr(IntPtr ptr, int count)
@@ -286,6 +388,8 @@ namespace Aerogel
         {
             var func = GetFunction(name)
                 ?? throw new Exception($"Function '{name}' not found in native library.");
+            if (func.Delegate == null)
+                throw new Exception($"'{name}' is an async function (see IsAsync) — call it through the bridge's normal dispatch, not CallRaw.");
 
             IntPtr outputPtr;
             uint outputLen;

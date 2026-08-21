@@ -51,6 +51,12 @@ namespace Aerogel
     // The bridge only ever moves bytes, so callFn works for any encoding — it is what
     // gsnode and demo still use with protobuf. call() is the flat-arena layer built on top,
     // using descriptors the native library emits at load time.
+    //
+    // Neither one needs special handling for an async-declared native function (see
+    // AEROGEL_EXPORT_ASYNC in runtime/aerogel_export.h) — the host just defers the reply
+    // until the native side is actually done, however long that takes, and delivers it
+    // through the exact same status/token path as any other call. The promise these return
+    // simply resolves later; there is no separate "started" event or exposed correlation id.
     private const string ShimTemplate = """
       window["🦆"] = {
         _url: "__AEROGEL_BRIDGE_URL__",
@@ -61,6 +67,7 @@ namespace Aerogel
         _schema: null,
         manifest: null,
         _pending: new Map(),
+        _messageHandlers: new Map(), // topic -> Set<callback>
         _tok: 0,
         ready: null,
 
@@ -107,10 +114,33 @@ namespace Aerogel
         },
 
         // response frame: u32 token | u16 status | u16 flags | payload
-        _onFrame(frame) {
+        // flags bit 0 (FlagCompressed): payload is gzip — see runtime/aerogel.js's gunzip and
+        // Bridge.cs's TryGzip, which only sets it when compression actually paid for itself.
+        async _onFrame(frame) {
+          const v0 = new DataView(frame, 0, 8);
+          const status = v0.getUint16(4, true);
+          const flags = v0.getUint16(6, true);
+
+          if (flags & 0x1) {
+            const inflated = await AEROGEL.gunzip(new Uint8Array(frame, 8));
+            const rebuilt = new Uint8Array(8 + inflated.length);
+            rebuilt.set(new Uint8Array(frame, 0, 8), 0);
+            rebuilt.set(inflated, 8);
+            frame = rebuilt.buffer;
+          }
+
           const v = new DataView(frame, 0, 8);
           const token = v.getUint32(0, true);
-          const status = v.getUint16(4, true);
+
+          if (status === 5) { // StatusMessage: always token 0, unsolicited pub/sub
+            const topicLen = v.getUint16(8, true);
+            const topic = new TextDecoder().decode(new Uint8Array(frame, 10, topicLen));
+            const data = new Uint8Array(frame, 10 + topicLen);
+            const handlers = this._messageHandlers.get(topic);
+            if (handlers) for (const cb of handlers) cb(data);
+            return;
+          }
+
           const p = this._pending.get(token);
           if (!p) return;
           this._pending.delete(token);
@@ -170,6 +200,36 @@ namespace Aerogel
           const token = this._nextToken();
           const reply = await this._await(token, this._ws, arena.finish(token, fn.id, 0));
           return this._schema.read(fn.outputType, reply);
+        },
+
+        // --- basic pub/sub ---------------------------------------------------
+        // Independent of call()/callFn(): a named byte-stream in either direction, not
+        // paired to any particular call. See ag_send()/aerogel_host_api in runtime/aerogel.h.
+
+        // request frame (FlagMessage=0x1): u32 token | u16 (unused) | u16 flags | u16 topicLen | topic | data
+        async send(topic, data) {
+          await this.ready;
+          const body = data ? (data instanceof Uint8Array ? data : new Uint8Array(data)) : new Uint8Array(0);
+          const topicBytes = new TextEncoder().encode(topic);
+          const frame = new Uint8Array(8 + 2 + topicBytes.length + body.length);
+          const v = new DataView(frame.buffer);
+          const token = this._nextToken();
+          v.setUint32(0, token, true);
+          v.setUint16(4, 0, true);
+          v.setUint16(6, 0x1, true); // FlagMessage
+          v.setUint16(8, topicBytes.length, true);
+          frame.set(topicBytes, 10);
+          frame.set(body, 10 + topicBytes.length);
+          await this._await(token, this._ws, frame);
+        },
+
+        // cb receives a Uint8Array view over the message payload (valid only for the
+        // duration of the callback — copy it if you need to keep it).
+        onMessage(topic, cb) {
+          let set = this._messageHandlers.get(topic);
+          if (!set) this._messageHandlers.set(topic, (set = new Set()));
+          set.add(cb);
+          return () => set.delete(cb);
         },
       };
 
