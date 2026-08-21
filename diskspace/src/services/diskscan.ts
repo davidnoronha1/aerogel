@@ -37,25 +37,25 @@ export interface TreeNodeChild {
   isAggregate: boolean;
 }
 
-export async function startScan(path: string): Promise<{ ok: boolean; error: string; rootNodeId: number }> {
-  const r = await duck().call("start_scan", { path });
-  return { ok: r.ok, error: r.error, rootNodeId: r.rootNodeId };
-}
-
-export async function scanStep(): Promise<{
-  done: boolean;
+// start_scan is declared AEROGEL_EXPORT_ASYNC (see native/src/exported.h): the native side
+// spawns a background thread and this promise doesn't resolve until that thread finishes the
+// whole walk — there is no separate "started" step and nothing to poll. See useScan.ts for
+// how the UI still gets live incremental updates in the meantime (by refetching the tree
+// itself, not by polling scan progress).
+export async function scanDirectory(path: string): Promise<{
+  ok: boolean;
   filesScanned: number;
   dirsScanned: number;
   bytesScanned: number;
-  currentPath: string;
+  rootNodeId: number;
 }> {
-  const r = await duck().call("scan_step");
+  const r = await duck().call("start_scan", { path });
   return {
-    done: r.done,
+    ok: r.ok,
     filesScanned: r.filesScanned,
     dirsScanned: r.dirsScanned,
     bytesScanned: r.bytesScanned,
-    currentPath: r.currentPath,
+    rootNodeId: r.rootNodeId,
   };
 }
 

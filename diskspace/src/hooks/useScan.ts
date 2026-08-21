@@ -1,79 +1,60 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { scanStep, startScan } from "../services/diskscan";
+import { scanDirectory } from "../services/diskscan";
 
-export interface ScanProgress {
-  done: boolean;
-  filesScanned: number;
-  dirsScanned: number;
-  bytesScanned: number;
-  currentPath: string;
-}
-
-const POLL_INTERVAL_MS = 200;
-// Refetch the visible tree every 3rd poll (~600ms) while scanning — bounded to the
-// active-scan window only, not sustained/indefinite polling.
-const REFRESH_EVERY_N_POLLS = 3;
+// How often to refetch the visible tree while a scan is running. start_scan's
+// promise only resolves once the whole walk is done (see diskscan.ts) — the
+// backend has no progress to poll — so incremental fill-in comes from calling
+// get_tree_node ourselves on a timer instead. That call is a normal fast
+// synchronous RPC and safe to run concurrently with an in-progress scan (see
+// scan.c's per-scan mutex), so this costs nothing the scan wasn't already
+// paying for.
+const REFRESH_INTERVAL_MS = 500;
 
 export function useScan() {
-  const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   // Bumped whenever the frontend should refetch the currently-visible tree node(s).
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const pollCountRef = useRef(0);
   const intervalRef = useRef<number | null>(null);
 
-  const stopPolling = useCallback(() => {
+  const stopRefresh = useCallback(() => {
     if (intervalRef.current !== null) {
       window.clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
   }, []);
 
-  const poll = useCallback(async () => {
-    try {
-      const p = await scanStep();
-      setProgress(p);
-      pollCountRef.current += 1;
-      if (p.done || pollCountRef.current % REFRESH_EVERY_N_POLLS === 0) {
-        setRefreshTick((t) => t + 1);
-      }
-      if (p.done) {
-        setScanning(false);
-        stopPolling();
-      }
-    } catch (e) {
-      setScanError(e instanceof Error ? e.message : String(e));
-      setScanning(false);
-      stopPolling();
-    }
-  }, [stopPolling]);
-
+  // Fire-and-forget: start_scan's promise doesn't resolve until the whole walk is
+  // done, so awaiting it here would block the caller from showing the tree until
+  // scanning finishes — exactly the "watch it fill in live" UX this app wants.
+  // The caller shows the (empty) tree immediately; success/failure surfaces later
+  // through `scanning`/`scanError` state instead of a return value.
   const begin = useCallback(
-    async (path: string): Promise<boolean> => {
-      stopPolling();
+    (path: string) => {
+      stopRefresh();
       setScanError(null);
-      setProgress(null);
-      pollCountRef.current = 0;
-
-      const ack = await startScan(path);
-      if (!ack.ok) {
-        setScanError(ack.error || "Failed to start scan");
-        return false;
-      }
-
       setScanning(true);
       setRefreshTick((t) => t + 1); // paint the (still empty) root immediately
-      intervalRef.current = window.setInterval(poll, POLL_INTERVAL_MS);
-      return true;
+      intervalRef.current = window.setInterval(() => setRefreshTick((t) => t + 1), REFRESH_INTERVAL_MS);
+
+      scanDirectory(path)
+        .then((result) => {
+          if (!result.ok) setScanError("Failed to scan directory");
+        })
+        .catch((e) => setScanError(e instanceof Error ? e.message : String(e)))
+        .finally(() => {
+          stopRefresh();
+          setScanning(false);
+          setRefreshTick((t) => t + 1); // final, complete refresh
+        });
     },
-    [poll, stopPolling],
+    [stopRefresh],
   );
 
-  // Stop polling on unmount — the whole point of this design is that polling
+  // Stop refreshing on unmount — the whole point of this design is that it
   // never runs longer than an active scan.
-  useEffect(() => stopPolling, [stopPolling]);
+  useEffect(() => stopRefresh, [stopRefresh]);
 
-  return { progress, scanning, scanError, refreshTick, begin };
+  return { scanning, scanError, refreshTick, begin };
 }

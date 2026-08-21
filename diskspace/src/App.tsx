@@ -16,7 +16,7 @@ function basename(path: string): string {
 }
 
 export default function App() {
-  const { progress, scanning, scanError, refreshTick, begin } = useScan();
+  const { scanning, scanError, refreshTick, begin } = useScan();
 
   const [rootPath, setRootPath] = useState<string | null>(null);
   const [trail, setTrail] = useState<BreadcrumbEntry[]>([]);
@@ -30,9 +30,8 @@ export default function App() {
   const [hideHidden, setHideHidden] = useState(false);
 
   const handleScanRequested = useCallback(
-    async (path: string) => {
-      const ok = await begin(path);
-      if (!ok) return;
+    (path: string) => {
+      begin(path); // fire-and-forget; failure surfaces later via scanError
       setRootPath(path);
       setTrail([{ nodeId: 0, name: basename(path) || path }]);
       setCurrentNodeId(0);
@@ -42,7 +41,7 @@ export default function App() {
     [begin],
   );
 
-  // Refetch the currently-visible node's children whenever the scan reports progress
+  // Refetch the currently-visible node's children on useScan's refresh timer
   // (refreshTick, bounded to the active-scan window) or the user navigates the treemap.
   useEffect(() => {
     if (rootPath === null) return;
@@ -134,7 +133,7 @@ export default function App() {
         </button>
       </div>
 
-      {progress && !progress.done && <ScanStatusBar progress={progress} />}
+      {scanning && <ScanStatusBar />}
       {scanError && <div className="app-error">{scanError}</div>}
       {treeError && <div className="app-error">{treeError}</div>}
 
