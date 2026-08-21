@@ -26,13 +26,13 @@
 //     #ifndef APP_FIELDS
 //     #define APP_FIELDS
 //     //   F(type,name) scalar  M(Msg,name) nested  A(Msg,name) msg array  AS(t,name) scalar array
-//     #define FIELDS_scan_ack(F, M, A, AS)  <line continuations here>
+//     #define FIELDS_scan_result(F, M, A, AS)  <line continuations here>
 //         F(bool, ok)
-//         F(str,  error)
+//         F(u32,  files_scanned)
 //         F(u32,  root_node_id)
 //     #endif
 //
-//     AEROGEL_MESSAGE(scan_ack, FIELDS_scan_ack)
+//     AEROGEL_MESSAGE(scan_result, FIELDS_scan_result)
 //
 // aerogel.h includes schema.h twice (declarations, then definitions), the same
 // double-include idiom exported.h already uses.
@@ -285,6 +285,18 @@ static inline uint32_t ag_array_alloc(aerogel_arena *a, uint32_t elem_size,
 
 typedef struct {
     uint64_t (*publish_blob)(void *data, uint32_t len, const char *mime, int owned);
+    // Fires a named message straight to the browser, outside of any request/reply
+    // — the generic escape hatch for host-initiated push (a log line, a device-
+    // attached event). See ag_send() below and window["🦆"].onMessage() in the
+    // JS shim. Independent of async_result below: this is topic-based pub/sub,
+    // not tied to any particular call.
+    void (*send_message)(const char *topic, const void *data, uint32_t len);
+    // Delivers the deferred reply for an AEROGEL_EXPORT_ASYNC / AEROGEL_EXPORTA_ASYNC
+    // function, keyed by the token that function was invoked with — see
+    // aerogel_export.h's fn##_complete() and docs/BRIDGE.md. `data`/`len` describe
+    // an arena buffer the host takes ownership of (freed the same way any other
+    // call result is); NULL/0 signals an error reply with no payload.
+    void (*async_result)(uint32_t token, const void *data, uint32_t len);
 } aerogel_host_api;
 
 extern const aerogel_host_api *__ag_host;
@@ -295,6 +307,21 @@ static inline aerogel_blob ag_blob(void *data, uint32_t len, const char *mime, i
         b.id = __ag_host->publish_blob(data, len, mime ? mime : "application/octet-stream", owned);
     return b;
 }
+
+// Basic message passing, JS-bound direction. Unlike a call's response this is
+// fire-and-forget and unordered relative to in-flight calls — for structured
+// request/reply, use an AEROGEL_EXPORT function instead. `data`/`len` may be
+// NULL/0 for a bare topic ping.
+static inline void ag_send(const char *topic, const void *data, uint32_t len) {
+    if (__ag_host && __ag_host->send_message && topic)
+        __ag_host->send_message(topic, data, len);
+}
+
+// Basic message passing, native-bound direction. Optional: a library defines
+// this only if it wants to receive JS -> native messages sent via
+// window["🦆"].send(topic, bytes). Absent by default — the host checks for the
+// export before calling it, so libraries that don't need this pay nothing.
+void __aerogel_on_message(const char *topic, const uint8_t *data, uint32_t len);
 
 // ---------------------------------------------------------------------------
 // validation

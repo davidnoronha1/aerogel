@@ -330,5 +330,16 @@ const AEROGEL = (function () {
     };
   }
 
-  return { T, Arena, compileSchema, camel, FRAME_HEADER };
+  // --- compression -----------------------------------------------------------
+  //
+  // The bridge only gzips a response when it's above its own size threshold and
+  // compression actually shrank it (see Bridge.cs's TryGzip) — this is always
+  // the counterpart to that, never guessed at independently. DecompressionStream
+  // is a browser built-in; there is deliberately no bundled inflate library.
+  async function gunzip(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  return { T, Arena, compileSchema, camel, FRAME_HEADER, gunzip };
 })();
