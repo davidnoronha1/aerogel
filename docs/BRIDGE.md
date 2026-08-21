@@ -399,9 +399,37 @@ Not done:
 
 - [ ] Time the old CDP path on a machine where the project builds, for a real
       before/after.
-- [ ] Push frames (`status: 2`); convert `scan_step`'s poll loop to a
-      subscription. The framing already reserves token 0 for unsolicited pushes.
 - [ ] Decide on §4. Do not touch the three apps' `.proto` files before then.
 - [ ] Delete or implement the dead `send`/`fcallFn`/`xcallFn` kinds — the new
       shim no longer defines them, but `WorkSystem.cs`'s `switch` still has the
       unreachable arms.
+
+## 7. Update: async functions replaced the push-frame plan
+
+The "convert scan_step's poll loop to a subscription" item above shipped, but
+not as a push-frame/feedback stream. `scan_step` is gone entirely, along with
+any notion of the client polling progress. Instead:
+
+- A native function can be declared `AEROGEL_EXPORT_ASYNC`/
+  `AEROGEL_EXPORTA_ASYNC` (`runtime/aerogel_export.h`): it's invoked
+  synchronously just long enough to kick off real work (typically a spawned
+  thread) and replies later via a generated `fn##_complete()` helper, on
+  whatever thread finishes the work. The host defers that call's `StatusOk`/
+  `StatusError` reply until then — no new status code, no new client API, the
+  existing `call()`/`callFn()` promise just resolves late.
+- `diskspace`'s `start_scan` uses this: `scan.c` spawns a real background
+  thread that walks the whole tree, guarded by a `platform_mutex` embedded in
+  `scan_state` (new: `diskspace/native/src/platform_thread.h/.c`) so
+  `get_tree_node`/`get_node_path` can keep serving concurrently. There is no
+  more `current_path`/live-progress field — `scan_result` is counts-only,
+  delivered once. `useScan.ts` gets live tree fill-in by refetching on its
+  own timer instead of consuming server-pushed progress.
+- Separately, a generic pub/sub primitive shipped too (`ag_send`/
+  `window["🦆"].onMessage`/`.send`, `status: 5`) — unrelated to the async-call
+  mechanism, for push that isn't tied to any particular call. Nothing uses it
+  yet.
+- Response compression (gzip/brotli for blobs above a size threshold, gzip
+  for large inline WS frames) also shipped, gated on the same "payload size
+  is free, round trips aren't" finding from §5 — see `CLAUDE.md` for the
+  fuller writeup of all of the above; this section is intentionally just a
+  pointer so the "not done" list above isn't misread as still open.
