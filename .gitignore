@@ -10,3 +10,6 @@ builddir
 node_modules
 obj
 publish
+.zig-cache
+zig-out
+*-package

@@ -46,4 +46,22 @@ run-published:
 run-native: build-native
 	./native/builddir/native
 
+build-frontend:
+	bun run build
+
+build-host:
+	cd .. && dotnet publish -r linux-x64 -c Release
+
+# A single self-extracting file: the aerogel host binary with diskspace's native lib and
+# built frontend (gzip-compressed) appended, plus a small footer — see ../src/Package.cs.
+# Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
+package: build-native build-frontend build-host
+	dotnet run --project .. -- \
+		--config ./config.package.json \
+		--buildPackage ./diskspace-package \
+		--aerogelBinary ../bin/Release/net10.0/linux-x64/publish/aerogel
+
+run-package: package
+	./diskspace-package
+
 build: build-native
