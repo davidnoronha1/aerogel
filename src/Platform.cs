@@ -2,19 +2,60 @@ using System.Diagnostics;
 
 namespace Aerogel
 {
+    public enum BrowserEngine
+    {
+        Auto,
+        Chrome,
+        Firefox,
+    }
+
     static class Platform
     {
         // ── Browser discovery ─────────────────────────────────────────────────
 
-        public static string? FindBrowserPath()
+        public static (string? Path, BrowserEngine Engine) FindBrowser(BrowserEngine preference = BrowserEngine.Auto)
         {
-            if (OperatingSystem.IsWindows()) return FindBrowserWindows();
-            if (OperatingSystem.IsMacOS())   return FindBrowserMac();
-            if (OperatingSystem.IsLinux())   return FindBrowserLinux();
+            if (preference == BrowserEngine.Firefox)
+            {
+                var ff = FindFirefox();
+                return (ff, BrowserEngine.Firefox);
+            }
+            if (preference == BrowserEngine.Chrome)
+            {
+                var cr = FindChrome();
+                return (cr, BrowserEngine.Chrome);
+            }
+
+            // Auto: Chrome first (backward compatible), then Firefox
+            var chromePath = FindChrome();
+            if (chromePath != null) return (chromePath, BrowserEngine.Chrome);
+
+            var firefoxPath = FindFirefox();
+            if (firefoxPath != null) return (firefoxPath, BrowserEngine.Firefox);
+
+            return (null, BrowserEngine.Auto);
+        }
+
+        public static string? FindBrowserPath(BrowserEngine preference = BrowserEngine.Auto)
+            => FindBrowser(preference).Path;
+
+        private static string? FindChrome()
+        {
+            if (OperatingSystem.IsWindows()) return FindChromeWindows();
+            if (OperatingSystem.IsMacOS())   return FindChromeMac();
+            if (OperatingSystem.IsLinux())   return FindChromeLinux();
             return null;
         }
 
-        private static string? FindBrowserWindows()
+        private static string? FindFirefox()
+        {
+            if (OperatingSystem.IsWindows()) return FindFirefoxWindows();
+            if (OperatingSystem.IsMacOS())   return FindFirefoxMac();
+            if (OperatingSystem.IsLinux())   return FindFirefoxLinux();
+            return null;
+        }
+
+        private static string? FindChromeWindows()
         {
             var relativePaths = new[]
             {
@@ -33,7 +74,24 @@ namespace Aerogel
                         .FirstOrDefault(File.Exists);
         }
 
-        private static string? FindBrowserMac()
+        private static string? FindFirefoxWindows()
+        {
+            var relativePaths = new[]
+            {
+                @"Mozilla Firefox\firefox.exe",
+            };
+            var roots = new[]
+            {
+                Environment.GetEnvironmentVariable("ProgramFiles"),
+                Environment.GetEnvironmentVariable("ProgramFiles(x86)"),
+                Environment.GetEnvironmentVariable("LocalAppData"),
+            };
+            return roots.Where(r => r != null)
+                        .SelectMany(r => relativePaths.Select(rel => Path.Combine(r!, rel)))
+                        .FirstOrDefault(File.Exists);
+        }
+
+        private static string? FindChromeMac()
         {
             var paths = new[]
             {
@@ -44,7 +102,17 @@ namespace Aerogel
             return paths.FirstOrDefault(File.Exists);
         }
 
-        private static string? FindBrowserLinux()
+        private static string? FindFirefoxMac()
+        {
+            var paths = new[]
+            {
+                "/Applications/Firefox.app/Contents/MacOS/firefox",
+                "/Applications/Firefox ESR.app/Contents/MacOS/firefox",
+            };
+            return paths.FirstOrDefault(File.Exists);
+        }
+
+        private static string? FindChromeLinux()
         {
             var binaries = new[] { "google-chrome", "microsoft-edge", "brave-browser", "chromium", "chromium-browser" };
             var searchPaths = new[] { "/usr/bin/", "/usr/local/bin/", "/snap/bin/", "/var/lib/flatpak/exports/bin/" };
@@ -52,15 +120,49 @@ namespace Aerogel
                            .FirstOrDefault(File.Exists);
         }
 
+        private static string? FindFirefoxLinux()
+        {
+            var binaries = new[] { "firefox", "firefox-esr" };
+            var searchPaths = new[] { "/usr/bin/", "/usr/local/bin/", "/snap/bin/", "/var/lib/flatpak/exports/bin/" };
+            return binaries.SelectMany(b => searchPaths.Select(p => Path.Combine(p, b)))
+                           .FirstOrDefault(File.Exists);
+        }
+
+        // ── Snap-confined Firefox profile redirect ──────────────────────────────
+
+        /// <summary>
+        /// Snap-packaged Firefox (the default on Ubuntu 22.04+) is strictly confined
+        /// and cannot write a profile outside ~/snap/firefox/common — pointing
+        /// `-profile` at an unrelated directory (e.g. ~/.config/aerogel/&lt;appId&gt;)
+        /// makes it silently refuse to start an independent instance and instead try
+        /// to hand off to any already-running Firefox, surfacing as "Firefox is
+        /// already running, but is not responding." Confirmed on a real snap
+        /// install; see FIREFOX_IMPL.md §5 for the original (until now unverified)
+        /// risk note. Redirects to a distinct, aerogel-owned subdirectory under the
+        /// snap's writable root — never the user's real default profile — so their
+        /// actual browsing session is untouched.
+        /// </summary>
+        public static string ResolveFirefoxProfileDir(string userDataDir)
+        {
+            if (!OperatingSystem.IsLinux()) return userDataDir;
+
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var snapFirefoxRoot = Path.Combine(home, "snap", "firefox");
+            if (!Directory.Exists(snapFirefoxRoot)) return userDataDir;
+
+            var profileName = "aerogel-" + Path.GetFileName(userDataDir.TrimEnd(Path.DirectorySeparatorChar));
+            return Path.Combine(snapFirefoxRoot, "common", ".mozilla", "firefox", profileName);
+        }
+
         // ── Stale-browser cleanup ─────────────────────────────────────────────
 
         public static void KillBrowsersUsingDir(string userDataDir, ILogger logger)
         {
             var names = OperatingSystem.IsWindows()
-                ? new[] { "chrome", "msedge", "brave", "chromium" }
+                ? new[] { "chrome", "msedge", "brave", "chromium", "firefox" }
                 : OperatingSystem.IsMacOS()
-                    ? new[] { "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge" }
-                    : new[] { "chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "msedge" };
+                    ? new[] { "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "firefox", "Firefox" }
+                    : new[] { "chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "msedge", "firefox", "firefox-esr", "firefox-bin" };
 
             foreach (var name in names)
             {

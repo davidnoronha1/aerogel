@@ -47,6 +47,7 @@ namespace Aerogel
         public int Port => Get("port", 8080);
         public string? AppDirectory => GetNullable<string>("appDirectory");
         public bool LaunchBrowser => Get("launchBrowser", true);
+        public string Browser => Get("browser", "auto", new[] { "auto", "chrome", "firefox" });
         public List<string>? LoadLibrary => GetList<string>("loadLibrary");
         public string BrowserDataDir => AppId != null ? 
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "aerogel", AppId) : 

@@ -1,6 +1,7 @@
 #include <stdint.h>
+#include <stdbool.h>
 
-// --- Might have to change this 
+// --- Might have to change this
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

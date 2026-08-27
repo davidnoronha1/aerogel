@@ -3,13 +3,13 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace CdpClient
+namespace WsClient
 {
-    internal enum WsMessageType { Text, Binary, Close }
+    public enum WsMessageType { Text, Binary, Close }
 
-    internal enum WsState { Open, Closed }
+    public enum WsState { Open, Closed }
 
-    internal readonly struct WsReceiveResult
+    public readonly struct WsReceiveResult
     {
         public required WsMessageType MessageType { get; init; }
         public required int Count { get; init; }
@@ -19,13 +19,13 @@ namespace CdpClient
     /// <summary>
     /// A minimal RFC 6455 WebSocket client over a raw <see cref="Socket"/>.
     ///
-    /// The Chrome DevTools debugger endpoint this talks to is always plaintext
+    /// The browser debugger endpoints this talks to (CDP and WebDriver BiDi) are always plaintext
     /// ws://127.0.0.1:port — never wss:// — so unlike <c>System.Net.WebSockets.ClientWebSocket</c>
     /// this never needs to reference TLS. That keeps System.Net.Security/System.Net.Http's
     /// AOT footprint (several hundred KB of TLS/ASN.1/cert code, permanently reachable from
     /// ClientWebSocket regardless of scheme) out of the build entirely.
     /// </summary>
-    internal sealed class RawWebSocket : IDisposable
+    public sealed class RawWebSocket : IDisposable
     {
         private readonly Socket _socket;
         private readonly NetworkStream _stream;
@@ -184,7 +184,7 @@ namespace CdpClient
         /// <summary>
         /// Reads up to <paramref name="buffer"/>'s length worth of the current (or next) WS
         /// message's payload — mirroring ClientWebSocket.ReceiveAsync's contract closely enough
-        /// for CdpSession's reassembly loop. Ping/pong/close are handled transparently.
+        /// for session reassembly loops. Ping/pong/close are handled transparently.
         /// </summary>
         public async Task<WsReceiveResult> ReceiveAsync(Memory<byte> buffer, CancellationToken ct)
         {
@@ -286,8 +286,9 @@ namespace CdpClient
             byte[]? maskKey = null;
             if (masked)
             {
-                maskKey = new byte[4];
-                await ReadExactAsync(maskKey, ct);
+                byte[] mask = new byte[4];
+                await ReadExactAsync(mask, ct);
+                maskKey = mask;
             }
 
             return (opcode, fin, length, maskKey);

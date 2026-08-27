@@ -208,6 +208,22 @@ mostly free at that scale. Status:
   what that surfaced (a real misaligned-mutex bug, now fixed in
   `platform_thread.h`).
 
+## Browser support
+
+Today the host only drives Chromium-family browsers (Chrome/Edge/Brave/
+Chromium) — `Platform.FindBrowserPath()` (`src/Platform.cs`) only searches
+for those, and the control-plane attach/inject sequence in
+`src/RemoteDebugging.cs` is CDP-specific. Firefox support is planned but not
+implemented; see `FIREFOX_IMPL.md` for the full design, including why it has
+to target WebDriver BiDi rather than CDP (Firefox removed CDP support as of
+Firefox 141) and the exact CDP→BiDi call mapping.
+
+The reason this is tractable at all: the data plane described above (the
+bridge WebSocket) is already browser-agnostic — it's a plain `WebSocket` the
+page's own JS opens, untouched by CDP today. So Firefox support is scoped
+entirely to browser discovery, launch flags, and shim injection in `src/`;
+no application code changes are required.
+
 ## Working in this repo
 
 - When touching `src/Bridge.cs`, `src/JSApi.cs`, or a `native/schema.h`, read

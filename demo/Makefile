@@ -22,7 +22,7 @@ build-native:
 build: build-proto build-native build-js
 
 run:
-	dotnet run --project .. \
-		--load-library ./native/libnative.so \
-		--app-directory . \
-		--port 6788
+	dotnet run --project .. -- --config config.json
+
+run-firefox:
+	dotnet run --project .. -- --config config.firefox.json

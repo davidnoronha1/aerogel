@@ -1,12 +1,21 @@
 import { hello_input, hello_output } from "./app";
 
+declare global {
+    interface Window {
+        agLog: (kind: string, label: string, detail?: string) => void;
+    }
+}
+
 document.querySelector("#protobuf_test")!.addEventListener("click", async () => {
-    const input = hello_input.create({ name: "Jeffery" });
-    const buffer = hello_input.encode(input).finish();
-     console.log(`HELLO1`)
-    // @ts-ignore
-    const resp: Uint8Array = await window["🦆"].callFn("hello", buffer);
-    console.log(`HELLO2`)
-    const output = hello_output.decode(resp);
-    console.log("Response:", output);
+    window.agLog("call", 'callFn("hello", ...)');
+    try {
+        const input = hello_input.create({ name: "Jeffery" });
+        const buffer = hello_input.encode(input).finish();
+        // @ts-ignore
+        const resp: Uint8Array = await window["🦆"].callFn("hello", buffer);
+        const decoded = hello_output.decode(resp);
+        window.agLog("ok", "result:", JSON.stringify(decoded));
+    } catch (e) {
+        window.agLog("err", "error:", (e as Error).message);
+    }
 });

@@ -33,34 +33,72 @@ namespace Aerogel
             var request = $"GET {uri.PathAndQuery} HTTP/1.1\r\nHost: {uri.Host}:{uri.Port}\r\nConnection: close\r\n\r\n";
             await stream.WriteAsync(Encoding.ASCII.GetBytes(request), ct);
 
+            // Chrome's DevTools HTTP server keeps the connection alive regardless of the
+            // "Connection: close" header above, so reading until EOF hangs forever — we have
+            // to read exactly Content-Length body bytes instead of waiting for the socket to close.
             using var ms = new MemoryStream();
             var buffer = new byte[8192];
+            int headerEnd = -1;
             int n;
-            while ((n = await stream.ReadAsync(buffer, ct)) > 0)
+            while (headerEnd < 0 && (n = await stream.ReadAsync(buffer, ct)) > 0)
+            {
                 ms.Write(buffer, 0, n);
+                headerEnd = IndexOfHeaderEnd(ms.GetBuffer(), (int)ms.Length);
+            }
 
-            return ParseResponseBody(ms.ToArray(), url);
-        }
-
-        private static string ParseResponseBody(byte[] raw, string url)
-        {
-            var text = Encoding.ASCII.GetString(raw);
-            var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
             if (headerEnd < 0)
                 throw new HttpStatusException($"Malformed HTTP response from {url}");
 
-            var statusLineEnd = text.IndexOf("\r\n", StringComparison.Ordinal);
-            var statusLine = text[..statusLineEnd];
+            var headerText = Encoding.ASCII.GetString(ms.GetBuffer(), 0, headerEnd);
+            var statusLineEnd = headerText.IndexOf("\r\n", StringComparison.Ordinal);
+            var statusLine = headerText[..statusLineEnd];
             var parts = statusLine.Split(' ', 3);
             if (parts.Length < 2 || !int.TryParse(parts[1], out var statusCode) || statusCode is < 200 or >= 300)
                 throw new HttpStatusException($"Request to {url} failed: {statusLine}");
 
-            // Content-Length is reliable here (Chrome's /json/version response always sets it),
-            // and we sent Connection: close, so falling back to "everything after the header
-            // block" if it's ever missing is also safe.
-            var bodyBytes = headerEnd + 4;
-            var bodyStart = raw.AsSpan(bodyBytes);
-            return Encoding.UTF8.GetString(bodyStart);
+            var contentLength = ParseContentLength(headerText);
+            var bodyStartOffset = headerEnd + 4;
+            var bodyBytesSoFar = (int)ms.Length - bodyStartOffset;
+
+            if (contentLength >= 0)
+            {
+                while (bodyBytesSoFar < contentLength && (n = await stream.ReadAsync(buffer, ct)) > 0)
+                {
+                    ms.Write(buffer, 0, n);
+                    bodyBytesSoFar += n;
+                }
+            }
+            else
+            {
+                // No Content-Length given — fall back to reading until the server actually closes.
+                while ((n = await stream.ReadAsync(buffer, ct)) > 0)
+                    ms.Write(buffer, 0, n);
+            }
+
+            return Encoding.UTF8.GetString(ms.GetBuffer(), bodyStartOffset, (int)ms.Length - bodyStartOffset);
+        }
+
+        private static int IndexOfHeaderEnd(byte[] buffer, int length)
+        {
+            const string marker = "\r\n\r\n";
+            for (int i = 0; i <= length - marker.Length; i++)
+            {
+                if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' && buffer[i + 3] == '\n')
+                    return i;
+            }
+            return -1;
+        }
+
+        private static int ParseContentLength(string headerText)
+        {
+            foreach (var line in headerText.Split("\r\n"))
+            {
+                var colon = line.IndexOf(':');
+                if (colon < 0) continue;
+                if (!line[..colon].Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                return int.TryParse(line[(colon + 1)..].Trim(), out var len) ? len : -1;
+            }
+            return -1;
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿namespace Aerogel
+namespace Aerogel
 {
     class Application
     {
@@ -42,7 +42,7 @@
 
             if (fileServer)
             {
-                _logger.LogInformation("Starting file server for app with id: {AppId} on port {Port} serving directory: {AppDirectory}", appId, port, appDirectory ?? "./www");
+                _logger.LogInformation($"Starting file server for app with id: {appId} on port {port} serving directory: {appDirectory ?? "./www"}");
                 var server = new FileServer(
                 baseDirectory: appDirectory != null ? new DirectoryInfo(appDirectory).FullName : "./www",
                 prefix: $"{appOrigin}/",
@@ -65,12 +65,20 @@
                 var debuggingPort = new Random().Next(10_000, 60_000); // Random port for remote debugging
                 var dataDir = config.BrowserDataDir;
                 _logger.LogInformation($"Storing browser data in {dataDir} for app with id: {appId}");
+                var browserPreference = config.Browser.ToLowerInvariant() switch
+                {
+                    "firefox" => BrowserEngine.Firefox,
+                    "chrome" => BrowserEngine.Chrome,
+                    _ => BrowserEngine.Auto,
+                };
+
                 var browser = new BrowserConn(
                     _logger,
                     debuggingPort, // Example offset for remote debugging
                     dataDir,
                     browserPrefix,
-                    nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>());
+                    nativeCapabilities != null ? new List<NativeCapability> { nativeCapabilities } : new List<NativeCapability>(),
+                    engine: browserPreference);
                 if (bridge != null)
                 {
                     browser.BridgeUrl = $"ws://localhost:{bridgePort}{BridgeServer.WsPath}";
@@ -141,7 +149,7 @@
                 }
 
                 Directory.SetCurrentDirectory(workingDir.FullName);
-                _logger.LogInformation("Changed working directory to {WorkingDir}", workingDir.FullName);
+                _logger.LogInformation($"Changed working directory to {workingDir.FullName}");
             }
 
             options.TryGetValue("config", out var configFile);
@@ -151,7 +159,7 @@
                 throw new ArgumentException("Config file not given.");
             }
             var configFileInfo = new FileInfo(configFile);
-            _logger.LogInformation("Loading configuration from ", configFileInfo.FullName);
+            _logger.LogInformation($"Loading configuration from {configFileInfo.FullName}");
             var config = Configuration.FromFile(configFileInfo);
             if (config.Get("performInstallOnFirstRun", false))
             {

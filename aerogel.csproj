@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -40,14 +40,18 @@
 
   <ItemGroup>
     <!-- This project lives at the repo root, so the SDK's default **/*.cs glob would
-         otherwise compile the vendored CDP sources into the host as well as reference
+         otherwise compile the vendored sources into the host as well as reference
          the assembly, giving CS0436 on every type. -->
     <Compile Remove="cdp/**" />
+    <Compile Remove="bidi/**" />
+    <Compile Remove="wsclient/**" />
   </ItemGroup>
 
   <ItemGroup>
-  <!-- Vendored into this repo (was ../cdp, an untracked sibling directory). -->
-  <ProjectReference Include="cdp/CdpClient.csproj" />
+    <!-- Vendored into this repo -->
+    <ProjectReference Include="wsclient/WsClient.csproj" />
+    <ProjectReference Include="cdp/CdpClient.csproj" />
+    <ProjectReference Include="bidi/BidiClient.csproj" />
   </ItemGroup>
 
    <!--

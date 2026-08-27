@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- The host publishes with PublishAot + PublishTrimmed, so this must stay
+         reflection-free: Utf8JsonWriter out, JsonDocument/JsonElement in. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\wsclient\WsClient.csproj" />
+  </ItemGroup>
+
+</Project>
