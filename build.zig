@@ -40,6 +40,24 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe_nolibc);
 
+    // 3. Pure static aerogel-packager tool (without libc)
+    const exe_packager = b.addExecutable(.{
+        .name = "aerogel-packager",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src-zig/packager.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+        }),
+    });
+    b.installArtifact(exe_packager);
+
+    const run_packager = b.addRunArtifact(exe_packager);
+    run_packager.step.dependOn(b.getInstallStep());
+    run_packager.addPassthruArgs();
+    const package_step = b.step("package", "Run aerogel packager");
+    package_step.dependOn(&run_packager.step);
+
     // Tests (runs with libc)
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src-zig/main.zig"),

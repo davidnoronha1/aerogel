@@ -10,7 +10,7 @@ run-firefox:
 	zig build run -- --workingDir demo --config config.firefox.json
 
 package:
-	zig build run -- --workingDir demo --config config.json \
+	zig build package -- --workingDir demo --config config.json \
 		--buildPackage demo-app \
 		--aerogelBinary zig-out/bin/aerogel
 

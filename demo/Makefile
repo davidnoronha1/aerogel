@@ -28,7 +28,7 @@ run-firefox:
 	zig build run --build-file ../build.zig -- --config config.firefox.json
 
 package:
-	zig build run --build-file ../build.zig -- --config config.json \
+	zig build package --build-file ../build.zig -- --config config.json \
 		--buildPackage ../demo-app \
 		--aerogelBinary ../zig-out/bin/aerogel
 

@@ -60,10 +60,18 @@ build-host:
 # built frontend (zip-compressed) appended.
 # Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
 package: build-native build-frontend build-host
-	zig build run --build-file ../build.zig -- \
+	zig build package --build-file ../build.zig -- \
 		--config ./config.package.json \
 		--buildPackage ./diskspace-package \
 		--aerogelBinary ../zig-out/bin/aerogel
+
+inspect:
+	zig build package --build-file ../build.zig -- \
+		--inspect ./diskspace-package
+
+unpack:
+	zig build package --build-file ../build.zig -- \
+		--unpack ./diskspace-package
 
 run-package: package
 	./diskspace-package
