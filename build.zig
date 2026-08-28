@@ -4,13 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // 1. Production ReleaseSmall runtime (with libc) — ultra compact (~925 KB)
+    // 1. Production ReleaseSmall runtime (with libc) — stripped for smallest footprint
     const exe_prod = b.addExecutable(.{
         .name = "aerogel-prod",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src-zig/main.zig"),
             .target = target,
             .optimize = .ReleaseSmall,
+            .strip = true,
             .link_libc = true,
         }),
     });
@@ -77,13 +78,13 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_nolibc.step);
     }
 
-    // 4. Pure static aerogel-packager tool (without libc, optimized small)
+    // 4. Pure static aerogel-packager tool (without libc, debug build)
     const exe_packager = b.addExecutable(.{
         .name = "aerogel-packager",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src-zig/packager.zig"),
             .target = target,
-            .optimize = .ReleaseSmall,
+            .optimize = .Debug,
             .link_libc = false,
         }),
     });
