@@ -1,52 +1,63 @@
 const std = @import("std");
 
-// Nicer colored logs — DebugAllocator powered, no page_allocator.
-// Auto-detect TTY; respects NO_COLOR.
-
-const use_color = blk: {
-    // runtime check in log functions, but we can precompute at comptime via env detection
-    break :blk true;
+pub const Color = enum(u4) {
+    black = 0,
+    red = 1,
+    green = 2,
+    yellow = 3,
+    blue = 4,
+    magenta = 5,
+    cyan = 6,
+    white = 7,
+    default = 9,
 };
 
-fn colorize(comptime level: []const u8, comptime col: []const u8, comptime fmt: []const u8, args: anytype) void {
-    // Color handling without std.posix.getenv — we avoid env access in hot log path.
-    // NO_COLOR / TERM checks would require init.environ; for now we always color
-    // when debug build, user can set --no-color flag instead.
-    const use_col = true;
+pub const Style = packed struct(u8) {
+    color: Color = .default,
+    bright: bool = false,
+    dim: bool = false,
+    bold: bool = false,
+    _pad: u1 = 0,
 
-    const prefix = col ++ "[" ++ level ++ "]" ++ "\x1b[0m ";
-    const plain_prefix = "[" ++ level ++ "] ";
-
-    if (use_col) {
-        std.debug.print(prefix ++ fmt ++ "\n", args);
-    } else {
-        std.debug.print(plain_prefix ++ fmt ++ "\n", args);
+    pub fn escapeCode(self: Style) []const u8 {
+        return switch (self.color) {
+            .black => if (self.bright) "\x1b[90m" else "\x1b[30m",
+            .red => if (self.bold or self.bright) "\x1b[1;31m" else "\x1b[31m",
+            .green => if (self.bright) "\x1b[92m" else "\x1b[32m",
+            .yellow => if (self.bright) "\x1b[93m" else "\x1b[33m",
+            .blue => if (self.bright) "\x1b[94m" else "\x1b[34m",
+            .magenta => if (self.bright) "\x1b[95m" else "\x1b[35m",
+            .cyan => if (self.bright) "\x1b[96m" else "\x1b[36m",
+            .white => if (self.bright) "\x1b[97m" else "\x1b[37m",
+            .default => if (self.dim) "\x1b[2m" else if (self.bold) "\x1b[1m" else "\x1b[0m",
+        };
     }
+};
+
+const reset_code = "\x1b[0m";
+
+fn logStyled(comptime level_name: []const u8, comptime style: Style, comptime fmt: []const u8, args: anytype) void {
+    const prefix = comptime style.escapeCode() ++ "[" ++ level_name ++ "]" ++ reset_code ++ " ";
+    std.debug.print(prefix ++ fmt ++ "\n", args);
 }
 
 pub const Logger = struct {
     pub fn debug(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        // grey
-        colorize("DEBUG", "\x1b[90m", fmt, args);
+        logStyled("DEBUG", .{ .color = .black, .bright = true }, fmt, args);
     }
     pub fn info(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        // cyan
-        colorize("INFO", "\x1b[36m", fmt, args);
+        logStyled("INFO", .{ .color = .cyan }, fmt, args);
     }
     pub fn warn(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        // yellow
-        colorize("WARN", "\x1b[33m", fmt, args);
+        logStyled("WARN", .{ .color = .yellow }, fmt, args);
     }
     pub fn err(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        // red
-        colorize("ERROR", "\x1b[31m", fmt, args);
+        logStyled("ERROR", .{ .color = .red }, fmt, args);
     }
     pub fn crit(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        // bright red + bold
-        colorize("CRIT", "\x1b[1;31m", fmt, args);
+        logStyled("CRIT", .{ .color = .red, .bold = true }, fmt, args);
     }
 
-    // compatibility shims for old call sites
     pub fn LogDebug(self: Logger, comptime fmt: []const u8, args: anytype) void {
         self.debug(fmt, args);
     }

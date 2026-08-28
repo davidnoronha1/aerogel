@@ -27,19 +27,18 @@ build-native:
 	cp native/builddir/libnative.so ./native/libnative.so
 
 run:
-# 	dotnet run --project .. \
-# 		--load-library ./native/libnative.so \
-# 		--app-directory . \
-# 		--no-server \
-# 		--port 5173
-	dotnet run --project .. \
+	zig build run --build-file ../build.zig -- \
 		--config ./config.json
 
 run-published:
-	../publish/aerogel \
+	../zig-out/bin/aerogel \
 		--config ./config.json
 
 run-native: build-native
 	./native/builddir/native
 
 build: app.proto build-js build-native
+
+# Aliases
+run-z: run
+run-z-published: run-published

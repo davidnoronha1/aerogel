@@ -1,8 +1,26 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const log_mod = @import("util/log.zig");
+
+fn checkLibcDependency(io: std.Io, path: []const u8) bool {
+    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
+    defer file.close(io);
+    var buf: [128 * 1024]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return false;
+    const slice = buf[0..n];
+    if (std.mem.find(u8, slice, "libc.so") != null or
+        std.mem.find(u8, slice, "GLIBC_") != null or
+        std.mem.find(u8, slice, "libm.so") != null or
+        std.mem.find(u8, slice, "libpthread.so") != null)
+    {
+        return true;
+    }
+    return false;
+}
 
 // Mirrors runtime/aerogel.h structs exactly — extern layout must match C.
 pub const AgField = extern struct {
-    name: [*:0]const u8,
+    name: ?[*:0]const u8,
     type: u8,
     elem_type: u8,
     offset: u32,
@@ -10,25 +28,25 @@ pub const AgField = extern struct {
 };
 
 pub const AgMsg = extern struct {
-    name: [*:0]const u8,
+    name: ?[*:0]const u8,
     size: u32,
     align_: u32,
     n_fields: u32,
-    fields: [*]const AgField,
+    fields: ?[*]const AgField,
 };
 
 pub const AerogelFnDef = extern struct {
     funcPtr: ?*const anyopaque,
-    name: [*:0]const u8,
-    inputType: [*:0]const u8,
-    outputType: [*:0]const u8,
+    name: ?[*:0]const u8,
+    inputType: ?[*:0]const u8,
+    outputType: ?[*:0]const u8,
 };
 
 pub const AerogelAsyncFnDef = extern struct {
     funcPtr: ?*const anyopaque,
-    name: [*:0]const u8,
-    inputType: [*:0]const u8,
-    outputType: [*:0]const u8,
+    name: ?[*:0]const u8,
+    inputType: ?[*:0]const u8,
+    outputType: ?[*:0]const u8,
 };
 
 pub const AerogelHostApi = extern struct {
@@ -51,29 +69,30 @@ pub const AsyncFn = struct {
     inputType: []const u8,
     outputType: []const u8,
     func: *const fn ([*]const u8, u32, u32) callconv(.c) void,
+    is_async: bool = true,
 };
 
-pub const MessageField = struct {
+pub const MessageFieldDef = struct {
     name: []const u8,
     type: u8,
     elem_type: u8,
     offset: u32,
-    msg: ?[]const u8,
+    msg: ?[]const u8 = null,
 };
 
 pub const MessageDef = struct {
     name: []const u8,
     size: u32,
     align_: u32,
-    fields: []MessageField,
+    fields: []const MessageFieldDef,
 };
 
 pub const NativeCapability = struct {
     dll: std.DynLib,
     allocator: std.mem.Allocator,
-    functions: std.ArrayList(SyncFn),
-    async_functions: std.ArrayList(AsyncFn),
-    messages: std.ArrayList(MessageDef),
+    functions: std.array_list.Managed(SyncFn),
+    async_functions: std.array_list.Managed(AsyncFn),
+    messages: std.array_list.Managed(MessageDef),
     host_api: AerogelHostApi,
     // we keep host_api alive as global
     _on_message: ?*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void = null,
@@ -81,16 +100,23 @@ pub const NativeCapability = struct {
     _free_ptr: ?*const fn (?*anyopaque) callconv(.c) void = null,
     _free_ptr_resolved: bool = false,
 
-    pub fn load(allocator: std.mem.Allocator, path: []const u8) !NativeCapability {
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !NativeCapability {
+        if (!builtin.link_libc) {
+            if (checkLibcDependency(io, path)) {
+                log_mod.logger.warn("Native library '{s}' depends on libc (glibc/libc.so.6), but this aerogel binary is compiled without libc (aerogel-nolibc). Skipping native library load.", .{path});
+                return error.LibcDependencyInNolibcHost;
+            }
+        }
+
         var dll = try std.DynLib.open(path);
         errdefer dll.close();
 
         var self = NativeCapability{
             .dll = dll,
             .allocator = allocator,
-            .functions = .empty,
-            .async_functions = .empty,
-            .messages = .empty,
+            .functions = std.array_list.Managed(SyncFn).init(allocator),
+            .async_functions = std.array_list.Managed(AsyncFn).init(allocator),
+            .messages = std.array_list.Managed(MessageDef).init(allocator),
             .host_api = .{ .publish_blob = null, .send_message = null, .async_result = null },
         };
 
@@ -101,40 +127,43 @@ pub const NativeCapability = struct {
     }
 
     fn loadFunctions(self: *NativeCapability) !void {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?*const AerogelFnDef, "__aerogel_export_functions") orelse return error.MissingExport;
+        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelFnDef, "__aerogel_export_functions") orelse return error.MissingExport;
         const ptr = sym() orelse return;
         var i: usize = 0;
         while (true) : (i += 1) {
             const def = ptr[i];
-            if (@intFromPtr(def.name) == 0) break;
-            const name = std.mem.span(def.name);
-            const inTy = std.mem.span(def.inputType);
-            const outTy = std.mem.span(def.outputType);
-            const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(def.funcPtr orelse continue);
-            try self.functions.append(self.allocator, .{
-                .name = try self.allocator.dupe(u8, name),
-                .inputType = try self.allocator.dupe(u8, inTy),
-                .outputType = try self.allocator.dupe(u8, outTy),
+            const name_ptr = def.name orelse break;
+            const name = std.mem.span(name_ptr);
+            const inTy = if (def.inputType) |t| std.mem.span(t) else "";
+            const outTy = if (def.outputType) |t| std.mem.span(t) else "";
+            const func_ptr = def.funcPtr orelse break;
+            const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(func_ptr);
+            log_mod.logger.info("Loaded native function: '{s}' (id: {d}, in: '{s}', out: '{s}')", .{ name, self.functions.items.len, inTy, outTy });
+            try self.functions.append(.{
+                .name = name,
+                .inputType = inTy,
+                .outputType = outTy,
                 .func = func,
             });
         }
     }
 
     fn loadAsyncFunctions(self: *NativeCapability) !void {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?*const AerogelAsyncFnDef, "__aerogel_export_async_functions") orelse return;
+        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelAsyncFnDef, "__aerogel_export_async_functions") orelse return;
         const ptr = sym() orelse return;
         var i: usize = 0;
         while (true) : (i += 1) {
             const def = ptr[i];
-            if (@intFromPtr(def.name) == 0) break;
-            const name = std.mem.span(def.name);
-            const inTy = std.mem.span(def.inputType);
-            const outTy = std.mem.span(def.outputType);
-            const func: *const fn ([*]const u8, u32, u32) callconv(.c) void = @ptrCast(def.funcPtr orelse continue);
-            try self.async_functions.append(self.allocator, .{
-                .name = try self.allocator.dupe(u8, name),
-                .inputType = try self.allocator.dupe(u8, inTy),
-                .outputType = try self.allocator.dupe(u8, outTy),
+            const name_ptr = def.name orelse break;
+            const name = std.mem.span(name_ptr);
+            const inTy = if (def.inputType) |t| std.mem.span(t) else "";
+            const outTy = if (def.outputType) |t| std.mem.span(t) else "";
+            const func_ptr = def.funcPtr orelse break;
+            const func: *const fn ([*]const u8, u32, u32) callconv(.c) void = @ptrCast(func_ptr);
+            try self.async_functions.append(.{
+                .name = name,
+                .inputType = inTy,
+                .outputType = outTy,
                 .func = func,
             });
         }
@@ -151,26 +180,29 @@ pub const NativeCapability = struct {
         defer name_by_ptr.deinit();
         for (0..count) |idx| {
             const m = list[idx].?;
-            const name = std.mem.span(m.name);
-            try name_by_ptr.put(@intFromPtr(m), try self.allocator.dupe(u8, name));
+            if (m.name) |mn| {
+                const name = std.mem.span(mn);
+                try name_by_ptr.put(@intFromPtr(m), name);
+            }
         }
         for (0..count) |idx| {
             const m = list[idx].?;
-            const name = name_by_ptr.get(@intFromPtr(m)).?;
-            var fields = try self.allocator.alloc(MessageField, m.n_fields);
+            const name = name_by_ptr.get(@intFromPtr(m)) orelse continue;
+            const m_fields = m.fields orelse continue;
+            var fields = try self.allocator.alloc(MessageFieldDef, m.n_fields);
             for (0..m.n_fields) |fi| {
-                const f = m.fields[fi];
-                const fname = std.mem.span(f.name);
+                const f = m_fields[fi];
+                const fname = if (f.name) |fnm| std.mem.span(fnm) else "";
                 const msg_name: ?[]const u8 = if (f.msg) |mp| name_by_ptr.get(@intFromPtr(mp)) else null;
                 fields[fi] = .{
-                    .name = try self.allocator.dupe(u8, fname),
+                    .name = fname,
                     .type = f.type,
                     .elem_type = f.elem_type,
                     .offset = f.offset,
-                    .msg = if (msg_name) |n| try self.allocator.dupe(u8, n) else null,
+                    .msg = msg_name,
                 };
             }
-            try self.messages.append(self.allocator, .{
+            try self.messages.append(.{
                 .name = name,
                 .size = m.size,
                 .align_ = m.align_,
@@ -179,12 +211,13 @@ pub const NativeCapability = struct {
         }
     }
 
-    pub fn installHostApi(self: *NativeCapability, publish: ?*const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64, send: ?*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void, async_res: ?*const fn (u32, ?*const anyopaque, u32) callconv(.c) void) void {
-        self.host_api.publish_blob = publish;
-        self.host_api.send_message = send;
-        self.host_api.async_result = async_res;
-        const set_host = self.dll.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_set_host") orelse return;
-        set_host(&self.host_api);
+    pub fn installHostApi(self: *NativeCapability, api: AerogelHostApi) void {
+        self.host_api = api;
+        if (self.dll.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_set_host")) |set_host| {
+            set_host(&self.host_api);
+        } else if (self.dll.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_init")) |init_fn| {
+            init_fn(&self.host_api);
+        }
     }
 
     pub fn callRaw(self: *NativeCapability, name: []const u8, input: []const u8) !struct { ptr: ?*anyopaque, len: u32 } {
@@ -203,7 +236,7 @@ pub const NativeCapability = struct {
         if (ptr == null) return;
         if (!self._free_ptr_resolved) {
             self._free_ptr_resolved = true;
-            self._free_ptr = self.dll.lookup(@TypeOf(self._free_ptr), "__aerogel_free_ptr");
+            self._free_ptr = self.dll.lookup(*const fn (?*anyopaque) callconv(.c) void, "__aerogel_free_ptr");
         }
         if (self._free_ptr) |fp| fp(ptr);
     }
@@ -211,7 +244,7 @@ pub const NativeCapability = struct {
     pub fn trySendMessageToNative(self: *NativeCapability, topic: []const u8, data: []const u8) bool {
         if (!self._on_message_resolved) {
             self._on_message_resolved = true;
-            self._on_message = self.dll.lookup(@TypeOf(self._on_message), "__aerogel_on_message");
+            self._on_message = self.dll.lookup(*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void, "__aerogel_on_message");
         }
         const handler = self._on_message orelse return false;
         // need null-terminated topic
@@ -227,17 +260,22 @@ pub const NativeCapability = struct {
 
     pub fn deinit(self: *NativeCapability) void {
         self.dll.close();
-        // leak strings for now — process lifetime
+        self.functions.deinit();
+        self.async_functions.deinit();
+        for (self.messages.items) |m| {
+            self.allocator.free(m.fields);
+        }
+        self.messages.deinit();
     }
 
     pub fn allFunctions(self: *const NativeCapability, allocator: std.mem.Allocator) ![]FunctionInfo {
-        var list: std.ArrayList(FunctionInfo) = .empty;
-        for (self.functions.items, 0..) |f, i| try list.append(allocator, .{ .id = @intCast(i), .name = f.name, .inputType = f.inputType, .outputType = f.outputType, .is_async = false });
+        var list = std.array_list.Managed(FunctionInfo).init(allocator);
+        for (self.functions.items, 0..) |f, i| try list.append(.{ .id = @intCast(i), .name = f.name, .inputType = f.inputType, .outputType = f.outputType, .is_async = false });
         for (self.async_functions.items) |f| {
             const id: u32 = @intCast(list.items.len);
-            try list.append(allocator, .{ .id = id, .name = f.name, .inputType = f.inputType, .outputType = f.outputType, .is_async = true });
+            try list.append(.{ .id = id, .name = f.name, .inputType = f.inputType, .outputType = f.outputType, .is_async = true });
         }
-        return list.toOwnedSlice(allocator);
+        return list.toOwnedSlice();
     }
 };
 

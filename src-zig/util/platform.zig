@@ -4,12 +4,17 @@ const builtin = @import("builtin");
 pub const BrowserEngine = enum { auto, chrome, firefox };
 pub const ShortcutWrappedSentinel = "# aerogel-wrapped";
 
+pub const BrowserInfo = struct {
+    path: []const u8,
+    engine: BrowserEngine,
+};
+
 pub fn findBrowser(
     allocator: std.mem.Allocator,
     io: std.Io,
     pref: BrowserEngine,
     environ: *const std.process.Environ.Map,
-) !?struct { path: []const u8, engine: BrowserEngine } {
+) !?BrowserInfo {
     switch (pref) {
         .chrome => if (try findChrome(allocator, io, environ)) |p| return .{ .path = p, .engine = .chrome } else return null,
         .firefox => if (try findFirefox(allocator, io, environ)) |p| return .{ .path = p, .engine = .firefox } else return null,
@@ -157,7 +162,7 @@ pub fn resolveFirefoxProfileDir(
     var snap_buf: [std.fs.max_path_bytes]u8 = undefined;
     const snap_root = std.fmt.bufPrint(&snap_buf, "{s}/snap/firefox", .{home}) catch return try allocator.dupe(u8, user_data_dir);
     std.Io.Dir.accessAbsolute(io, snap_root, .{}) catch return try allocator.dupe(u8, user_data_dir);
-    const base = std.fs.path.basename(std.mem.trimRight(u8, user_data_dir, "/\\"));
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, user_data_dir, "/\\"));
     return try std.fmt.allocPrint(allocator, "{s}/common/.mozilla/firefox/aerogel-{s}", .{ snap_root, base });
 }
 
@@ -165,9 +170,9 @@ pub fn killBrowsersUsingDir(allocator: std.mem.Allocator, io: std.Io, dir: []con
     if (builtin.os.tag == .linux) {
         return killBrowsersLinux(allocator, io, dir);
     } else if (builtin.os.tag == .windows) {
-        return killBrowsersWindows(allocator, dir);
+        return killBrowsersWindows(allocator, io, dir);
     } else if (builtin.os.tag == .macos) {
-        return killBrowsersMacos(allocator, dir);
+        return killBrowsersMacos(allocator, io, dir);
     }
 }
 
@@ -175,7 +180,7 @@ fn killBrowsersLinux(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) 
     var dir_handle = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return;
     defer dir_handle.close(io);
     var it = dir_handle.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         var is_num = true;
         for (entry.name) |c| if (c < '0' or c > '9') { is_num = false; break; };
@@ -184,45 +189,45 @@ fn killBrowsersLinux(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) 
         const cmdline_path = std.fmt.bufPrint(&buf, "/proc/{s}/cmdline", .{entry.name}) catch continue;
         const data = std.Io.Dir.cwd().readFileAlloc(io, cmdline_path, allocator, .limited(64 * 1024)) catch continue;
         defer allocator.free(data);
-        if (std.mem.indexOf(u8, data, dir) != null) {
-            const pid = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-            _ = std.posix.kill(pid, 9) catch {};
+        if (std.mem.find(u8, data, dir) != null) {
+            _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "kill", "-9", entry.name } }) catch {};
         }
     }
 }
 
-fn killBrowsersWindows(allocator: std.mem.Allocator, dir: []const u8) !void {
-    var child = std.process.Child.init(&[_][]const u8{ "wmic", "process", "get", "ProcessId,CommandLine", "/format:csv" }, allocator);
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Ignore;
-    try child.spawn();
-    const out = try child.stdout.?.readToEndAlloc(allocator, 4 * 1024 * 1024);
-    defer allocator.free(out);
-    _ = try child.wait();
-    var lines = std.mem.splitScalar(u8, out, '\n');
+fn killBrowsersWindows(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    const res = std.process.run(allocator, io, .{
+        .argv = &[_][]const u8{ "wmic", "process", "get", "ProcessId,CommandLine", "/format:csv" },
+    }) catch return;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, dir) == null) continue;
+        if (std.mem.find(u8, line, dir) == null) continue;
         if (std.mem.lastIndexOfScalar(u8, line, ',')) |idx| {
             const pid_str = std.mem.trim(u8, line[idx + 1 ..], " \r\t");
-            if (std.fmt.parseInt(i32, pid_str, 10)) |pid| _ = std.posix.kill(pid, 9) catch {} else |_| {}
+            if (pid_str.len > 0) {
+                _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "taskkill", "/F", "/PID", pid_str } }) catch {};
+            }
         }
     }
 }
 
-fn killBrowsersMacos(allocator: std.mem.Allocator, dir: []const u8) !void {
-    var child = std.process.Child.init(&[_][]const u8{ "ps", "-A", "-o", "pid=,args=" }, allocator);
-    child.stdout_behavior = .Pipe;
-    try child.spawn();
-    const out = try child.stdout.?.readToEndAlloc(allocator, 4 * 1024 * 1024);
-    defer allocator.free(out);
-    _ = try child.wait();
-    var lines = std.mem.splitScalar(u8, out, '\n');
+fn killBrowsersMacos(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    const res = std.process.run(allocator, io, .{
+        .argv = &[_][]const u8{ "ps", "-A", "-o", "pid=,args=" },
+    }) catch return;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, dir) == null) continue;
-        const trimmed = std.mem.trimLeft(u8, line, " \t");
+        if (std.mem.find(u8, line, dir) == null) continue;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
         var it = std.mem.splitScalar(u8, trimmed, ' ');
         const pid_str = it.first();
-        if (std.fmt.parseInt(i32, pid_str, 10)) |pid| _ = std.posix.kill(pid, 9) catch {} else |_| {}
+        if (pid_str.len > 0) {
+            _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "kill", "-9", pid_str } }) catch {};
+        }
     }
 }
 
@@ -259,12 +264,12 @@ pub fn findShortcutsByContent(
     const folder = try getShortcutFolder(allocator, environ);
     defer allocator.free(folder);
     const pattern = if (builtin.os.tag == .windows) ".lnk" else if (builtin.os.tag == .macos) ".app" else ".desktop";
-    var result: std.ArrayList([]const u8) = .empty;
+    var result = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
         for (result.items) |p| allocator.free(p);
-        result.deinit(allocator);
+        result.deinit();
     }
-    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return try result.toOwnedSlice(allocator);
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return try result.toOwnedSlice();
     defer dir.close(io);
     var walker = try dir.walk(allocator);
     defer walker.deinit();
@@ -275,11 +280,28 @@ pub fn findShortcutsByContent(
         defer allocator.free(full);
         const content = std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(2 * 1024 * 1024)) catch continue;
         defer allocator.free(content);
-        if (std.ascii.indexOfIgnoreCase(content, substring) != null) {
-            try result.append(allocator, try allocator.dupe(u8, full));
+        if (indexOfIgnoreCase(content, substring) != null) {
+            try result.append(try allocator.dupe(u8, full));
         }
     }
-    return result.toOwnedSlice(allocator);
+    return result.toOwnedSlice();
+}
+
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var match = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return i;
+    }
+    return null;
 }
 
 pub fn wrapShortcutWithPreCommand(
@@ -289,7 +311,7 @@ pub fn wrapShortcutWithPreCommand(
     pre_command: []const u8,
 ) !void {
     if (builtin.os.tag == .linux) return wrapDesktopFile(allocator, io, shortcut_path, pre_command);
-    if (builtin.os.tag == .windows) return wrapLnkFile(allocator, shortcut_path, pre_command);
+    if (builtin.os.tag == .windows) return wrapLnkFile(allocator, io, shortcut_path, pre_command);
     if (builtin.os.tag == .macos) return wrapAppBundle(allocator, io, shortcut_path, pre_command);
     return error.UnsupportedOs;
 }
@@ -298,16 +320,16 @@ fn wrapDesktopFile(allocator: std.mem.Allocator, io: std.Io, shortcut_path: []co
     const data = try std.Io.Dir.cwd().readFileAlloc(io, shortcut_path, allocator, .limited(2 * 1024 * 1024));
     defer allocator.free(data);
     if (std.mem.indexOf(u8, data, ShortcutWrappedSentinel) != null) return;
-    var lines: std.ArrayList([]const u8) = .empty;
-    defer lines.deinit(allocator);
+    var lines = std.array_list.Managed([]const u8).init(allocator);
+    defer lines.deinit();
     var it = std.mem.splitScalar(u8, data, '\n');
     var exec_idx: ?usize = null;
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "Exec=") and exec_idx == null) exec_idx = lines.items.len;
-        try lines.append(allocator, line);
+        try lines.append(line);
     }
     const idx = exec_idx orelse return error.NoExecLine;
-    const original = std.mem.trimLeft(u8, lines.items[idx], "Exec=");
+    const original = std.mem.trimStart(u8, lines.items[idx], "Exec=");
     const new_exec = try std.fmt.allocPrint(allocator, "Exec={s} --browserPrefix \"{s}\"", .{ pre_command, original });
     defer allocator.free(new_exec);
     lines.items[idx] = new_exec;
@@ -333,7 +355,7 @@ fn wrapAppBundle(allocator: std.mem.Allocator, io: std.Io, shortcut_path: []cons
     var it = dir.iterate();
     var exec_path: ?[]const u8 = null;
     var exec_buf: [std.fs.max_path_bytes]u8 = undefined;
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         const full = std.fmt.bufPrint(&exec_buf, "{s}/{s}", .{ macos_dir, entry.name }) catch continue;
         exec_path = try allocator.dupe(u8, full);

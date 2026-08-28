@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const mime = @import("util/mime.zig");
 const zipper = @import("zipper.zig");
 const zip_reader = @import("zip_reader.zig");
+const ignore_mod = @import("util/ignore.zig");
 
 // Zip-based package — normal zip archive, per-file store vs deflate.
 // Self-extracting: aerogel binary + appended zip; runtime scans EOCD.
@@ -35,29 +36,56 @@ pub fn buildPackage(
     frontend_dir: []const u8,
     config_json: []const u8,
     output_path: []const u8,
+    custom_ignore_files: []const []const u8,
 ) !void {
-    var files: std.ArrayList(zipper.File) = .empty;
-    defer files.deinit(allocator);
+    var ignore_list = ignore_mod.IgnoreList.init(allocator);
+    defer ignore_list.deinit();
 
-    var owned_buffers: std.ArrayList([]u8) = .empty;
+    // Default base ignores for packaged binary
+    try ignore_list.addContent(
+        \\.git/
+        \\node_modules/
+    );
+
+    // Auto-detect .gitignore in frontend_dir
+    var gitignore_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&gitignore_buf, "{s}/.gitignore", .{frontend_dir})) |gp| {
+        ignore_list.addFile(io, gp) catch {};
+    } else |_| {}
+
+    // Auto-detect .aerogelignore in frontend_dir
+    var aerogelignore_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&aerogelignore_buf, "{s}/.aerogelignore", .{frontend_dir})) |ap| {
+        ignore_list.addFile(io, ap) catch {};
+    } else |_| {}
+
+    // User-provided ignore files
+    for (custom_ignore_files) |cif| {
+        ignore_list.addFile(io, cif) catch {};
+    }
+
+    var files = std.array_list.Managed(zipper.File).init(allocator);
+    defer files.deinit();
+
+    var owned_buffers = std.array_list.Managed([]u8).init(allocator);
     defer {
         for (owned_buffers.items) |b| allocator.free(b);
-        owned_buffers.deinit(allocator);
+        owned_buffers.deinit();
     }
-    var owned_names: std.ArrayList([]u8) = .empty;
+    var owned_names = std.array_list.Managed([]u8).init(allocator);
     defer {
         for (owned_names.items) |n| allocator.free(n);
-        owned_names.deinit(allocator);
+        owned_names.deinit();
     }
 
     // native lib — use Io for file read
     {
         const native_data = try std.Io.Dir.cwd().readFileAlloc(io, native_lib, allocator, .limited(100 * 1024 * 1024));
         const name_raw = try std.fmt.allocPrint(allocator, "native/{s}", .{std.fs.path.basename(native_lib)});
-        try owned_names.append(allocator, name_raw);
-        try owned_buffers.append(allocator, native_data);
+        try owned_names.append(name_raw);
+        try owned_buffers.append(native_data);
         const method: std.zip.CompressionMethod = if (shouldDeflate(native_data)) .deflate else .store;
-        try files.append(allocator, .{ .name = name_raw, .content = native_data, .compression = method });
+        try files.append(.{ .name = name_raw, .content = native_data, .compression = method });
     }
 
     // frontend dir walk — Io-aware
@@ -68,27 +96,26 @@ pub fn buildPackage(
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file) continue;
-            const full_path = try std.fs.path.join(allocator, &[_][]const u8{ frontend_dir, entry.path });
-            defer allocator.free(full_path);
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(100 * 1024 * 1024));
-            try owned_buffers.append(allocator, data);
+            if (ignore_list.isIgnored(entry.path, false)) continue;
+            const data = dir.readFileAlloc(io, entry.path, allocator, .limited(100 * 1024 * 1024)) catch continue;
+            try owned_buffers.append(data);
             const name_dupe = try allocator.dupe(u8, entry.path);
             for (name_dupe) |*c| {
                 if (c.* == '\\') c.* = '/';
             }
-            try owned_names.append(allocator, name_dupe);
+            try owned_names.append(name_dupe);
             _ = mime.getMimeType(std.fs.path.extension(entry.path));
             const method: std.zip.CompressionMethod = if (shouldDeflate(data)) .deflate else .store;
-            try files.append(allocator, .{ .name = name_dupe, .content = data, .compression = method });
+            try files.append(.{ .name = name_dupe, .content = data, .compression = method });
         }
     }
 
     {
         const name = try allocator.dupe(u8, "config");
-        try owned_names.append(allocator, name);
+        try owned_names.append(name);
         const data = try allocator.dupe(u8, config_json);
-        try owned_buffers.append(allocator, data);
-        try files.append(allocator, .{ .name = name, .content = data, .compression = .store });
+        try owned_buffers.append(data);
+        try files.append(.{ .name = name, .content = data, .compression = .store });
     }
 
     var total: usize = 22;
@@ -105,30 +132,32 @@ pub fn buildPackage(
 
     // self-extracting: binary + zip — Io-aware, minimal overhead (single alloc for binary)
     {
-        const bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .limited(20 * 1024 * 1024));
+        const bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .unlimited);
         defer allocator.free(bin_data);
         var out = try std.Io.Dir.cwd().createFile(io, output_path, .{});
         defer out.close(io);
         try out.writeStreamingAll(io, bin_data);
         try out.writeStreamingAll(io, zip_bytes);
-    }
-    if (builtin.os.tag != .windows) {
-        var out_file = try std.Io.Dir.cwd().openFile(io, output_path, .{});
-        defer out_file.close(io);
-        // try out_file.chmod(io, 0o755);
+        if (builtin.os.tag != .windows) {
+            out.setPermissions(io, .executable_file) catch {};
+        }
     }
 }
 
 pub const PackageReader = struct {
     allocator: std.mem.Allocator,
+    io: ?std.Io = null,
     bytes: []u8,
     archive: zip_reader.ZipArchive,
     entries_buf: []zip_reader.ZipEntry,
+    _temp_native_path: ?[]const u8 = null,
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !PackageReader {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(500 * 1024 * 1024));
         errdefer allocator.free(bytes);
-        return openBytes(allocator, bytes);
+        var r = try openBytes(allocator, bytes);
+        r.io = io;
+        return r;
     }
 
     pub fn openBytes(allocator: std.mem.Allocator, bytes: []u8) !PackageReader {
@@ -152,17 +181,23 @@ pub const PackageReader = struct {
             allocator.free(bytes);
             return null;
         };
-        return PackageReader{ .allocator = allocator, .bytes = bytes, .archive = archive, .entries_buf = entries_buf };
+        return PackageReader{ .allocator = allocator, .io = io, .bytes = bytes, .archive = archive, .entries_buf = entries_buf };
     }
 
     pub fn deinit(self: *PackageReader) void {
         for (self.archive.entries) |e| self.allocator.free(@constCast(e.name));
         self.allocator.free(self.entries_buf);
+        if (self._temp_native_path) |p| {
+            if (self.io) |io| {
+                std.Io.Dir.deleteFileAbsolute(io, p) catch {};
+            }
+            // path string is owned by the caller via extractNativeLibToTempFile return value
+        }
         self.allocator.free(self.bytes);
     }
 
     pub fn tryGetAsset(self: *PackageReader, rel_path: []const u8) !?[]u8 {
-        const key = std.mem.trimLeft(u8, rel_path, "/");
+        const key = std.mem.trimStart(u8, rel_path, "/");
         const entry = self.archive.find(key) orelse return null;
         return try self.archive.extract(self.allocator, entry);
     }
@@ -182,11 +217,14 @@ pub const PackageReader = struct {
         io: std.Io,
         environ: *const std.process.Environ.Map,
     ) ![]const u8 {
-        const entry = self.archive.findSuffix("native/") orelse self.archive.find("native") orelse {
-            for (self.archive.entries) |e| if (std.mem.startsWith(u8, e.name, "native/")) return try self.extractToTemp(e, io, environ);
-            return error.NativeNotFound;
-        };
-        return try self.extractToTemp(entry, io, environ);
+        for (self.archive.entries) |e| {
+            if (std.mem.startsWith(u8, e.name, "native/") and !std.mem.endsWith(u8, e.name, "/") and e.uncompressed_size > 0) {
+                const path = try self.extractToTemp(e, io, environ);
+                self._temp_native_path = path;
+                return path;
+            }
+        }
+        return error.NativeNotFound;
     }
 
     fn extractToTemp(
@@ -198,7 +236,8 @@ pub const PackageReader = struct {
         const data = try self.archive.extract(self.allocator, entry);
         defer self.allocator.free(data);
         const tmp_dir = getTempDir(environ);
-        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, std.crypto.random.int(u64), std.fs.path.extension(entry.name) });
+        const random_mod = @import("util/random.zig");
+        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, random_mod.randomU64(), std.fs.path.extension(entry.name) });
         var out = try std.Io.Dir.cwd().createFile(io, out_path, .{});
         defer out.close(io);
         try out.writeStreamingAll(io, data);

@@ -22,7 +22,17 @@ build-native:
 build: build-proto build-native build-js
 
 run:
-	dotnet run --project .. -- --config config.json
+	zig build run --build-file ../build.zig -- --config config.json
 
 run-firefox:
-	dotnet run --project .. -- --config config.firefox.json
+	zig build run --build-file ../build.zig -- --config config.firefox.json
+
+package:
+	zig build run --build-file ../build.zig -- --config config.json \
+		--buildPackage ../demo-app \
+		--aerogelBinary ../zig-out/bin/aerogel
+
+# Aliases
+run-z: run
+run-z-firefox: run-firefox
+package-z: package

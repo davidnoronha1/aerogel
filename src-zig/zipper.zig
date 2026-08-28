@@ -235,12 +235,14 @@ pub fn Zipper(comptime Writer: type) type {
                     compressed_size = @intCast(opt.content.len);
                 },
                 .deflate => {
-                    const offset = self.counting_writer.bytes_written;
+                    const start_end = self.counting_writer.child_writer.end;
                     var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
                     var comp = try std.compress.flate.Compress.init(self.counting_writer.child_writer, &window_buf, .raw, std.compress.flate.Compress.Options.level_6);
                     try comp.writer.writeAll(opt.content);
                     try comp.finish();
-                    compressed_size = @intCast(self.counting_writer.bytes_written - offset);
+                    const compressed_len = self.counting_writer.child_writer.end - start_end;
+                    self.counting_writer.bytes_written += compressed_len;
+                    compressed_size = @intCast(compressed_len);
                 },
                 else => unreachable,
             }

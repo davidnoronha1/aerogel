@@ -164,40 +164,18 @@ pub const Config = struct {
 
     /// Optional helper: write current config back to JSON (typed, no Value)
     pub fn toJson(self: *const Config, allocator: std.mem.Allocator) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        try std.json.stringify(Disk{
+        return std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(Disk{
             .appId = self.appId,
             .fileServer = self.fileServer,
             .port = self.port,
             .appDirectory = self.appDirectory,
             .launchBrowser = self.launchBrowser,
             .browser = self.browser,
-            .loadLibrary = if (self.loadLibrary) |l| @ptrCast(l) else null,
+            .loadLibrary = if (self.loadLibrary) |l| @constCast(l) else null,
             .package = self.package,
             .performInstallOnFirstRun = self.performInstallOnFirstRun,
             .verifyShortcutsOnRun = self.verifyShortcutsOnRun,
-        }, .{ .whitespace = .indent_2 }, out.writer());
-        return out.toOwnedSlice(allocator);
-    }
-
-    /// Optional helper: write as ZON
-    pub fn toZon(self: *const Config, allocator: std.mem.Allocator) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        try std.zon.stringify.serialize(Disk{
-            .appId = self.appId,
-            .fileServer = self.fileServer,
-            .port = self.port,
-            .appDirectory = self.appDirectory,
-            .launchBrowser = self.launchBrowser,
-            .browser = self.browser,
-            .loadLibrary = if (self.loadLibrary) |l| @ptrCast(l) else null,
-            .package = self.package,
-            .performInstallOnFirstRun = self.performInstallOnFirstRun,
-            .verifyShortcutsOnRun = self.verifyShortcutsOnRun,
-        }, .{}, out.writer());
-        return out.toOwnedSlice(allocator);
+        }, .{ .whitespace = .indent_2 })});
     }
 };
 

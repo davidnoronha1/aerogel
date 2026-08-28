@@ -1,13 +1,24 @@
-.PHONY: build run run-firefox watch
-
-watch:
-	dotnet watch
-
-run:
-	dotnet run -- --workingDir demo --config config.json
-
-run-firefox:
-	dotnet run -- --workingDir demo --config config.firefox.json
+.PHONY: build run run-firefox package test build-z run-z run-z-firefox package-z
 
 build:
-	dotnet publish -r linux-x64 -c Release
+	zig build
+
+run:
+	zig build run -- --workingDir demo --config config.json
+
+run-firefox:
+	zig build run -- --workingDir demo --config config.firefox.json
+
+package:
+	zig build run -- --workingDir demo --config config.json \
+		--buildPackage demo-app \
+		--aerogelBinary zig-out/bin/aerogel
+
+test:
+	zig build test
+
+# Aliases
+build-z: build
+run-z: run
+run-z-firefox: run-firefox
+package-z: package

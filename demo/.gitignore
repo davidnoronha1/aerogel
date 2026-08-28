@@ -1,0 +1,4 @@
+native/builddir/
+node_modules/
+*.o
+.git/

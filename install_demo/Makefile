@@ -1,3 +1,6 @@
 run:
-	dotnet run --project=.. \
-		--config=./config.json
+	zig build run --build-file ../build.zig -- \
+		--config ./config.json
+
+# Alias
+run-z: run

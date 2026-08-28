@@ -13,3 +13,6 @@ publish
 .zig-cache
 zig-out
 *-package
+*-package-*
+*-app
+demo-app*

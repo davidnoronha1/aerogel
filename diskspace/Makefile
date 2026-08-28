@@ -24,23 +24,22 @@ build-native:
 	cp native/builddir/libnative.so ./native/libnative.so
 
 run:
-	dotnet run --project .. \
+	zig build run --build-file ../build.zig -- \
 		--config ./config.json
 
-# The aerogel host's CLI only accepts --config/--workingDir/--browserPrefix (see ../src/Program.cs) —
-# there is no --load-library override flag, despite what gsnode's Makefile comment suggests. Since
-# config.json's loadLibrary path (and file extension) is OS-specific, macOS/Windows use their own
-# config file instead of overriding the Linux one:
+# The aerogel host's CLI only accepts --config/--workingDir/--browserPrefix —
+# since config.json's loadLibrary path (and file extension) is OS-specific,
+# macOS/Windows use their own config file:
 run-macos:
-	dotnet run --project .. \
+	zig build run --build-file ../build.zig -- \
 		--config ./config.macos.json
 
 run-windows:
-	dotnet run --project .. \
+	zig build run --build-file ../build.zig -- \
 		--config ./config.windows.json
 
 run-published:
-	../publish/aerogel \
+	../zig-out/bin/aerogel \
 		--config ./config.json
 
 run-native: build-native
@@ -50,18 +49,26 @@ build-frontend:
 	bun run build
 
 build-host:
-	cd .. && dotnet publish -r linux-x64 -c Release
+	zig build --build-file ../build.zig
 
 # A single self-extracting file: the aerogel host binary with diskspace's native lib and
-# built frontend (gzip-compressed) appended, plus a small footer — see ../src/Package.cs.
+# built frontend (zip-compressed) appended.
 # Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
 package: build-native build-frontend build-host
-	dotnet run --project .. -- \
+	zig build run --build-file ../build.zig -- \
 		--config ./config.package.json \
 		--buildPackage ./diskspace-package \
-		--aerogelBinary ../bin/Release/net10.0/linux-x64/publish/aerogel
+		--aerogelBinary ../zig-out/bin/aerogel
 
 run-package: package
 	./diskspace-package
 
 build: build-native
+
+# Aliases
+run-z: run
+run-z-macos: run-macos
+run-z-windows: run-windows
+run-z-published: run-published
+package-z: package
+run-package-z: run-package

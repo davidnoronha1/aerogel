@@ -4,41 +4,51 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const exe = b.addExecutable(.{
+    // 1. Standard aerogel executable (with libc) — uses dlopen/dlsym for full C/glibc shared lib support
+    const exe_libc = b.addExecutable(.{
         .name = "aerogel",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src-zig/main.zig"),
             .target = target,
             .optimize = optimize,
-            // Why libc? DynLib (dlopen) + std.posix.getenv/chdir use libc on
-            // glibc targets. You can set .link_libc = false for a ~30-50KB
-            // smaller static binary that uses ElfDynLib + direct syscalls,
-            // but then you must replace getenv/chdir with init.environ/Io.
-            // We keep libc linked for now for minimal code churn; toggle
-            // here to measure size difference (ReleaseSmall).
             .link_libc = true,
         }),
     });
-
-    // Embed runtime JS
-    exe.root_module.addAnonymousImport("aerogel_js", .{
+    exe_libc.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    b.installArtifact(exe_libc);
 
-    b.installArtifact(exe);
-
-    const run_cmd = b.addRunArtifact(exe);
+    const run_cmd = b.addRunArtifact(exe_libc);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run aerogel");
     run_step.dependOn(&run_cmd.step);
 
-    // Tests
+    // 2. Pure static aerogel-nolibc executable (without libc)
+    const exe_nolibc = b.addExecutable(.{
+        .name = "aerogel-nolibc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src-zig/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+        }),
+    });
+    exe_nolibc.root_module.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
+    b.installArtifact(exe_nolibc);
+
+    // Tests (runs with libc)
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src-zig/main.zig"),
         .target = target,
         .optimize = .Debug,
+        .link_libc = true,
     });
-    test_mod.link_libc = true;
+    test_mod.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
     const exe_tests = b.addTest(.{
         .root_module = test_mod,
     });
@@ -46,3 +56,4 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
 }
+

@@ -93,11 +93,19 @@ pub fn openZip(alloc: std.mem.Allocator, bytes: []const u8, entries_buf: []ZipEn
 
     const eocd: *align(1) const zip.EndRecord = @ptrCast(eocd_bytes.ptr);
     const total_entries = eocd.record_count_total;
+    const eocd_pos = eocd_off.?;
+    const cd_size = eocd.central_directory_size;
     const cd_offset = eocd.central_directory_offset;
+
+    // Calculate zip base offset in self-extracting binaries
+    const zip_base_offset: usize = if (eocd_pos >= cd_size + cd_offset)
+        eocd_pos - cd_size - cd_offset
+    else
+        0;
 
     if (total_entries > entries_buf.len) return ZipError.BadCentralDirectory;
 
-    var pos: usize = cd_offset;
+    var pos: usize = zip_base_offset + cd_offset;
     var n: usize = 0;
     while (n < total_entries) : (n += 1) {
         if (pos + @sizeOf(zip.CentralDirectoryFileHeader) > bytes.len) return ZipError.BadCentralDirectory;
@@ -120,7 +128,7 @@ pub fn openZip(alloc: std.mem.Allocator, bytes: []const u8, entries_buf: []ZipEn
 
         entries_buf[n] = .{
             .name = owned_name,
-            .local_header_offset = local_offset,
+            .local_header_offset = @intCast(zip_base_offset + local_offset),
             .compressed_size = comp_size,
             .uncompressed_size = uncomp_size,
             .compression_method = method,

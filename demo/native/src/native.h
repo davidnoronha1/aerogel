@@ -67,6 +67,7 @@ void __aerogel_free_ptr(void *ptr) { __aerogel_free_ptr_impl(ptr); }
 #define AEROGEL_BEGIN_EXPORT
 #define AEROGEL_END_EXPORT
 #define AEROGEL_EXPORT(fn, inputSymbol, outputSymbol, outputType) \
+    __attribute__((visibility("hidden"))) \
     void fn##_glue(uint8_t *inputData, uint32_t inputDataSize, uint8_t **outputData, uint32_t* outputDataSize) { \
         __auto_type inputIntermediate = inputSymbol##__unpack(NULL, inputDataSize, inputData); \
         if (!inputIntermediate) { \
@@ -92,13 +93,26 @@ void __aerogel_free_ptr(void *ptr) { __aerogel_free_ptr_impl(ptr); }
 #undef AEROGEL_END_EXPORT
 
 // Begin exporting the functions themselves
-#define AEROGEL_BEGIN_EXPORT static struct AerogelFnDef __aerogel_fn_defs[] = {
+#define AEROGEL_BEGIN_EXPORT \
+static struct AerogelFnDef __aerogel_fn_defs[64] = { { (void*)1, (const char*)1, (const char*)1, (const char*)1 } }; \
+__attribute__((visibility("default"))) \
+struct AerogelFnDef *__aerogel_export_functions(void) { \
+    if (__aerogel_fn_defs[0].funcPtr == (void*)1) { \
+        int _idx = 0;
+
 #define AEROGEL_EXPORT(fn, inputSymbol, outputSymbol, _outputType) \
-    { .funcPtr = fn##_glue, .name = #fn, .input_type = #inputSymbol, .output_type = #outputSymbol },
+        __aerogel_fn_defs[_idx].funcPtr = fn##_glue; \
+        __aerogel_fn_defs[_idx].name = #fn; \
+        __aerogel_fn_defs[_idx].input_type = #inputSymbol; \
+        __aerogel_fn_defs[_idx].output_type = #outputSymbol; \
+        _idx++;
+
 #define AEROGEL_END_EXPORT \
-    { .funcPtr = NULL, .name = NULL, .input_type = NULL, .output_type = NULL } \
-}; \
-extern struct AerogelFnDef *__aerogel_export_functions(void) { \
+        __aerogel_fn_defs[_idx].funcPtr = NULL; \
+        __aerogel_fn_defs[_idx].name = NULL; \
+        __aerogel_fn_defs[_idx].input_type = NULL; \
+        __aerogel_fn_defs[_idx].output_type = NULL; \
+    } \
     return __aerogel_fn_defs; \
 }
 

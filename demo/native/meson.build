@@ -5,5 +5,5 @@ project('native', 'c',
 library('native',
            'src/api.c',
            'src/app.pb-c.c',
-           dependencies: [ dependency('libprotobuf-c') ],
+           'src/protobuf-c.c',
            install : true)
