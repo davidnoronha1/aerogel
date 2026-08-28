@@ -15,6 +15,21 @@ fn shouldDeflate(data: []const u8) bool {
     return true;
 }
 
+fn formatBytes(buf: []u8, bytes: u64) []const u8 {
+    if (bytes < 1024) {
+        return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+    } else if (bytes < 1024 * 1024) {
+        const kb = @as(f64, @floatFromInt(bytes)) / 1024.0;
+        return std.fmt.bufPrint(buf, "{d:.1} KB", .{kb}) catch "?";
+    } else if (bytes < 1024 * 1024 * 1024) {
+        const mb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+        return std.fmt.bufPrint(buf, "{d:.2} MB", .{mb}) catch "?";
+    } else {
+        const gb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+        return std.fmt.bufPrint(buf, "{d:.2} GB", .{gb}) catch "?";
+    }
+}
+
 fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
     if (builtin.os.tag == .windows) {
         if (environ.get("TEMP")) |v| return v;
@@ -141,6 +156,70 @@ pub fn buildPackage(
         if (builtin.os.tag != .windows) {
             out.setPermissions(io, .executable_file) catch {};
         }
+
+        // Detailed package report
+        std.debug.print("\n=== Aerogel Package Report ===\n", .{});
+        std.debug.print("{s:<38} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{ "File", "Original", "Packaged", "Method", "Savings" });
+        std.debug.print("---------------------------------------------------------------------------------\n", .{});
+
+        var total_uncompressed: u64 = 0;
+        var total_compressed: u64 = 0;
+
+        for (files.items, 0..) |f, idx| {
+            const uncomp = store[idx].uncompressed_size;
+            const comp = store[idx].compressed_size;
+            total_uncompressed += uncomp;
+            total_compressed += comp;
+
+            var buf_u: [32]u8 = undefined;
+            var buf_c: [32]u8 = undefined;
+            const str_u = formatBytes(&buf_u, uncomp);
+            const str_c = formatBytes(&buf_c, comp);
+
+            const method_str = switch (store[idx].compression) {
+                .deflate => "deflate",
+                .store => "store",
+                else => "other",
+            };
+
+            const savings = if (uncomp > 0 and comp < uncomp)
+                (@as(f64, @floatFromInt(uncomp - comp)) / @as(f64, @floatFromInt(uncomp))) * 100.0
+            else
+                0.0;
+
+            var buf_sav: [32]u8 = undefined;
+            const str_sav = if (savings > 0.0)
+                std.fmt.bufPrint(&buf_sav, "-{d:.1}%", .{savings}) catch "-"
+            else
+                "0.0%";
+
+            std.debug.print("{s:<38} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{
+                f.name, str_u, str_c, method_str, str_sav,
+            });
+        }
+
+        std.debug.print("---------------------------------------------------------------------------------\n", .{});
+
+        var buf_total_u: [32]u8 = undefined;
+        var buf_total_c: [32]u8 = undefined;
+        var buf_bin: [32]u8 = undefined;
+        var buf_out: [32]u8 = undefined;
+
+        const str_tot_u = formatBytes(&buf_total_u, total_uncompressed);
+        const str_tot_c = formatBytes(&buf_total_c, total_compressed);
+        const str_bin = formatBytes(&buf_bin, bin_data.len);
+        const str_out = formatBytes(&buf_out, bin_data.len + zip_bytes.len);
+
+        const total_savings = if (total_uncompressed > 0 and total_compressed < total_uncompressed)
+            (@as(f64, @floatFromInt(total_uncompressed - total_compressed)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
+        else
+            0.0;
+
+        std.debug.print("Host Binary (aerogel):     {s:>12}\n", .{str_bin});
+        std.debug.print("Payload (uncompressed):    {s:>12}\n", .{str_tot_u});
+        std.debug.print("Payload (packaged):        {s:>12}  (-{d:.1}% compression)\n", .{ str_tot_c, total_savings });
+        std.debug.print("Total Package Size:        {s:>12}\n", .{str_out});
+        std.debug.print("Output Path:               {s}\n\n", .{output_path});
     }
 }
 
