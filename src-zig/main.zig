@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     var browser_prefix: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
+    var auto_run_override: ?[]const u8 = null;
     var ignore_files = std.array_list.Managed([]const u8).init(allocator);
     defer ignore_files.deinit();
 
@@ -95,6 +96,11 @@ pub fn main(init: std.process.Init) !void {
             try ignore_files.append(a["--ignoreFile=".len..]);
         } else if (std.mem.startsWith(u8, a, "--ignore=")) {
             try ignore_files.append(a["--ignore=".len..]);
+        } else if (std.mem.eql(u8, a, "--autoRun") and i + 1 < app_args.len) {
+            auto_run_override = app_args[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--autoRun=")) {
+            auto_run_override = a["--autoRun=".len..];
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             printUsage();
             return;
@@ -123,6 +129,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path);
     defer cfg.deinit();
+    if (auto_run_override) |aro| cfg.autoRun = aro;
 
     if (build_package) |out| {
         const bin = aerogel_binary orelse {
@@ -197,17 +204,70 @@ fn printUsage() void {
         \\aerogel (zig) — microapp host
         \\
         \\Usage:
-        \\  aerogel --config <path> [--workingDir <dir>] [--browserPrefix <str>] [--buildPackage <out> --aerogelBinary <path>]
+        \\  aerogel --config <path> [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\
         \\Options:
         \\  --config <path>        config file (json or zon)
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
+        \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
         \\  --buildPackage <out>   build self-extracting package (needs --aerogelBinary)
         \\  --aerogelBinary <path> host binary to prepend for --buildPackage
         \\  --help                 this help
         \\
     , .{});
+}
+
+fn parseCommandArgs(allocator: std.mem.Allocator, cmd: []const u8) ![][]const u8 {
+    var args = std.array_list.Managed([]const u8).init(allocator);
+    errdefer {
+        for (args.items) |a| allocator.free(a);
+        args.deinit();
+    }
+
+    var i: usize = 0;
+    while (i < cmd.len) {
+        // Skip leading whitespace
+        while (i < cmd.len and (cmd[i] == ' ' or cmd[i] == '\t' or cmd[i] == '\r' or cmd[i] == '\n')) : (i += 1) {}
+        if (i >= cmd.len) break;
+
+        var token = std.array_list.Managed(u8).init(allocator);
+        defer token.deinit();
+
+        while (i < cmd.len) {
+            const c = cmd[i];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                break;
+            } else if (c == '"' or c == '\'') {
+                const quote = c;
+                i += 1;
+                while (i < cmd.len and cmd[i] != quote) : (i += 1) {
+                    if (cmd[i] == '\\' and i + 1 < cmd.len) {
+                        i += 1;
+                        try token.append(cmd[i]);
+                    } else {
+                        try token.append(cmd[i]);
+                    }
+                }
+                if (i < cmd.len and cmd[i] == quote) {
+                    i += 1;
+                }
+            } else if (c == '\\' and i + 1 < cmd.len) {
+                i += 1;
+                try token.append(cmd[i]);
+                i += 1;
+            } else {
+                try token.append(c);
+                i += 1;
+            }
+        }
+
+        if (token.items.len > 0) {
+            try args.append(try allocator.dupe(u8, token.items));
+        }
+    }
+
+    return try args.toOwnedSlice();
 }
 
 fn tryOpenSelfPackage(allocator: std.mem.Allocator, io: std.Io) !?PackageReader {
@@ -229,6 +289,39 @@ fn runMicroapp(
     log_mod.logger.info("Browser data dir: {s}", .{data_dir});
 
     std.Io.Dir.cwd().createDirPath(init.io, data_dir) catch {};
+
+    // 0. Auto-run startup command if configured (using user's $PATH via init.environ_map)
+    var auto_run_child: ?std.process.Child = null;
+    if (cfg.autoRun) |cmd| {
+        log_mod.logger.info("Auto-running startup command: {s}", .{cmd});
+        const auto_argv = parseCommandArgs(allocator, cmd) catch |err| blk: {
+            log_mod.logger.err("Failed to parse autoRun command '{s}': {any}", .{ cmd, err });
+            break :blk null;
+        };
+        if (auto_argv) |argv| {
+            defer {
+                for (argv) |arg| allocator.free(arg);
+                allocator.free(argv);
+            }
+            if (argv.len > 0) {
+                auto_run_child = std.process.spawn(init.io, .{
+                    .argv = argv,
+                    .cwd = if (working_dir) |wd| .{ .path = wd } else .inherit,
+                    .environ_map = init.environ_map,
+                    .stdin = .ignore,
+                    .stdout = .inherit,
+                    .stderr = .inherit,
+                }) catch |err| blk: {
+                    log_mod.logger.err("Failed to auto-run startup command '{s}': {any}", .{ cmd, err });
+                    break :blk null;
+                };
+            }
+        }
+    }
+    defer if (auto_run_child) |*c| {
+        log_mod.logger.info("Terminating auto-run child process...", .{});
+        c.kill(init.io);
+    };
 
     // 1. Resolve native library path
     var temp_extracted_lib: ?[]const u8 = null;

@@ -18,6 +18,7 @@ pub const Disk = struct {
     package: ?[]const u8 = null,
     performInstallOnFirstRun: ?bool = null,
     verifyShortcutsOnRun: ?bool = null,
+    autoRun: ?[]const u8 = null,
 };
 
 pub const Config = struct {
@@ -31,6 +32,7 @@ pub const Config = struct {
     package: ?[]const u8 = null,
     performInstallOnFirstRun: bool = false,
     verifyShortcutsOnRun: bool = false,
+    autoRun: ?[]const u8 = null,
 
     filePath: ?[]const u8 = null,
 
@@ -102,6 +104,7 @@ pub const Config = struct {
         if (d.package) |v| c.package = v;
         if (d.performInstallOnFirstRun) |v| c.performInstallOnFirstRun = v;
         if (d.verifyShortcutsOnRun) |v| c.verifyShortcutsOnRun = v;
+        if (d.autoRun) |v| c.autoRun = v;
         try c.validate();
         return c;
     }
@@ -175,6 +178,7 @@ pub const Config = struct {
             .package = self.package,
             .performInstallOnFirstRun = self.performInstallOnFirstRun,
             .verifyShortcutsOnRun = self.verifyShortcutsOnRun,
+            .autoRun = self.autoRun,
         }, .{ .whitespace = .indent_2 })});
     }
 };
@@ -217,10 +221,12 @@ test "config zon typed" {
 test "config round-trip json" {
     const alloc = std.testing.allocator;
     var cfg = try Config.fromSlice(alloc,
-        \\{"appId":"rt","port":9000,"browser":"firefox"}
+        \\{"appId":"rt","port":9000,"browser":"firefox","autoRun":"bun run dev"}
     , null);
     defer cfg.deinit();
+    try std.testing.expectEqualStrings("bun run dev", cfg.autoRun.?);
     const json = try cfg.toJson(alloc);
     defer alloc.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"appId\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"autoRun\"") != null);
 }
