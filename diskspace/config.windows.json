@@ -1,6 +1,0 @@
-{
-	"loadLibrary": [ "./native/native.dll" ],
-	"port": 5174,
-	"appId": "4f6838b6-61d4-4ac4-961a-213f6f00c8c0",
-	"fileServer": false
-}

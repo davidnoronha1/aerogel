@@ -7,7 +7,36 @@ const builtin = @import("builtin");
 
 /// What we accept from disk. All fields optional with defaults so missing
 /// keys don't error — matches C# `Get("port", 8080)` etc.
+pub const DiskVariant = struct {
+    appId: ?[]const u8 = null,
+    fileServer: ?bool = null,
+    port: ?u16 = null,
+    appDirectory: ?[]const u8 = null,
+    launchBrowser: ?bool = null,
+    browser: ?[]const u8 = null,
+    loadLibrary: ?[][]const u8 = null,
+    package: ?[]const u8 = null,
+    performInstallOnFirstRun: ?bool = null,
+    verifyShortcutsOnRun: ?bool = null,
+    autoRun: ?[]const u8 = null,
+};
+
 pub const Disk = struct {
+    appId: ?[]const u8 = null,
+    fileServer: ?bool = null,
+    port: ?u16 = null,
+    appDirectory: ?[]const u8 = null,
+    launchBrowser: ?bool = null,
+    browser: ?[]const u8 = null,
+    loadLibrary: ?[][]const u8 = null,
+    package: ?[]const u8 = null,
+    performInstallOnFirstRun: ?bool = null,
+    verifyShortcutsOnRun: ?bool = null,
+    autoRun: ?[]const u8 = null,
+    variants: ?std.json.ArrayHashMap(DiskVariant) = null,
+};
+
+pub const ZonDisk = struct {
     appId: ?[]const u8 = null,
     fileServer: ?bool = null,
     port: ?u16 = null,
@@ -35,11 +64,12 @@ pub const Config = struct {
     autoRun: ?[]const u8 = null,
 
     filePath: ?[]const u8 = null,
+    variantName: ?[]const u8 = null,
 
     // One backing store for whichever format was used.
     _json: ?std.json.Parsed(Disk) = null,
     _zon: ?struct {
-        val: Disk,
+        val: ZonDisk,
         src: [:0]u8,
         alloc: std.mem.Allocator,
     } = null,
@@ -50,26 +80,30 @@ pub const Config = struct {
             std.zon.parse.free(z.alloc, z.val);
             z.alloc.free(z.src);
         }
-        // filePath is duped via the same allocator as the parse — freed above
-        // via Parsed's arena for JSON/ZON; no separate free needed.
-        // We keep it as borrowed from the parse arena.
     }
 
     pub fn fromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Config {
-        // Io-aware file read — uses init.io, bounded limit, single allocation (minimal overhead)
+        return fromFileWithVariant(allocator, io, path, null);
+    }
+
+    pub fn fromFileWithVariant(allocator: std.mem.Allocator, io: std.Io, path: []const u8, variant: ?[]const u8) !Config {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(10 * 1024 * 1024));
         defer allocator.free(data);
-        return fromSlice(allocator, data, path);
+        return fromSliceWithVariant(allocator, io, data, path, variant);
     }
 
     pub fn fromSlice(allocator: std.mem.Allocator, text: []const u8, file_path: ?[]const u8) !Config {
-        if (std.mem.endsWith(u8, file_path orelse "", ".zon")) {
-            return fromZonSlice(allocator, text, file_path);
-        }
-        return fromJsonSlice(allocator, text, file_path);
+        return fromSliceWithVariant(allocator, null, text, file_path, null);
     }
 
-    pub fn fromJsonSlice(allocator: std.mem.Allocator, text: []const u8, file_path: ?[]const u8) !Config {
+    pub fn fromSliceWithVariant(allocator: std.mem.Allocator, io_opt: ?std.Io, text: []const u8, file_path: ?[]const u8, variant: ?[]const u8) !Config {
+        if (std.mem.endsWith(u8, file_path orelse "", ".zon")) {
+            return fromZonSlice(allocator, text, file_path, variant);
+        }
+        return fromJsonSlice(allocator, io_opt, text, file_path, variant);
+    }
+
+    pub fn fromJsonSlice(allocator: std.mem.Allocator, io_opt: ?std.Io, text: []const u8, file_path: ?[]const u8, variant: ?[]const u8) !Config {
         const parsed = try std.json.parseFromSlice(Disk, allocator, text, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
@@ -77,17 +111,82 @@ pub const Config = struct {
         errdefer parsed.deinit();
         var c = try fromDisk(parsed.value, file_path, allocator);
         c._json = parsed;
+        c.variantName = variant;
+
+        if (variant) |var_name| {
+            if (var_name.len > 0) {
+                var found = false;
+                if (parsed.value.variants) |variants_map| {
+                    if (variants_map.map.get(var_name)) |var_disk| {
+                        applyDiskVariant(&c, var_disk);
+                        found = true;
+                    }
+                }
+                if (!found and io_opt != null and file_path != null) {
+                    const ext = std.fs.path.extension(file_path.?);
+                    const stem = file_path.?[0 .. file_path.?.len - ext.len];
+                    var var_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                    if (std.fmt.bufPrint(&var_path_buf, "{s}.{s}{s}", .{ stem, var_name, ext })) |var_path| {
+                        if (std.Io.Dir.cwd().readFileAlloc(io_opt.?, var_path, allocator, .limited(10 * 1024 * 1024))) |var_data| {
+                            defer allocator.free(var_data);
+                            const var_parsed = std.json.parseFromSlice(DiskVariant, allocator, var_data, .{
+                                .allocate = .alloc_always,
+                                .ignore_unknown_fields = true,
+                            }) catch null;
+                            if (var_parsed) |vp| {
+                                defer vp.deinit();
+                                applyDiskVariant(&c, vp.value);
+                                found = true;
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+                try c.validate();
+            }
+        }
         return c;
     }
 
-    pub fn fromZonSlice(allocator: std.mem.Allocator, text: []const u8, file_path: ?[]const u8) !Config {
+    pub fn fromZonSlice(allocator: std.mem.Allocator, text: []const u8, file_path: ?[]const u8, variant: ?[]const u8) !Config {
         const src = try allocator.dupeSentinel(u8, text, 0);
         errdefer allocator.free(src);
-        const val = try std.zon.parse.fromSliceAlloc(Disk, allocator, src, null, .{ .ignore_unknown_fields = true });
+        const val = try std.zon.parse.fromSliceAlloc(ZonDisk, allocator, src, null, .{ .ignore_unknown_fields = true });
         errdefer std.zon.parse.free(allocator, val);
-        var c = try fromDisk(val, file_path, allocator);
+        var c = try fromDisk(.{
+            .appId = val.appId,
+            .fileServer = val.fileServer,
+            .port = val.port,
+            .appDirectory = val.appDirectory,
+            .launchBrowser = val.launchBrowser,
+            .browser = val.browser,
+            .loadLibrary = val.loadLibrary,
+            .package = val.package,
+            .performInstallOnFirstRun = val.performInstallOnFirstRun,
+            .verifyShortcutsOnRun = val.verifyShortcutsOnRun,
+            .autoRun = val.autoRun,
+        }, file_path, allocator);
         c._zon = .{ .val = val, .src = src, .alloc = allocator };
+        c.variantName = variant;
         return c;
+    }
+
+    fn applyDiskVariant(c: *Config, v: DiskVariant) void {
+        if (v.appId) |val| c.appId = val;
+        if (v.fileServer) |val| c.fileServer = val;
+        if (v.port) |val| c.port = val;
+        if (v.appDirectory) |val| c.appDirectory = val;
+        if (v.launchBrowser) |val| c.launchBrowser = val;
+        if (v.browser) |val| c.browser = val;
+        if (v.loadLibrary) |val| c.loadLibrary = val;
+        if (v.package) |val| c.package = val;
+        if (v.performInstallOnFirstRun) |val| c.performInstallOnFirstRun = val;
+        if (v.autoRun) |val| {
+            if (val.len == 0) {
+                c.autoRun = null;
+            } else {
+                c.autoRun = val;
+            }
+        }
     }
 
     fn fromDisk(d: Disk, file_path: ?[]const u8, _: std.mem.Allocator) !Config {
@@ -229,4 +328,49 @@ test "config round-trip json" {
     defer alloc.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"appId\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"autoRun\"") != null);
+}
+
+test "config variants merged" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{
+        \\  "appId": "demo-app",
+        \\  "port": 3000,
+        \\  "appDirectory": ".",
+        \\  "browser": "auto",
+        \\  "variants": {
+        \\    "package": {
+        \\      "appDirectory": "./dist"
+        \\    },
+        \\    "firefox": {
+        \\      "browser": "firefox",
+        \\      "port": 3001
+        \\    }
+        \\  }
+        \\}
+    ;
+    // Default base
+    {
+        var cfg = try Config.fromSlice(alloc, json, null);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings(".", cfg.appDirectory.?);
+        try std.testing.expectEqualStrings("auto", cfg.browser);
+        try std.testing.expectEqual(@as(u16, 3000), cfg.port);
+    }
+    // Package variant
+    {
+        var cfg = try Config.fromSliceWithVariant(alloc, null, json, null, "package");
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("./dist", cfg.appDirectory.?);
+        try std.testing.expectEqualStrings("auto", cfg.browser);
+        try std.testing.expectEqual(@as(u16, 3000), cfg.port);
+    }
+    // Firefox variant
+    {
+        var cfg = try Config.fromSliceWithVariant(alloc, null, json, null, "firefox");
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings(".", cfg.appDirectory.?);
+        try std.testing.expectEqualStrings("firefox", cfg.browser);
+        try std.testing.expectEqual(@as(u16, 3001), cfg.port);
+    }
 }

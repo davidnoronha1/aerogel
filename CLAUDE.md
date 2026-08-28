@@ -1,6 +1,6 @@
 # Aerogel
 
-Aerogel runs a native-code "microapp" inside a real browser window: a .NET host
+Aerogel runs a native-code "microapp" inside a real browser window: a native Zig host
 launches a browser, points it at a local web page (its own file server, or a
 Vite dev server), and gives that page's JS a fast, authenticated channel to
 call into a native (C) library. `diskspace`, `gsnode`, and `demo` are three
@@ -8,12 +8,11 @@ such microapps built on the same host.
 
 ## Repo layout
 
-- `src/` — the .NET host (`Program.cs` entry point, `Bridge.cs`, `JSApi.cs`,
-  `NativeCapablility.cs`, `FileServer.cs`, `RemoteDebugging.cs`, `Installer.cs`,
-  `BrowserLocator.cs`, `LaunchBrowser.cs`, `Logger.cs`, `Configuration.cs`).
-- `cdp/` — vendored `CdpClient` (Chrome DevTools Protocol client), used only
-  for browser lifecycle/control, not data.
-- `runtime/aerogel.h` / `runtime.js` / `aerogel_export.h` — the native-side and
+- `src-zig/` — the native Zig host (`main.zig`, `bridge/bridge.zig`, `browser/js_api.zig`,
+  `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/file_server.zig`,
+  `net/websocket.zig`, `net/raw_http.zig`, `net/socket.zig`, `native.zig`, `config.zig`,
+  `package.zig`, `packager.zig`, `installer.zig`, `util/`).
+- `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` — the native-side and
   JS-side runtime shared by every microapp (the flat-arena schema layer, blob
   helpers, function export macros).
 - `diskspace/`, `gsnode/`, `demo/` — individual microapps. Each has its own
@@ -21,26 +20,27 @@ such microapps built on the same host.
 - `docs/BRIDGE.md` — deep-dive design doc for the data-plane rewrite (read
   this for full rationale; the summary below is derived from it).
 - `install_demo/` — installer flow prototype.
+- `build.zig` — Zig build definitions for `aerogel-prod`, `aerogel-debug`, `aerogel-packager`, etc.
 
 ## Data architecture: two planes, kept deliberately separate
 
 Each microapp window has **two independent channels** to the host process,
 each doing one job:
 
-### 1. Control plane — CDP (`cdp/`, `RemoteDebugging.cs`)
+### 1. Control plane — CDP / BiDi (`src-zig/protocol/cdp.zig`, `src-zig/protocol/bidi.zig`)
 
 The host launches the browser with remote debugging enabled and attaches over
-the Chrome DevTools Protocol. CDP is used **only** for what it's good at:
+the Chrome DevTools Protocol or WebDriver BiDi (Firefox). CDP/BiDi is used **only** for what it's good at:
 
 - launching/positioning the browser window,
 - page lifecycle,
-- injecting the JS shim (`Page.addScriptToEvaluateOnNewDocument`) that seeds
+- injecting the JS shim (`Page.addScriptToEvaluateOnNewDocument` / `browsingContext.addPreloadScript`) that seeds
   `window["🦆"]` with the bridge URL, origin, and one-time secret before any
   app script runs.
 
 CDP is *not* used to move application data anymore — see below.
 
-### 2. Data plane — WebSocket bridge (`src/Bridge.cs`)
+### 2. Data plane — WebSocket bridge (`src-zig/bridge/bridge.zig`)
 
 `callFn(name, Uint8Array) -> Promise<Uint8Array>` is the entire surface the
 app code (`diskscan.ts`, `gst.ts`) touches. Underneath, `JSApi.cs` opens a
@@ -201,37 +201,28 @@ mostly free at that scale. Status:
 - `WorkSystem.cs`'s dead message kinds are gone with the file; check for any
   other now-unreachable code referencing the old CDP data path before adding
   new call kinds.
-- The C# side (`Bridge.cs`, `NativeCapablility.cs`, `JSApi.cs`) builds clean
-  with `dotnet build` (0 errors). The native C side (`diskspace/native`) was
-  built, run, and stress-tested (ThreadSanitizer, a multi-threaded
-  scan-vs-concurrent-reads harness) — see git history around this note for
-  what that surfaced (a real misaligned-mutex bug, now fixed in
-  `platform_thread.h`).
+- The Zig host (`src-zig/`) builds clean with `zig build` (and tests pass via `zig build test`).
+  The native C side (`diskspace/native`) was built, run, and stress-tested (ThreadSanitizer,
+  a multi-threaded scan-vs-concurrent-reads harness) — see git history around this note for
+  what that surfaced (a real misaligned-mutex bug, now fixed in `platform_thread.h`).
 
 ## Browser support
 
-Today the host only drives Chromium-family browsers (Chrome/Edge/Brave/
-Chromium) — `Platform.FindBrowserPath()` (`src/Platform.cs`) only searches
-for those, and the control-plane attach/inject sequence in
-`src/RemoteDebugging.cs` is CDP-specific. Firefox support is planned but not
-implemented; see `FIREFOX_IMPL.md` for the full design, including why it has
-to target WebDriver BiDi rather than CDP (Firefox removed CDP support as of
-Firefox 141) and the exact CDP→BiDi call mapping.
+The host supports Chromium-family browsers (Chrome/Edge/Brave/Chromium) via CDP (`src-zig/protocol/cdp.zig`)
+as well as Firefox via WebDriver BiDi (`src-zig/protocol/bidi.zig`).
 
-The reason this is tractable at all: the data plane described above (the
-bridge WebSocket) is already browser-agnostic — it's a plain `WebSocket` the
-page's own JS opens, untouched by CDP today. So Firefox support is scoped
-entirely to browser discovery, launch flags, and shim injection in `src/`;
-no application code changes are required.
+The reason this is tractable: the data plane described above (the bridge WebSocket) is browser-agnostic —
+it's a plain `WebSocket` the page's own JS opens. The control plane handles browser discovery, launch flags,
+and shim injection.
 
 ## Working in this repo
 
-- When touching `src/Bridge.cs`, `src/JSApi.cs`, or a `native/schema.h`, read
-  `docs/BRIDGE.md` first — it documents *why*, not just what, and is kept
-  up to date with a status checklist.
+- Build host binaries: `zig build` (outputs `aerogel-prod`, `aerogel-debug`, `aerogel`, `aerogel-packager` in `zig-out/bin/`)
+- Run tests: `zig build test`
+- Package an app: `make package` or `zig build package -- ...`
 - `callFn`'s signature (`name, Uint8Array -> Promise<Uint8Array>`) is a
   contract every app frontend relies on; changes to the framing above it
   should not require app code changes, per the design goal in `docs/BRIDGE.md`.
-- Each microapp's `config*.json` sets `fileServer` — check it before assuming
+- Each microapp's `aerogel.cfg.json` sets `fileServer` — check it before assuming
   same-origin behavior; every current app config uses `fileServer: false`
   (Vite serves the page), which is the standalone-bridge-port path.

@@ -1,0 +1,15 @@
+{
+	"loadLibrary": [ "./native/libnative.so" ],
+	"port": 6788,
+	"appId": "025ba0e1-8f5b-4812-8a5e-86bb8138ed1b",
+	"fileServer": true,
+	"appDirectory": ".",
+	"variants": {
+		"package": {
+			"appDirectory": "./dist"
+		},
+		"firefox": {
+			"browser": "firefox"
+		}
+	}
+}

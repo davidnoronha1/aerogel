@@ -27,18 +27,15 @@ build-native:
 	cp native/builddir/libnative.so ./native/libnative.so
 
 run:
-	zig build run --build-file ../build.zig -- \
-		--config ./config.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json
 
 run-published:
 	../zig-out/bin/aerogel \
-		--config ./config.json
+		--config ./aerogel.cfg.json
 
 run-native: build-native
 	./native/builddir/native
 
 build: app.proto build-js build-native
-
-# Aliases
-run-z: run
-run-z-published: run-published

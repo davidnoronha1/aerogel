@@ -4,6 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const zstd_dep = b.dependency("zstd", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zstd_mod = zstd_dep.module("zstd");
+
     // 1. Production ReleaseSmall runtime (with libc) — stripped for smallest footprint
     const exe_prod = b.addExecutable(.{
         .name = "aerogel-prod",
@@ -18,6 +24,7 @@ pub fn build(b: *std.Build) void {
     exe_prod.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    exe_prod.root_module.addImport("zstd", zstd_mod);
     b.installArtifact(exe_prod);
 
     // 2. Debug runtime (with libc) — with full symbols
@@ -33,6 +40,7 @@ pub fn build(b: *std.Build) void {
     exe_debug.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    exe_debug.root_module.addImport("zstd", zstd_mod);
     b.installArtifact(exe_debug);
 
     // Standard aerogel executable alias (with libc)
@@ -48,6 +56,7 @@ pub fn build(b: *std.Build) void {
     exe_libc.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    exe_libc.root_module.addImport("zstd", zstd_mod);
     b.installArtifact(exe_libc);
 
     const run_cmd = b.addRunArtifact(exe_libc);
@@ -70,6 +79,7 @@ pub fn build(b: *std.Build) void {
     exe_nolibc.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    exe_nolibc.root_module.addImport("zstd", zstd_mod);
     const install_nolibc = b.addInstallArtifact(exe_nolibc, .{});
     const nolibc_step = b.step("nolibc", "Build aerogel-nolibc binary");
     nolibc_step.dependOn(&install_nolibc.step);
@@ -88,6 +98,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
         }),
     });
+    exe_packager.root_module.addImport("zstd", zstd_mod);
     b.installArtifact(exe_packager);
 
     const run_packager = b.addRunArtifact(exe_packager);
@@ -106,6 +117,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    test_mod.addImport("zstd", zstd_mod);
     const exe_tests = b.addTest(.{
         .root_module = test_mod,
     });

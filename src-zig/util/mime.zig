@@ -580,3 +580,141 @@ pub fn getMimeType(ext: []const u8) []const u8 {
     }
     return "application/octet-stream";
 }
+
+pub fn getFileCategory(name: []const u8) []const u8 {
+    const base = std.fs.path.basename(name);
+    if (std.mem.eql(u8, base, "config")) return "Config";
+
+    const ext = std.fs.path.extension(name);
+    const clean_ext = if (ext.len > 0 and ext[0] == '.') ext[1..] else ext;
+
+    if (std.mem.eql(u8, clean_ext, "so") or
+        std.mem.eql(u8, clean_ext, "dll") or
+        std.mem.eql(u8, clean_ext, "dylib") or
+        std.mem.eql(u8, clean_ext, "exe") or
+        std.mem.eql(u8, clean_ext, "bin") or
+        std.mem.eql(u8, clean_ext, "wasm"))
+    {
+        return "Native Lib";
+    }
+
+    const mime_type = getMimeType(ext);
+
+    if (std.mem.startsWith(u8, mime_type, "image/")) return "Image";
+    if (std.mem.startsWith(u8, mime_type, "audio/") or std.mem.startsWith(u8, mime_type, "video/")) return "Media";
+    if (std.mem.eql(u8, mime_type, "text/css") or std.mem.eql(u8, mime_type, "text/html")) return "Markup/Style";
+    if (std.mem.startsWith(u8, mime_type, "font/") or std.mem.indexOf(u8, mime_type, "font") != null) return "Font";
+    if (std.mem.eql(u8, mime_type, "application/json") or
+        std.mem.eql(u8, mime_type, "application/xml") or
+        std.mem.eql(u8, mime_type, "text/xml") or
+        std.mem.eql(u8, clean_ext, "zon") or
+        std.mem.eql(u8, clean_ext, "yaml") or
+        std.mem.eql(u8, clean_ext, "yml") or
+        std.mem.eql(u8, clean_ext, "toml") or
+        std.mem.eql(u8, clean_ext, "proto") or
+        std.mem.eql(u8, clean_ext, "lock"))
+    {
+        return "Data/Config";
+    }
+    if (std.mem.indexOf(u8, mime_type, "javascript") != null or
+        std.mem.indexOf(u8, mime_type, "typescript") != null or
+        std.mem.eql(u8, clean_ext, "js") or
+        std.mem.eql(u8, clean_ext, "ts") or
+        std.mem.eql(u8, clean_ext, "jsx") or
+        std.mem.eql(u8, clean_ext, "tsx") or
+        std.mem.eql(u8, clean_ext, "c") or
+        std.mem.eql(u8, clean_ext, "h") or
+        std.mem.eql(u8, clean_ext, "cpp") or
+        std.mem.eql(u8, clean_ext, "zig") or
+        std.mem.eql(u8, clean_ext, "rs") or
+        std.mem.eql(u8, clean_ext, "py") or
+        std.mem.eql(u8, clean_ext, "sh"))
+    {
+        return "Code/Script";
+    }
+    if (std.mem.startsWith(u8, mime_type, "text/")) return "Document";
+
+    return "Asset";
+}
+
+pub fn getFileColor(name: []const u8) []const u8 {
+    const C_BRIGHT_CYAN = "\x1b[96m";
+    const C_BRIGHT_GREEN = "\x1b[92m";
+    const C_YELLOW = "\x1b[33m";
+    const C_BRIGHT_YELLOW = "\x1b[93m";
+    const C_MAGENTA = "\x1b[35m";
+    const C_BRIGHT_MAGENTA = "\x1b[95m";
+    const C_BRIGHT_BLUE = "\x1b[94m";
+    const C_BRIGHT_WHITE = "\x1b[97m";
+    const C_WHITE = "\x1b[37m";
+
+    const base = std.fs.path.basename(name);
+    if (std.mem.eql(u8, base, "config")) return C_BRIGHT_YELLOW;
+
+    const ext = std.fs.path.extension(name);
+    const clean_ext = if (ext.len > 0 and ext[0] == '.') ext[1..] else ext;
+
+    // Binaries / Native Libraries (Bright Magenta)
+    if (std.mem.eql(u8, clean_ext, "so") or
+        std.mem.eql(u8, clean_ext, "dll") or
+        std.mem.eql(u8, clean_ext, "dylib") or
+        std.mem.eql(u8, clean_ext, "exe") or
+        std.mem.eql(u8, clean_ext, "bin") or
+        std.mem.eql(u8, clean_ext, "wasm") or
+        std.mem.eql(u8, clean_ext, "o") or
+        std.mem.eql(u8, clean_ext, "a"))
+    {
+        return C_BRIGHT_MAGENTA;
+    }
+
+    const mime_type = getMimeType(ext);
+
+    // Images (Bright Yellow)
+    if (std.mem.startsWith(u8, mime_type, "image/")) return C_BRIGHT_YELLOW;
+
+    // Media (Bright Blue)
+    if (std.mem.startsWith(u8, mime_type, "audio/") or std.mem.startsWith(u8, mime_type, "video/")) return C_BRIGHT_BLUE;
+
+    // Styles & HTML (Bright Cyan)
+    if (std.mem.eql(u8, mime_type, "text/css") or std.mem.eql(u8, mime_type, "text/html") or std.mem.eql(u8, clean_ext, "scss") or std.mem.eql(u8, clean_ext, "sass") or std.mem.eql(u8, clean_ext, "less")) return C_BRIGHT_CYAN;
+
+    // Fonts (Magenta)
+    if (std.mem.startsWith(u8, mime_type, "font/") or std.mem.indexOf(u8, mime_type, "font") != null) return C_MAGENTA;
+
+    // Data / Config (Yellow)
+    if (std.mem.eql(u8, mime_type, "application/json") or
+        std.mem.eql(u8, mime_type, "application/xml") or
+        std.mem.eql(u8, mime_type, "text/xml") or
+        std.mem.eql(u8, clean_ext, "zon") or
+        std.mem.eql(u8, clean_ext, "yaml") or
+        std.mem.eql(u8, clean_ext, "yml") or
+        std.mem.eql(u8, clean_ext, "toml") or
+        std.mem.eql(u8, clean_ext, "proto") or
+        std.mem.eql(u8, clean_ext, "lock"))
+    {
+        return C_YELLOW;
+    }
+
+    // Code & Scripts (Bright Green)
+    if (std.mem.indexOf(u8, mime_type, "javascript") != null or
+        std.mem.indexOf(u8, mime_type, "typescript") != null or
+        std.mem.eql(u8, clean_ext, "js") or
+        std.mem.eql(u8, clean_ext, "ts") or
+        std.mem.eql(u8, clean_ext, "jsx") or
+        std.mem.eql(u8, clean_ext, "tsx") or
+        std.mem.eql(u8, clean_ext, "c") or
+        std.mem.eql(u8, clean_ext, "h") or
+        std.mem.eql(u8, clean_ext, "cpp") or
+        std.mem.eql(u8, clean_ext, "zig") or
+        std.mem.eql(u8, clean_ext, "rs") or
+        std.mem.eql(u8, clean_ext, "py") or
+        std.mem.eql(u8, clean_ext, "sh"))
+    {
+        return C_BRIGHT_GREEN;
+    }
+
+    // Documents (Bright White)
+    if (std.mem.startsWith(u8, mime_type, "text/") or std.mem.eql(u8, clean_ext, "pdf") or std.mem.eql(u8, clean_ext, "md")) return C_BRIGHT_WHITE;
+
+    return C_WHITE;
+}

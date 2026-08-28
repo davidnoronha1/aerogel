@@ -1,11 +1,79 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const zstd = @import("zstd");
 const config_mod = @import("config.zig");
-const zipper = @import("zipper.zig");
-const zip_reader = @import("zip_reader.zig");
+const package_mod = @import("package.zig");
 const ignore_mod = @import("util/ignore.zig");
 const mime = @import("util/mime.zig");
 const log_mod = @import("util/log.zig");
+
+const C_RESET = "\x1b[0m";
+const C_BOLD = "\x1b[1m";
+const C_DIM = "\x1b[2m";
+const C_CYAN = "\x1b[36m";
+const C_BRIGHT_CYAN = "\x1b[96m";
+const C_GREEN = "\x1b[32m";
+const C_BRIGHT_GREEN = "\x1b[92m";
+const C_YELLOW = "\x1b[33m";
+const C_BRIGHT_YELLOW = "\x1b[93m";
+const C_MAGENTA = "\x1b[35m";
+const C_BRIGHT_MAGENTA = "\x1b[95m";
+const C_BLUE = "\x1b[34m";
+const C_BRIGHT_BLUE = "\x1b[94m";
+const C_WHITE = "\x1b[37m";
+const C_BRIGHT_WHITE = "\x1b[97m";
+const C_GRAY = "\x1b[90m";
+
+fn comptimeRepeat(comptime str: []const u8, comptime count: usize) *const [str.len * count:0]u8 {
+    comptime {
+        var buf: [str.len * count:0]u8 = undefined;
+        for (0..count) |i| {
+            @memcpy(buf[i * str.len .. (i + 1) * str.len], str);
+        }
+        buf[str.len * count] = 0;
+        const final = buf;
+        return &final;
+    }
+}
+
+const BOX_LINE_101 = comptimeRepeat("─", 101);
+const BOX_LINE_47 = comptimeRepeat("─", 47);
+const BOX_LINE_14 = comptimeRepeat("─", 14);
+const BOX_LINE_11 = comptimeRepeat("─", 11);
+
+const BOX_FULL_TOP = "┌" ++ BOX_LINE_101 ++ "┐";
+const BOX_FULL_SEP = "├" ++ BOX_LINE_47 ++ "┬" ++ BOX_LINE_14 ++ "┬" ++ BOX_LINE_14 ++ "┬" ++ BOX_LINE_11 ++ "┬" ++ BOX_LINE_11 ++ "┤";
+const BOX_HEADER_SEP = "├" ++ BOX_LINE_47 ++ "┼" ++ BOX_LINE_14 ++ "┼" ++ BOX_LINE_14 ++ "┼" ++ BOX_LINE_11 ++ "┼" ++ BOX_LINE_11 ++ "┤";
+const BOX_MID_SEP = "├" ++ BOX_LINE_47 ++ "┴" ++ BOX_LINE_14 ++ "┴" ++ BOX_LINE_14 ++ "┴" ++ BOX_LINE_11 ++ "┴" ++ BOX_LINE_11 ++ "┤";
+const BOX_BOT = "└" ++ BOX_LINE_101 ++ "┘";
+
+fn formatTruncatedName(buf: []u8, name: []const u8, max_len: usize) []const u8 {
+    if (name.len <= max_len) return name;
+    if (max_len < 6) return name[0..max_len];
+    const prefix_len = max_len / 3;
+    const suffix_len = max_len - prefix_len - 1;
+    return std.fmt.bufPrint(buf, "{s}…{s}", .{ name[0..prefix_len], name[name.len - suffix_len ..] }) catch name[0..max_len];
+}
+
+fn printSummaryRow(label: []const u8, label_color: []const u8, value: []const u8, val_color: []const u8, extra: []const u8, extra_color: []const u8) void {
+    var text_len = label.len;
+    if (value.len > 0) text_len += 1 + value.len;
+    if (extra.len > 0) text_len += 2 + extra.len;
+    const pad_len = if (text_len < 97) 97 - text_len else 0;
+
+    std.debug.print(C_DIM ++ "│" ++ C_RESET ++ "  {s}{s}" ++ C_RESET, .{ label_color, label });
+    if (value.len > 0) {
+        std.debug.print(" {s}{s}" ++ C_RESET, .{ val_color, value });
+    }
+    if (extra.len > 0) {
+        std.debug.print("  {s}{s}" ++ C_RESET, .{ extra_color, extra });
+    }
+    for (0..pad_len) |_| {
+        std.debug.print(" ", .{});
+    }
+    std.debug.print("  " ++ C_DIM ++ "│\n" ++ C_RESET, .{});
+}
+
 
 fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     if (bytes < 1024) {
@@ -27,24 +95,65 @@ fn shouldDeflate(data: []const u8) bool {
     return true;
 }
 
-fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
-    if (builtin.os.tag == .windows) {
-        if (environ.get("TEMP")) |v| return v;
-        if (environ.get("TMP")) |v| return v;
-        if (environ.get("LOCALAPPDATA")) |v| return v;
-        return "C:\\Temp";
+fn getTempDir(environ: ?*const std.process.Environ.Map) []const u8 {
+    if (environ) |env| {
+        if (builtin.os.tag == .windows) {
+            if (env.get("TEMP")) |v| return v;
+            if (env.get("TMP")) |v| return v;
+            if (env.get("LOCALAPPDATA")) |v| return v;
+            return "C:\\Temp";
+        }
+        if (env.get("TMPDIR")) |v| return v;
+        if (env.get("XDG_RUNTIME_DIR")) |v| return v;
     }
-    if (environ.get("TMPDIR")) |v| return v;
-    if (environ.get("XDG_RUNTIME_DIR")) |v| return v;
-    return "/tmp";
+    return if (builtin.os.tag == .windows) "C:\\Temp" else "/tmp";
+}
+
+fn findUpx(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]const u8 {
+    const standard_paths = if (builtin.os.tag == .windows)
+        &[_][]const u8{ "C:\\Program Files\\upx\\upx.exe", "C:\\ProgramData\\chocolatey\\bin\\upx.exe", "C:\\Users\\Public\\upx.exe" }
+    else
+        &[_][]const u8{ "/usr/bin/upx", "/usr/local/bin/upx", "/bin/upx", "/snap/bin/upx", "/opt/homebrew/bin/upx" };
+
+    for (standard_paths) |p| {
+        if (std.Io.Dir.accessAbsolute(io, p, .{})) |_| {
+            return try allocator.dupe(u8, p);
+        } else |_| {}
+    }
+
+    if (environ) |env| {
+        if (env.get("PATH")) |path_env| {
+            const sep = if (builtin.os.tag == .windows) ';' else ':';
+            var it = std.mem.splitScalar(u8, path_env, sep);
+            while (it.next()) |dir| {
+                if (dir.len == 0) continue;
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const exe_name = if (builtin.os.tag == .windows) "upx.exe" else "upx";
+                const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, exe_name }) catch continue;
+                if (std.Io.Dir.accessAbsolute(io, full, .{})) |_| {
+                    return try allocator.dupe(u8, full);
+                } else |_| {}
+            }
+        }
+    }
+
+    return null;
 }
 
 fn tryUpxCompress(
     allocator: std.mem.Allocator,
     io: std.Io,
-    environ_map: *const std.process.Environ.Map,
+    environ_map: ?*const std.process.Environ.Map,
     bin_data: []const u8,
 ) !?[]u8 {
+    const upx_path = (findUpx(allocator, io, environ_map) catch null) orelse {
+        log_mod.logger.warn("UPX was not detected in PATH — binary compression skipped (install UPX for smaller single-file binaries: https://upx.github.io)", .{});
+        return null;
+    };
+    defer allocator.free(upx_path);
+
+    log_mod.logger.info("Found UPX at \x1b[36m{s}\x1b[0m — compressing host runtime...", .{upx_path});
+
     const tmp_dir = getTempDir(environ_map);
     var tmp_dir_handle = std.Io.Dir.openDirAbsolute(io, tmp_dir, .{}) catch {
         return null;
@@ -70,26 +179,65 @@ fn tryUpxCompress(
         var f = tmp_dir_handle.createFile(io, tmp_in_name, .{}) catch return null;
         defer f.close(io);
         f.writeStreamingAll(io, bin_data) catch return null;
+        if (builtin.os.tag != .windows) {
+            f.setPermissions(io, .executable_file) catch {};
+        }
     }
 
-    const argv = [_][]const u8{ "upx", "--best", "-q", "-o", tmp_out_path, tmp_in_path };
+    const argv = [_][]const u8{ upx_path, "--best", "-q", "-o", tmp_out_path, tmp_in_path };
     const res = std.process.run(allocator, io, .{
         .argv = &argv,
         .environ_map = environ_map,
-    }) catch {
-        std.debug.print("[UPX] 'upx' not found in PATH — skipping UPX binary compression (install upx for even smaller single-file binaries)\n", .{});
+    }) catch |err| {
+        log_mod.logger.warn("Failed to execute UPX at '{s}': {any}", .{ upx_path, err });
         return null;
     };
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
 
     if (res.term.exited != 0) {
-        std.debug.print("[UPX] 'upx' exited with code {d} — skipping UPX compression\n", .{res.term.exited});
+        log_mod.logger.warn("UPX at '{s}' exited with code {d} — skipping UPX compression", .{ upx_path, res.term.exited });
         return null;
     }
 
     const compressed = tmp_dir_handle.readFileAlloc(io, tmp_out_name, allocator, .unlimited) catch return null;
-    std.debug.print("[UPX] Successfully compressed runtime binary with UPX ({d} -> {d} bytes)\n", .{ bin_data.len, compressed.len });
+    var raw_buf: [32]u8 = undefined;
+    var comp_buf: [32]u8 = undefined;
+    const str_raw = formatBytes(&raw_buf, bin_data.len);
+    const str_comp = formatBytes(&comp_buf, compressed.len);
+    const savings = if (bin_data.len > compressed.len)
+        (@as(f64, @floatFromInt(bin_data.len - compressed.len)) / @as(f64, @floatFromInt(bin_data.len))) * 100.0
+    else
+        0.0;
+    log_mod.logger.info("UPX compressed host runtime: \x1b[90m{s}\x1b[0m -> \x1b[92m{s}\x1b[0m (\x1b[92m-{d:.1}%\x1b[0m)", .{ str_raw, str_comp, savings });
+    return compressed;
+}
+
+fn compressZstd(
+    allocator: std.mem.Allocator,
+    tar_data: []const u8,
+) ![]u8 {
+    log_mod.logger.info("Compressing payload with Zstandard (level 19)...", .{});
+    const opts = zstd.getCompressionParameters(19, tar_data.len, 0);
+    var sc = zstd.StreamingCompressor.initWithOptions(allocator, opts);
+    defer sc.deinit();
+
+    const max_bound = zstd.compressBound(tar_data.len);
+    const out_buf = try allocator.alloc(u8, max_bound);
+    defer allocator.free(out_buf);
+
+    const res = try sc.compressStream(out_buf, tar_data, .end);
+    const compressed = try allocator.dupe(u8, out_buf[0..res.out_produced]);
+
+    var raw_buf: [32]u8 = undefined;
+    var comp_buf: [32]u8 = undefined;
+    const str_raw = formatBytes(&raw_buf, tar_data.len);
+    const str_comp = formatBytes(&comp_buf, compressed.len);
+    const savings = if (tar_data.len > compressed.len)
+        (@as(f64, @floatFromInt(tar_data.len - compressed.len)) / @as(f64, @floatFromInt(tar_data.len))) * 100.0
+    else
+        0.0;
+    log_mod.logger.info("Zstandard compressed tarball: \x1b[90m{s}\x1b[0m -> \x1b[92m{s}\x1b[0m (\x1b[92m-{d:.1}%\x1b[0m)", .{ str_raw, str_comp, savings });
     return compressed;
 }
 
@@ -110,12 +258,15 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var config_path: ?[]const u8 = null;
+    var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
     var inspect_path: ?[]const u8 = null;
     var unpack_path: ?[]const u8 = null;
     var unpack_out_dir: ?[]const u8 = null;
+    var is_debug: bool = false;
+    var skip_upx: bool = false;
     var ignore_files = std.array_list.Managed([]const u8).init(allocator);
     defer ignore_files.deinit();
 
@@ -127,6 +278,16 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
         } else if (std.mem.startsWith(u8, a, "--config=")) {
             config_path = a["--config=".len..];
+        } else if ((std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) and i + 1 < app_args.len) {
+            variant = app_args[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--variant=")) {
+            variant = a["--variant=".len..];
+        } else if ((std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-g"))) {
+            is_debug = true;
+            skip_upx = true;
+        } else if (std.mem.eql(u8, a, "--no-upx") or std.mem.eql(u8, a, "--skip-upx")) {
+            skip_upx = true;
         } else if ((std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--workingDirectory") or std.mem.eql(u8, a, "-w")) and i + 1 < app_args.len) {
             working_dir = app_args[i + 1];
             i += 1;
@@ -195,7 +356,27 @@ pub fn main(init: std.process.Init) !void {
 
     if (build_package) |out| {
         if (config_path == null) {
-            log_mod.logger.err("Packaging requires --config <path>", .{});
+            const candidates = [_][]const u8{
+                "aerogel.cfg.json",
+                "aerogel.cfg.zon",
+                "config.json",
+                "config.zon",
+            };
+            for (candidates) |cand| {
+                var check_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const target_path = if (working_dir) |wd|
+                    std.fmt.bufPrint(&check_buf, "{s}/{s}", .{ wd, cand }) catch cand
+                else
+                    cand;
+                if (std.Io.Dir.cwd().access(init.io, target_path, .{})) |_| {
+                    config_path = cand;
+                    break;
+                } else |_| {}
+            }
+        }
+
+        if (config_path == null) {
+            log_mod.logger.err("Packaging requires --config <path> (could not find aerogel.cfg.json)", .{});
             printUsage();
             return error.MissingConfig;
         }
@@ -203,12 +384,12 @@ pub fn main(init: std.process.Init) !void {
         defer if (auto_bin_buf) |b| allocator.free(b);
 
         const bin = aerogel_binary orelse blk: {
-            if (findDefaultAerogelBinary(allocator, init.io)) |found| {
+            if (findDefaultAerogelBinary(allocator, init.io, is_debug)) |found| {
                 auto_bin_buf = found;
-                log_mod.logger.info("Using release-small runtime binary: {s}", .{found});
+                log_mod.logger.info("Using {s} runtime binary: {s}", .{ if (is_debug) "debug" else "release-small", found });
                 break :blk found;
             }
-            log_mod.logger.err("Packaging requires --aerogelBinary <path> (could not auto-find aerogel-prod)", .{});
+            log_mod.logger.err("Packaging requires --aerogelBinary <path> (could not auto-find aerogel binary)", .{});
             printUsage();
             return error.MissingArg;
         };
@@ -224,14 +405,15 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        var cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path);
+        const var_name = variant orelse "package";
+        var cfg = try config_mod.Config.fromFileWithVariant(allocator, init.io, resolved_config_path, var_name);
         defer cfg.deinit();
 
         const app_dir = cfg.appDirectory orelse {
             log_mod.logger.err("Config missing appDirectory for packaging", .{});
             return error.MissingConfig;
         };
-        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(init.io, resolved_config_path, allocator, .limited(4 * 1024 * 1024));
+        const cfg_text = try cfg.toJson(allocator);
         defer allocator.free(cfg_text);
 
         const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
@@ -252,22 +434,31 @@ pub fn main(init: std.process.Init) !void {
             try allocator.dupe(u8, app_dir);
         defer allocator.free(resolved_app_dir);
 
-        try createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
+        try createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, skip_upx);
         return;
     }
 
     printUsage();
 }
 
-fn findDefaultAerogelBinary(allocator: std.mem.Allocator, io: std.Io) ?[]const u8 {
-    const candidates = [_][]const u8{
-        "zig-out/bin/aerogel-prod",
-        "../zig-out/bin/aerogel-prod",
+fn findDefaultAerogelBinary(allocator: std.mem.Allocator, io: std.Io, is_debug: bool) ?[]const u8 {
+    const debug_candidates = [_][]const u8{
+        "zig-out/bin/aerogel-debug",
+        "../zig-out/bin/aerogel-debug",
+        "aerogel-debug",
         "zig-out/bin/aerogel",
         "../zig-out/bin/aerogel",
-        "aerogel-prod",
         "aerogel",
     };
+    const prod_candidates = [_][]const u8{
+        "zig-out/bin/aerogel-prod",
+        "../zig-out/bin/aerogel-prod",
+        "aerogel-prod",
+        "zig-out/bin/aerogel",
+        "../zig-out/bin/aerogel",
+        "aerogel",
+    };
+    const candidates = if (is_debug) &debug_candidates else &prod_candidates;
     for (candidates) |c| {
         if (std.Io.Dir.cwd().access(io, c, .{})) |_| {
             return allocator.dupe(u8, c) catch null;
@@ -281,10 +472,10 @@ fn printUsage() void {
         \\aerogel-packager — standalone self-extracting packaging tool (no libc)
         \\
         \\Commands & Usage:
-        \\  # 1. Build a self-extracting package (defaults to ReleaseSmall aerogel-prod binary):
+        \\  # 1. Build a self-extracting package with high-level zstd compression:
         \\  aerogel-packager --config <path> --buildPackage <out> [--aerogelBinary <bin>] [--workingDir <dir>]
         \\
-        \\  # 2. Inspect a package (file tree, sizes, compression ratios):
+        \\  # 2. Inspect a package (solid tar archive tree, sizes, zstd ratio):
         \\  aerogel-packager --inspect <package_path>
         \\
         \\  # 3. Unpack / extract all contents of a package:
@@ -292,6 +483,9 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --config, -c <path>        Path to app config file (.json or .zon)
+        \\  --variant, -v <name>       Config variant to use (defaults to "package")
+        \\  --debug, -g                Use aerogel-debug and skip UPX compression
+        \\  --no-upx, --skip-upx       Skip UPX compression of host binary
         \\  --workingDir, -w <dir>     Base working directory
         \\  --aerogelBinary, -b <path> Aerogel runtime executable to prepend (defaults to aerogel-prod)
         \\  --buildPackage, -o <out>   Output path for the self-extracting package
@@ -314,13 +508,32 @@ pub fn createPackage(
     config_json: []const u8,
     output_path: []const u8,
     custom_ignore_files: []const []const u8,
+    skip_upx: bool,
 ) !void {
     var ignore_list = ignore_mod.IgnoreList.init(allocator);
     defer ignore_list.deinit();
 
     try ignore_list.addContent(
         \\.git/
+        \\.github/
         \\node_modules/
+        \\native/
+        \\.zig-cache/
+        \\zig-out/
+        \\builddir/
+        \\dist-native/
+        \\*.map
+        \\*.o
+        \\*.a
+        \\*.so
+        \\*.dylib
+        \\*.dll
+        \\*.ninja
+        \\.ninja_*
+        \\meson-*
+        \\compile_commands.json
+        \\.gitignore
+        \\.aerogelignore
     );
 
     var gitignore_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -337,7 +550,12 @@ pub fn createPackage(
         ignore_list.addFile(io, cif) catch {};
     }
 
-    var files = std.array_list.Managed(zipper.File).init(allocator);
+    const FileEntry = struct {
+        name: []const u8,
+        content: []const u8,
+        mode: u32 = 0o644,
+    };
+    var files = std.array_list.Managed(FileEntry).init(allocator);
     defer files.deinit();
 
     var owned_buffers = std.array_list.Managed([]u8).init(allocator);
@@ -357,8 +575,7 @@ pub fn createPackage(
         const name_raw = try std.fmt.allocPrint(allocator, "native/{s}", .{std.fs.path.basename(native_lib)});
         try owned_names.append(name_raw);
         try owned_buffers.append(native_data);
-        const method: std.zip.CompressionMethod = if (shouldDeflate(native_data)) .deflate else .store;
-        try files.append(.{ .name = name_raw, .content = native_data, .compression = method });
+        try files.append(.{ .name = name_raw, .content = native_data, .mode = 0o755 });
     }
 
     // 2. Frontend assets
@@ -377,8 +594,7 @@ pub fn createPackage(
                 if (c.* == '\\') c.* = '/';
             }
             try owned_names.append(name_dupe);
-            const method: std.zip.CompressionMethod = if (shouldDeflate(data)) .deflate else .store;
-            try files.append(.{ .name = name_dupe, .content = data, .compression = method });
+            try files.append(.{ .name = name_dupe, .content = data, .mode = 0o644 });
         }
     }
 
@@ -388,28 +604,34 @@ pub fn createPackage(
         try owned_names.append(name);
         const data = try allocator.dupe(u8, config_json);
         try owned_buffers.append(data);
-        try files.append(.{ .name = name, .content = data, .compression = .store });
+        try files.append(.{ .name = name, .content = data, .mode = 0o644 });
     }
 
-    var total: usize = 22;
-    for (files.items) |f| total += 30 + f.name.len + f.content.len + 46 + f.name.len + 1024;
-    const buf = try allocator.alloc(u8, total);
-    defer allocator.free(buf);
+    // Build tar stream with std.tar.Writer
+    var tar_out: std.Io.Writer.Allocating = .init(allocator);
+    defer tar_out.deinit();
 
-    const store = try allocator.alloc(zipper.FileStore, files.items.len);
-    defer allocator.free(store);
+    var tar_writer: std.tar.Writer = .{ .underlying_writer = &tar_out.writer };
+    for (files.items) |f| {
+        try tar_writer.writeFileBytes(f.name, f.content, .{ .mode = f.mode });
+    }
+    try tar_writer.finishPedantically();
+    const tar_data = try tar_out.toOwnedSlice();
+    defer allocator.free(tar_data);
 
-    var writer = std.Io.Writer.fixed(buf);
-    try zipper.writeZip(&writer, files.items, store, .{});
-    const zip_bytes = writer.buffer[0..writer.end];
+    // Compress solid tar stream with Zstandard (level 19)
+    const zstd_payload = try compressZstd(allocator, tar_data);
+    defer allocator.free(zstd_payload);
 
     // Assembly & UPX Compression
     const raw_bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .unlimited);
     defer allocator.free(raw_bin_data);
 
     var upx_compressed_bin: ?[]u8 = null;
-    if (environ_map) |env| {
-        upx_compressed_bin = tryUpxCompress(allocator, io, env, raw_bin_data) catch null;
+    if (!skip_upx) {
+        upx_compressed_bin = tryUpxCompress(allocator, io, environ_map, raw_bin_data) catch null;
+    } else {
+        log_mod.logger.info("Skipping UPX compression (--debug or --no-upx enabled)", .{});
     }
     defer if (upx_compressed_bin) |ub| allocator.free(ub);
 
@@ -419,171 +641,204 @@ pub fn createPackage(
     var out = try std.Io.Dir.cwd().createFile(io, output_path, .{});
     defer out.close(io);
     try out.writeStreamingAll(io, bin_data);
-    try out.writeStreamingAll(io, zip_bytes);
+    try out.writeStreamingAll(io, zstd_payload);
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, zstd_payload.len, .little);
+    try out.writeStreamingAll(io, &len_buf);
+    try out.writeStreamingAll(io, package_mod.MAGIC_TRAILER);
+
     if (builtin.os.tag != .windows) {
         out.setPermissions(io, .executable_file) catch {};
     }
 
-    // Detailed Report
-    std.debug.print("\n=== Aerogel Package Report ===\n", .{});
-    std.debug.print("{s:<38} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{ "File", "Original", "Packaged", "Method", "Savings" });
-    std.debug.print("---------------------------------------------------------------------------------\n", .{});
+    // Detailed Report with Unicode Box Drawing & File Type Colors
+    std.debug.print("\n" ++ C_DIM ++ BOX_FULL_TOP ++ "\n" ++ C_RESET, .{});
+    std.debug.print(C_DIM ++ "│" ++ C_RESET ++ "{s:>39}" ++ C_BOLD ++ C_BRIGHT_CYAN ++ "{s}" ++ C_RESET ++ "{s:>40}" ++ C_DIM ++ "│\n" ++ C_RESET, .{ "", "AEROGEL PACKAGE REPORT", "" });
+    std.debug.print(C_DIM ++ BOX_FULL_SEP ++ "\n" ++ C_RESET, .{});
+    std.debug.print(C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<45} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:>12} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<12} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<9} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:>9} " ++ C_DIM ++ "│\n" ++ C_RESET, .{ "File", "Size", "Type", "Mode", "Share" });
+    std.debug.print(C_DIM ++ BOX_HEADER_SEP ++ "\n" ++ C_RESET, .{});
 
     var total_uncompressed: u64 = 0;
-    var total_compressed: u64 = 0;
+    for (files.items) |f| {
+        total_uncompressed += f.content.len;
+    }
 
-    for (files.items, 0..) |f, idx| {
-        const uncomp = store[idx].uncompressed_size;
-        const comp = store[idx].compressed_size;
-        total_uncompressed += uncomp;
-        total_compressed += comp;
-
+    for (files.items) |f| {
         var buf_u: [32]u8 = undefined;
-        var buf_c: [32]u8 = undefined;
-        const str_u = formatBytes(&buf_u, uncomp);
-        const str_c = formatBytes(&buf_c, comp);
+        const str_u = formatBytes(&buf_u, f.content.len);
+        const cat_str = mime.getFileCategory(f.name);
 
-        const method_str = switch (store[idx].compression) {
-            .deflate => "deflate",
-            .store => "store",
-            else => "other",
-        };
-
-        const savings = if (uncomp > 0 and comp < uncomp)
-            (@as(f64, @floatFromInt(uncomp - comp)) / @as(f64, @floatFromInt(uncomp))) * 100.0
+        const share = if (total_uncompressed > 0)
+            (@as(f64, @floatFromInt(f.content.len)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
         else
             0.0;
 
-        var buf_sav: [32]u8 = undefined;
-        const str_sav = if (savings > 0.0)
-            std.fmt.bufPrint(&buf_sav, "-{d:.1}%", .{savings}) catch "-"
-        else
-            "0.0%";
+        var buf_share: [32]u8 = undefined;
+        const str_share = std.fmt.bufPrint(&buf_share, "{d:.1}%", .{share}) catch "-";
 
-        std.debug.print("{s:<38} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{
-            f.name, str_u, str_c, method_str, str_sav,
-        });
+        var buf_mode: [16]u8 = undefined;
+        const str_mode = std.fmt.bufPrint(&buf_mode, "0o{o:0>3}", .{f.mode}) catch "0o644";
+
+        var name_buf: [64]u8 = undefined;
+        const disp_name = formatTruncatedName(&name_buf, f.name, 45);
+        const file_col = mime.getFileColor(f.name);
+
+        std.debug.print(
+            C_DIM ++ "│" ++ C_RESET ++ " {s}{s:<45}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " {s:>12} " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_CYAN ++ "{s:<12}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_GRAY ++ "{s:<9}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_BRIGHT_GREEN ++ "{s:>9}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│\n" ++ C_RESET,
+            .{ file_col, disp_name, str_u, cat_str, str_mode, str_share },
+        );
     }
 
-    std.debug.print("---------------------------------------------------------------------------------\n", .{});
+    std.debug.print(C_DIM ++ BOX_MID_SEP ++ "\n" ++ C_RESET, .{});
 
     var buf_total_u: [32]u8 = undefined;
-    var buf_total_c: [32]u8 = undefined;
+    var buf_total_tar: [32]u8 = undefined;
+    var buf_total_zst: [32]u8 = undefined;
     var buf_bin: [32]u8 = undefined;
     var buf_out: [32]u8 = undefined;
 
     const str_tot_u = formatBytes(&buf_total_u, total_uncompressed);
-    const str_tot_c = formatBytes(&buf_total_c, total_compressed);
+    const str_tot_tar = formatBytes(&buf_total_tar, tar_data.len);
+    const str_tot_zst = formatBytes(&buf_total_zst, zstd_payload.len);
     const str_bin = formatBytes(&buf_bin, bin_data.len);
-    const str_out = formatBytes(&buf_out, bin_data.len + zip_bytes.len);
+    const total_pkg_len = bin_data.len + zstd_payload.len + 16;
+    const str_out = formatBytes(&buf_out, total_pkg_len);
 
-    const total_savings = if (total_uncompressed > 0 and total_compressed < total_uncompressed)
-        (@as(f64, @floatFromInt(total_uncompressed - total_compressed)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
+    const total_savings = if (total_uncompressed > 0 and zstd_payload.len < total_uncompressed)
+        (@as(f64, @floatFromInt(total_uncompressed - zstd_payload.len)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
     else
         0.0;
 
     if (is_upx) {
         var buf_raw: [32]u8 = undefined;
+        var buf_extra: [64]u8 = undefined;
         const str_raw = formatBytes(&buf_raw, raw_bin_data.len);
-        std.debug.print("Host Binary (UPX compressed): {s:>12}  (from {s})\n", .{ str_bin, str_raw });
+        const str_extra = std.fmt.bufPrint(&buf_extra, "(from {s})", .{str_raw}) catch "";
+        printSummaryRow("Host Binary (UPX compressed):", C_BOLD, str_bin, C_BRIGHT_GREEN, str_extra, C_GRAY);
     } else {
-        std.debug.print("Host Binary (aerogel):     {s:>12}  (upx not found in PATH)\n", .{str_bin});
+        printSummaryRow("Host Binary (aerogel):", C_BOLD, str_bin, C_WHITE, "(UPX not found in PATH)", C_YELLOW);
     }
-    std.debug.print("Payload (uncompressed):    {s:>12}\n", .{str_tot_u});
-    std.debug.print("Payload (packaged):        {s:>12}  (-{d:.1}% compression)\n", .{ str_tot_c, total_savings });
-    std.debug.print("Total Package Size:        {s:>12}\n", .{str_out});
-    std.debug.print("Output Path:               {s}\n\n", .{output_path});
+
+    var buf_entries_extra: [64]u8 = undefined;
+    const str_entries_extra = std.fmt.bufPrint(&buf_entries_extra, "({d} files, {s} tar stream)", .{ files.items.len, str_tot_tar }) catch "";
+    printSummaryRow("Payload (uncompressed):", C_BOLD, str_tot_u, C_WHITE, str_entries_extra, C_GRAY);
+
+    var buf_sav_extra: [64]u8 = undefined;
+    const str_sav_extra = std.fmt.bufPrint(&buf_sav_extra, "(-{d:.1}% solid zstd compression)", .{total_savings}) catch "";
+    printSummaryRow("Solid Archive (tar.zst):", C_BOLD, str_tot_zst, C_WHITE, str_sav_extra, C_BRIGHT_GREEN);
+
+    printSummaryRow("Total Package Size:", C_BOLD ++ C_BRIGHT_CYAN, str_out, C_BOLD ++ C_BRIGHT_GREEN, "", "");
+    printSummaryRow("Output Path:", C_BOLD, output_path, C_CYAN, "", "");
+    std.debug.print(C_DIM ++ BOX_BOT ++ "\n\n" ++ C_RESET, .{});
 }
 
 pub fn inspectPackage(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(500 * 1024 * 1024));
     defer allocator.free(bytes);
 
-    const entries_buf = try allocator.alloc(zip_reader.ZipEntry, 8192);
-    defer allocator.free(entries_buf);
-
-    const archive = zip_reader.openZip(allocator, bytes, entries_buf) catch |err| {
-        log_mod.logger.err("Failed to read package '{s}': {any}", .{ path, err });
+    var reader = package_mod.PackageReader.openBytes(allocator, bytes) catch |err| {
+        log_mod.logger.err("Failed to open package '{s}': {any}", .{ path, err });
         return err;
     };
-    defer for (archive.entries) |e| allocator.free(@constCast(e.name));
+    defer reader.deinit();
 
-    std.debug.print("\n=== Inspecting Package: {s} ===\n", .{path});
-    std.debug.print("{s:<40} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{ "File Entry", "Original", "Packaged", "Method", "Savings" });
-    std.debug.print("-----------------------------------------------------------------------------------\n", .{});
+    std.debug.print("\n" ++ C_DIM ++ BOX_FULL_TOP ++ "\n" ++ C_RESET, .{});
+    std.debug.print(C_DIM ++ "│" ++ C_RESET ++ "{s:>37}" ++ C_BOLD ++ C_BRIGHT_CYAN ++ "{s}" ++ C_RESET ++ "{s:>38}" ++ C_DIM ++ "│\n" ++ C_RESET, .{ "", "AEROGEL PACKAGE INSPECT", "" });
+    std.debug.print(C_DIM ++ BOX_FULL_SEP ++ "\n" ++ C_RESET, .{});
+    std.debug.print(C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<45} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:>12} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<12} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:<9} " ++ C_DIM ++ "│" ++ C_RESET ++ C_BOLD ++ " {s:>9} " ++ C_DIM ++ "│\n" ++ C_RESET, .{ "File Entry", "Size", "Type", "Mode", "Share" });
+    std.debug.print(C_DIM ++ BOX_HEADER_SEP ++ "\n" ++ C_RESET, .{});
 
     var total_uncompressed: u64 = 0;
-    var total_compressed: u64 = 0;
+    for (reader.entries) |e| {
+        total_uncompressed += e.content.len;
+    }
 
-    for (archive.entries) |e| {
-        total_uncompressed += e.uncompressed_size;
-        total_compressed += e.compressed_size;
-
+    for (reader.entries) |e| {
         var buf_u: [32]u8 = undefined;
-        var buf_c: [32]u8 = undefined;
-        const str_u = formatBytes(&buf_u, e.uncompressed_size);
-        const str_c = formatBytes(&buf_c, e.compressed_size);
+        const str_u = formatBytes(&buf_u, e.content.len);
+        const cat_str = mime.getFileCategory(e.name);
 
-        const method_str = switch (e.compression_method) {
-            8 => "deflate",
-            0 => "store",
-            else => "other",
-        };
-
-        const savings = if (e.uncompressed_size > 0 and e.compressed_size < e.uncompressed_size)
-            (@as(f64, @floatFromInt(e.uncompressed_size - e.compressed_size)) / @as(f64, @floatFromInt(e.uncompressed_size))) * 100.0
+        const share = if (total_uncompressed > 0)
+            (@as(f64, @floatFromInt(e.content.len)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
         else
             0.0;
 
-        var buf_sav: [32]u8 = undefined;
-        const str_sav = if (savings > 0.0)
-            std.fmt.bufPrint(&buf_sav, "-{d:.1}%", .{savings}) catch "-"
-        else
-            "0.0%";
+        var buf_share: [32]u8 = undefined;
+        const str_share = std.fmt.bufPrint(&buf_share, "{d:.1}%", .{share}) catch "-";
 
-        std.debug.print("{s:<40} {s:>12} {s:>12}  {s:<7} {s:>8}\n", .{
-            e.name, str_u, str_c, method_str, str_sav,
-        });
+        var buf_mode: [16]u8 = undefined;
+        const str_mode = std.fmt.bufPrint(&buf_mode, "0o{o:0>3}", .{e.mode}) catch "0o644";
+
+        var name_buf: [64]u8 = undefined;
+        const disp_name = formatTruncatedName(&name_buf, e.name, 45);
+        const file_col = mime.getFileColor(e.name);
+
+        std.debug.print(
+            C_DIM ++ "│" ++ C_RESET ++ " {s}{s:<45}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " {s:>12} " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_CYAN ++ "{s:<12}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_GRAY ++ "{s:<9}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│" ++ C_RESET ++ " " ++ C_BRIGHT_GREEN ++ "{s:>9}" ++ C_RESET ++ " " ++
+                C_DIM ++ "│\n" ++ C_RESET,
+            .{ file_col, disp_name, str_u, cat_str, str_mode, str_share },
+        );
     }
 
-    std.debug.print("-----------------------------------------------------------------------------------\n", .{});
+    std.debug.print(C_DIM ++ BOX_MID_SEP ++ "\n" ++ C_RESET, .{});
+
+    const zstd_slice = package_mod.getZstdPayload(bytes) catch bytes;
+    const host_bin_size = if (bytes.len > zstd_slice.len + 16) bytes.len - zstd_slice.len - 16 else 0;
 
     var buf_total_u: [32]u8 = undefined;
-    var buf_total_c: [32]u8 = undefined;
+    var buf_total_tar: [32]u8 = undefined;
+    var buf_total_zst: [32]u8 = undefined;
     var buf_file_sz: [32]u8 = undefined;
+    var buf_host: [32]u8 = undefined;
 
     const str_tot_u = formatBytes(&buf_total_u, total_uncompressed);
-    const str_tot_c = formatBytes(&buf_total_c, total_compressed);
+    const str_tot_tar = formatBytes(&buf_total_tar, reader.tar_data.len);
+    const str_tot_zst = formatBytes(&buf_total_zst, zstd_slice.len);
     const str_file_sz = formatBytes(&buf_file_sz, bytes.len);
+    const str_host = formatBytes(&buf_host, host_bin_size);
 
-    const total_savings = if (total_uncompressed > 0 and total_compressed < total_uncompressed)
-        (@as(f64, @floatFromInt(total_uncompressed - total_compressed)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
+    const total_savings = if (total_uncompressed > 0 and zstd_slice.len < total_uncompressed)
+        (@as(f64, @floatFromInt(total_uncompressed - zstd_slice.len)) / @as(f64, @floatFromInt(total_uncompressed))) * 100.0
     else
         0.0;
 
-    const host_bin_size = if (bytes.len > total_compressed) bytes.len - total_compressed else 0;
-    var buf_host: [32]u8 = undefined;
-    const str_host = formatBytes(&buf_host, host_bin_size);
+    printSummaryRow("Host Binary (approx):", C_BOLD, str_host, C_WHITE, "", "");
 
-    std.debug.print("Host Binary (approx):      {s:>12}\n", .{str_host});
-    std.debug.print("Payload (uncompressed):    {s:>12}\n", .{str_tot_u});
-    std.debug.print("Payload (packaged):        {s:>12}  (-{d:.1}% compression)\n", .{ str_tot_c, total_savings });
-    std.debug.print("Total File Size:           {s:>12}\n", .{str_file_sz});
-    std.debug.print("Total Entries:             {d}\n\n", .{archive.entries.len});
+    var buf_entries_extra: [64]u8 = undefined;
+    const str_entries_extra = std.fmt.bufPrint(&buf_entries_extra, "({d} files, {s} tar stream)", .{ reader.entries.len, str_tot_tar }) catch "";
+    printSummaryRow("Payload (uncompressed):", C_BOLD, str_tot_u, C_WHITE, str_entries_extra, C_GRAY);
+
+    var buf_sav_extra: [64]u8 = undefined;
+    const str_sav_extra = std.fmt.bufPrint(&buf_sav_extra, "(-{d:.1}% solid zstd compression)", .{total_savings}) catch "";
+    printSummaryRow("Solid Archive (tar.zst):", C_BOLD, str_tot_zst, C_WHITE, str_sav_extra, C_BRIGHT_GREEN);
+
+    printSummaryRow("Total Package Size:", C_BOLD ++ C_BRIGHT_CYAN, str_file_sz, C_BOLD ++ C_BRIGHT_GREEN, "", "");
+
+    var buf_entries: [32]u8 = undefined;
+    const str_entries = std.fmt.bufPrint(&buf_entries, "{d}", .{reader.entries.len}) catch "?";
+    printSummaryRow("Total Entries:", C_BOLD, str_entries, C_CYAN, "", "");
+    std.debug.print(C_DIM ++ BOX_BOT ++ "\n\n" ++ C_RESET, .{});
 }
 
 pub fn unpackPackage(allocator: std.mem.Allocator, io: std.Io, package_path: []const u8, output_dir_opt: ?[]const u8) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, package_path, allocator, .limited(500 * 1024 * 1024));
     defer allocator.free(bytes);
 
-    const entries_buf = try allocator.alloc(zip_reader.ZipEntry, 8192);
-    defer allocator.free(entries_buf);
-
-    const archive = zip_reader.openZip(allocator, bytes, entries_buf) catch |err| {
+    var reader = package_mod.PackageReader.openBytes(allocator, bytes) catch |err| {
         log_mod.logger.err("Failed to open package '{s}': {any}", .{ package_path, err });
         return err;
     };
-    defer for (archive.entries) |e| allocator.free(@constCast(e.name));
+    defer reader.deinit();
 
     var default_out_buf: [std.fs.max_path_bytes]u8 = undefined;
     const base_name = std.fs.path.basename(package_path);
@@ -596,15 +851,9 @@ pub fn unpackPackage(allocator: std.mem.Allocator, io: std.Io, package_path: []c
     var target_dir = try std.Io.Dir.cwd().openDir(io, out_dir, .{});
     defer target_dir.close(io);
 
-    std.debug.print("\n=== Unpacking {s} -> {s} ===\n", .{ package_path, out_dir });
+    std.debug.print("\n" ++ C_BOLD ++ C_BRIGHT_CYAN ++ "=== Unpacking {s} -> {s} ===" ++ C_RESET ++ "\n", .{ package_path, out_dir });
 
-    for (archive.entries) |e| {
-        const data = archive.extract(allocator, e) catch |err| {
-            std.debug.print("  [ERROR] Failed to extract {s}: {any}\n", .{ e.name, err });
-            continue;
-        };
-        defer allocator.free(data);
-
+    for (reader.entries) |e| {
         // Ensure parent directory exists
         if (std.fs.path.dirname(e.name)) |dir_part| {
             if (dir_part.len > 0) {
@@ -614,17 +863,17 @@ pub fn unpackPackage(allocator: std.mem.Allocator, io: std.Io, package_path: []c
 
         var out_file = try target_dir.createFile(io, e.name, .{});
         defer out_file.close(io);
-        try out_file.writeStreamingAll(io, data);
+        try out_file.writeStreamingAll(io, e.content);
 
-        if (std.mem.startsWith(u8, e.name, "native/") or std.mem.endsWith(u8, e.name, ".so") or std.mem.endsWith(u8, e.name, ".dll")) {
-            if (builtin.os.tag != .windows) {
+        if (builtin.os.tag != .windows) {
+            if ((e.mode & 0o111) != 0 or std.mem.startsWith(u8, e.name, "native/") or std.mem.endsWith(u8, e.name, ".so") or std.mem.endsWith(u8, e.name, ".dll")) {
                 out_file.setPermissions(io, .executable_file) catch {};
             }
         }
 
         var buf_sz: [32]u8 = undefined;
-        std.debug.print("  extracted: {s:<40} ({s})\n", .{ e.name, formatBytes(&buf_sz, e.uncompressed_size) });
+        std.debug.print("  " ++ C_GREEN ++ "✓" ++ C_RESET ++ " extracted: {s:<42} " ++ C_DIM ++ "({s})" ++ C_RESET ++ "\n", .{ e.name, formatBytes(&buf_sz, e.content.len) });
     }
 
-    std.debug.print("\nSuccessfully unpacked {d} file(s) into {s}\n\n", .{ archive.entries.len, out_dir });
+    std.debug.print("\n" ++ C_BOLD ++ C_BRIGHT_GREEN ++ "✓ Successfully unpacked {d} file(s) into {s}" ++ C_RESET ++ "\n\n", .{ reader.entries.len, out_dir });
 }

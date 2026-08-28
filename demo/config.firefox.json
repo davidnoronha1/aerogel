@@ -1,8 +1,0 @@
-{
-	"loadLibrary": [ "./native/libnative.so" ],
-	"port": 6789,
-	"appId": "67a63669-639f-4ce9-9464-b10809f0bec5",
-	"fileServer": true,
-	"appDirectory": ".",
-	"browser": "firefox"
-}

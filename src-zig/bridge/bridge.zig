@@ -158,6 +158,18 @@ pub const BridgeServer = struct {
     }
 
     pub fn deinit(self: *BridgeServer) void {
+        if (global_bridge == self) {
+            global_bridge = null;
+        }
+
+        if (self.native) |nat| {
+            nat.installHostApi(.{
+                .publish_blob = null,
+                .send_message = null,
+                .async_result = null,
+            });
+        }
+
         self.connections_lock.lock();
         self.connections.deinit();
         self.connections_lock.unlock();

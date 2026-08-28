@@ -51,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var config_path: ?[]const u8 = null;
+    var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
     var browser_prefix: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
@@ -67,6 +68,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
         } else if (std.mem.startsWith(u8, a, "--config=")) {
             config_path = a["--config=".len..];
+        } else if ((std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) and i + 1 < app_args.len) {
+            variant = app_args[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--variant=")) {
+            variant = a["--variant=".len..];
         } else if ((std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--workingDirectory")) and i + 1 < app_args.len) {
             working_dir = app_args[i + 1];
             i += 1;
@@ -110,7 +116,27 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (config_path == null) {
-        log_mod.logger.err("Missing --config <path>", .{});
+        const candidates = [_][]const u8{
+            "aerogel.cfg.json",
+            "aerogel.cfg.zon",
+            "config.json",
+            "config.zon",
+        };
+        for (candidates) |cand| {
+            var check_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const target_path = if (working_dir) |wd|
+                std.fmt.bufPrint(&check_buf, "{s}/{s}", .{ wd, cand }) catch cand
+            else
+                cand;
+            if (std.Io.Dir.cwd().access(init.io, target_path, .{})) |_| {
+                config_path = cand;
+                break;
+            } else |_| {}
+        }
+    }
+
+    if (config_path == null) {
+        log_mod.logger.err("Missing --config <path> (could not find aerogel.cfg.json)", .{});
         printUsage();
         return error.MissingConfig;
     }
@@ -127,7 +153,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path);
+    var cfg = try config_mod.Config.fromFileWithVariant(allocator, init.io, resolved_config_path, variant);
     defer cfg.deinit();
     if (auto_run_override) |aro| cfg.autoRun = aro;
 
@@ -161,7 +187,7 @@ pub fn main(init: std.process.Init) !void {
             try allocator.dupe(u8, app_dir);
         defer allocator.free(resolved_app_dir);
 
-        try pkg.buildPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
+        try pkg.buildPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }
@@ -204,10 +230,11 @@ fn printUsage() void {
         \\aerogel (zig) — microapp host
         \\
         \\Usage:
-        \\  aerogel --config <path> [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
+        \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\
         \\Options:
-        \\  --config <path>        config file (json or zon)
+        \\  --config, -c <path>    config file (json or zon)
+        \\  --variant, -v <name>   config variant to use (e.g. package, firefox, macos, windows)
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
         \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
@@ -321,11 +348,11 @@ fn runMicroapp(
     defer if (auto_run_child) |*c| {
         log_mod.logger.info("Terminating auto-run child process...", .{});
         c.kill(init.io);
+        _ = c.wait(init.io) catch {};
     };
 
     // 1. Resolve native library path
     var temp_extracted_lib: ?[]const u8 = null;
-    defer if (temp_extracted_lib) |p| allocator.free(p);
 
     var native_lib_path: ?[]const u8 = null;
     if (pkg) |p| {
@@ -381,6 +408,7 @@ fn runMicroapp(
 
     // 4. Start FileServer or standalone Bridge
     var file_server_opt: ?*FileServer = null;
+    var server_thread: ?std.Thread = null;
     if (cfg.fileServer) {
         log_mod.logger.info("Starting file server for app {s} on port {d}", .{
             cfg.appId orelse "app",
@@ -400,18 +428,26 @@ fn runMicroapp(
             .{ .disk = resolved_base_dir };
 
         file_server_opt = try FileServer.init(allocator, init.io, cfg.port, app_origin, asset_src, bridge_opt);
-        const srv_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
-        srv_thread.detach();
+        server_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
     } else {
         if (bridge_opt) |br| {
             bridge_port = socket_mod.findFreePort(init.io);
             log_mod.logger.info("Running standalone bridge server on port {d}", .{bridge_port});
             file_server_opt = try FileServer.init(allocator, init.io, bridge_port, app_origin, .{ .disk = "." }, br);
-            const srv_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
-            srv_thread.detach();
+            server_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
         }
     }
-    defer if (file_server_opt) |fs| fs.deinit();
+    defer {
+        if (file_server_opt) |fs| {
+            fs.stop();
+        }
+        if (server_thread) |t| {
+            t.join();
+        }
+        if (file_server_opt) |fs| {
+            fs.deinit();
+        }
+    }
 
     // 5. Launch Browser
     if (cfg.launchBrowser) {

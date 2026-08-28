@@ -1,6 +1,4 @@
 run:
-	zig build run --build-file ../build.zig -- \
-		--config ./config.json
-
-# Alias
-run-z: run
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json

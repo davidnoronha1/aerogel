@@ -24,28 +24,32 @@ build-native:
 	cp native/builddir/libnative.so ./native/libnative.so
 
 run:
-	zig build run --build-file ../build.zig -- \
-		--config ./config.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json
 
-# The aerogel host's CLI only accepts --config/--workingDir/--browserPrefix —
-# since config.json's loadLibrary path (and file extension) is OS-specific,
-# macOS/Windows use their own config file:
 run-macos:
-	zig build run --build-file ../build.zig -- \
-		--config ./config.macos.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json \
+		--variant macos
 
 run-windows:
-	zig build run --build-file ../build.zig -- \
-		--config ./config.windows.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json \
+		--variant windows
 
 run-published:
 	../zig-out/bin/aerogel \
-		--config ./config.json
+		--config ./aerogel.cfg.json
 
 # Runs with the built dist/ frontend served by aerogel (no separate Vite dev server needed)
 run-dist: build-native build-frontend
-	zig build run --build-file ../build.zig -- \
-		--config ./config.package.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json \
+		--variant dist
 
 run-native: build-native
 	./native/builddir/native
@@ -54,23 +58,35 @@ build-frontend:
 	bun run build
 
 build-host:
-	zig build --build-file ../build.zig
+	$(MAKE) -C .. build-prod
 
 # A single self-extracting file: the aerogel host binary with diskspace's native lib and
-# built frontend (zip-compressed) appended.
+# built frontend (zstd-compressed solid tar archive) appended.
 # Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
 package: build-native build-frontend build-host
-	zig build package --build-file ../build.zig -- \
-		--config ./config.package.json \
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager \
+		--config ./aerogel.cfg.json \
 		--buildPackage ./diskspace-package \
 		--aerogelBinary ../zig-out/bin/aerogel-prod
 
+package-debug: build-native build-frontend
+	$(MAKE) -C .. build-debug
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager \
+		--config ./aerogel.cfg.json \
+		--debug \
+		--buildPackage ./diskspace-package-debug \
+		--aerogelBinary ../zig-out/bin/aerogel-debug
+
 inspect:
-	zig build package --build-file ../build.zig -- \
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager \
 		--inspect ./diskspace-package
 
 unpack:
-	zig build package --build-file ../build.zig -- \
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager \
 		--unpack ./diskspace-package
 
 run-package: package
@@ -78,10 +94,3 @@ run-package: package
 
 build: build-native
 
-# Aliases
-run-z: run
-run-z-macos: run-macos
-run-z-windows: run-windows
-run-z-published: run-published
-package-z: package
-run-package-z: run-package

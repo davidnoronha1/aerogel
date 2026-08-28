@@ -85,11 +85,17 @@ pub const FileServer = struct {
     }
 
     pub fn stop(self: *FileServer) void {
+        if (!self.running) return;
         self.running = false;
+        const port = self.port;
         if (self.listener) |*l| {
             l.close(self.io);
             self.listener = null;
         }
+        // Wake up accept() if blocked
+        if (Socket.connect(self.io, "127.0.0.1", port)) |sock| {
+            sock.close(self.io);
+        } else |_| {}
     }
 
     pub fn run(self: *FileServer) !void {

@@ -1,0 +1,13 @@
+.{
+    .name = .aerogel,
+    .version = "0.0.1",
+    .dependencies = .{
+        .zstd = .{
+            .url = "https://github.com/muhammad-fiaz/zstd.zig/archive/refs/tags/0.0.3.tar.gz",
+            .hash = "zstd-0.0.3-biH4jDimBAD0PHm3NyvoEj19M-Y3_8W0_mgNBbiUcI1a",
+        },
+    },
+    .minimum_zig_version = "0.17.0-dev.1893+78e3b1c73",
+    .paths = .{""},
+    .fingerprint = 0x19d53d083a31c5a6,
+}

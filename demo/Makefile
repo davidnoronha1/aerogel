@@ -12,27 +12,36 @@ build-proto: build-proto-js build-proto-c
 
 build-js:
 	bun build js/pb_example.ts js/app.js --bundle --outdir=js_dist --minify --target=browser
+	mkdir -p dist/js_dist
+	cp -r js_dist/* dist/js_dist/
+	cp index.html dist/index.html
 
 build-native:
-	cd native && \
-	meson setup builddir 
+	cd native && meson setup builddir 2>/dev/null || true
 	meson compile -C native/builddir
 	cp native/builddir/libnative.so ./native/libnative.so
 
 build: build-proto build-native build-js
 
 run:
-	zig build run --build-file ../build.zig -- --config config.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel --config aerogel.cfg.json
 
 run-firefox:
-	zig build run --build-file ../build.zig -- --config config.firefox.json
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel --config aerogel.cfg.json --variant firefox
 
-package:
-	zig build package --build-file ../build.zig -- --config config.json \
+package: build
+	$(MAKE) -C .. build-prod
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
 		--buildPackage ../demo-app \
 		--aerogelBinary ../zig-out/bin/aerogel-prod
 
-# Aliases
-run-z: run
-run-z-firefox: run-firefox
-package-z: package
+package-debug: build
+	$(MAKE) -C .. build-debug
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
+		--debug \
+		--buildPackage ../demo-app-debug \
+		--aerogelBinary ../zig-out/bin/aerogel-debug
