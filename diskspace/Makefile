@@ -42,6 +42,11 @@ run-published:
 	../zig-out/bin/aerogel \
 		--config ./config.json
 
+# Runs with the built dist/ frontend served by aerogel (no separate Vite dev server needed)
+run-dist: build-native build-frontend
+	zig build run --build-file ../build.zig -- \
+		--config ./config.package.json
+
 run-native: build-native
 	./native/builddir/native
 
