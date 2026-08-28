@@ -133,8 +133,16 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return error.MissingConfig;
         }
-        const bin = aerogel_binary orelse {
-            log_mod.logger.err("Packaging requires --aerogelBinary <path>", .{});
+        var auto_bin_buf: ?[]const u8 = null;
+        defer if (auto_bin_buf) |b| allocator.free(b);
+
+        const bin = aerogel_binary orelse blk: {
+            if (findDefaultAerogelBinary(allocator, init.io)) |found| {
+                auto_bin_buf = found;
+                log_mod.logger.info("Using release-small runtime binary: {s}", .{found});
+                break :blk found;
+            }
+            log_mod.logger.err("Packaging requires --aerogelBinary <path> (could not auto-find aerogel-prod)", .{});
             printUsage();
             return error.MissingArg;
         };
@@ -185,13 +193,30 @@ pub fn main(init: std.process.Init) !void {
     printUsage();
 }
 
+fn findDefaultAerogelBinary(allocator: std.mem.Allocator, io: std.Io) ?[]const u8 {
+    const candidates = [_][]const u8{
+        "zig-out/bin/aerogel-prod",
+        "../zig-out/bin/aerogel-prod",
+        "zig-out/bin/aerogel",
+        "../zig-out/bin/aerogel",
+        "aerogel-prod",
+        "aerogel",
+    };
+    for (candidates) |c| {
+        if (std.Io.Dir.cwd().access(io, c, .{})) |_| {
+            return allocator.dupe(u8, c) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
 fn printUsage() void {
     std.debug.print(
         \\aerogel-packager — standalone self-extracting packaging tool (no libc)
         \\
         \\Commands & Usage:
-        \\  # 1. Build a self-extracting package:
-        \\  aerogel-packager --config <path> --aerogelBinary <bin> --buildPackage <out> [--workingDir <dir>]
+        \\  # 1. Build a self-extracting package (defaults to ReleaseSmall aerogel-prod binary):
+        \\  aerogel-packager --config <path> --buildPackage <out> [--aerogelBinary <bin>] [--workingDir <dir>]
         \\
         \\  # 2. Inspect a package (file tree, sizes, compression ratios):
         \\  aerogel-packager --inspect <package_path>
@@ -202,7 +227,7 @@ fn printUsage() void {
         \\Options:
         \\  --config, -c <path>        Path to app config file (.json or .zon)
         \\  --workingDir, -w <dir>     Base working directory
-        \\  --aerogelBinary, -b <path> Aerogel runtime executable to prepend
+        \\  --aerogelBinary, -b <path> Aerogel runtime executable to prepend (defaults to aerogel-prod)
         \\  --buildPackage, -o <out>   Output path for the self-extracting package
         \\  --inspect, -i <path>       Inspect and print package contents tree
         \\  --unpack, -u <path>        Extract all files from a package

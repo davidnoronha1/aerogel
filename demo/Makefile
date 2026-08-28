@@ -30,7 +30,7 @@ run-firefox:
 package:
 	zig build package --build-file ../build.zig -- --config config.json \
 		--buildPackage ../demo-app \
-		--aerogelBinary ../zig-out/bin/aerogel
+		--aerogelBinary ../zig-out/bin/aerogel-prod
 
 # Aliases
 run-z: run

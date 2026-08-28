@@ -4,7 +4,37 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // 1. Standard aerogel executable (with libc) — uses dlopen/dlsym for full C/glibc shared lib support
+    // 1. Production ReleaseSmall runtime (with libc) — ultra compact (~925 KB)
+    const exe_prod = b.addExecutable(.{
+        .name = "aerogel-prod",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src-zig/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .link_libc = true,
+        }),
+    });
+    exe_prod.root_module.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
+    b.installArtifact(exe_prod);
+
+    // 2. Debug runtime (with libc) — with full symbols
+    const exe_debug = b.addExecutable(.{
+        .name = "aerogel-debug",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src-zig/main.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .link_libc = true,
+        }),
+    });
+    exe_debug.root_module.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
+    b.installArtifact(exe_debug);
+
+    // Standard aerogel executable alias (with libc)
     const exe_libc = b.addExecutable(.{
         .name = "aerogel",
         .root_module = b.createModule(.{
@@ -25,7 +55,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run aerogel");
     run_step.dependOn(&run_cmd.step);
 
-    // 2. Optional pure static aerogel-nolibc executable (without libc)
+    // 3. Optional pure static aerogel-nolibc executable (without libc)
     const build_nolibc = b.option(bool, "nolibc", "Build aerogel-nolibc binary") orelse false;
     const exe_nolibc = b.addExecutable(.{
         .name = "aerogel-nolibc",
@@ -47,13 +77,13 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_nolibc.step);
     }
 
-    // 3. Pure static aerogel-packager tool (without libc)
+    // 4. Pure static aerogel-packager tool (without libc, optimized small)
     const exe_packager = b.addExecutable(.{
         .name = "aerogel-packager",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src-zig/packager.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseSmall,
             .link_libc = false,
         }),
     });

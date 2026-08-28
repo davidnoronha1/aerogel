@@ -63,7 +63,7 @@ package: build-native build-frontend build-host
 	zig build package --build-file ../build.zig -- \
 		--config ./config.package.json \
 		--buildPackage ./diskspace-package \
-		--aerogelBinary ../zig-out/bin/aerogel
+		--aerogelBinary ../zig-out/bin/aerogel-prod
 
 inspect:
 	zig build package --build-file ../build.zig -- \
