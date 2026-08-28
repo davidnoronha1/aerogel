@@ -311,7 +311,7 @@ pub const FileServer = struct {
 
                 // Try to render a directory listing
                 {
-                    var list_dir = std.Io.Dir.openDirAbsolute(self.io, full_path, .{ .iterate = true }) catch null;
+                    var list_dir = std.Io.Dir.cwd().openDir(self.io, full_path, .{ .iterate = true }) catch null;
                     if (list_dir) |*ld| {
                         defer ld.close(self.io);
                         var html_list = std.array_list.Managed(u8).init(self.allocator);

@@ -21,6 +21,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe_libc);
     run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run aerogel");
     run_step.dependOn(&run_cmd.step);
 
