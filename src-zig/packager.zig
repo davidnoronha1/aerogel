@@ -27,6 +27,72 @@ fn shouldDeflate(data: []const u8) bool {
     return true;
 }
 
+fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
+    if (builtin.os.tag == .windows) {
+        if (environ.get("TEMP")) |v| return v;
+        if (environ.get("TMP")) |v| return v;
+        if (environ.get("LOCALAPPDATA")) |v| return v;
+        return "C:\\Temp";
+    }
+    if (environ.get("TMPDIR")) |v| return v;
+    if (environ.get("XDG_RUNTIME_DIR")) |v| return v;
+    return "/tmp";
+}
+
+fn tryUpxCompress(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    bin_data: []const u8,
+) !?[]u8 {
+    const tmp_dir = getTempDir(environ_map);
+    var tmp_dir_handle = std.Io.Dir.openDirAbsolute(io, tmp_dir, .{}) catch {
+        return null;
+    };
+    defer tmp_dir_handle.close(io);
+
+    const now_ns = std.Io.Clock.real.now(io).toNanoseconds();
+    const tmp_in_name = try std.fmt.allocPrint(allocator, "aerogel-upx-in-{x}", .{now_ns});
+    defer allocator.free(tmp_in_name);
+    defer tmp_dir_handle.deleteFile(io, tmp_in_name) catch {};
+
+    const tmp_out_name = try std.fmt.allocPrint(allocator, "aerogel-upx-out-{x}", .{now_ns});
+    defer allocator.free(tmp_out_name);
+    defer tmp_dir_handle.deleteFile(io, tmp_out_name) catch {};
+
+    const tmp_in_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tmp_dir, tmp_in_name });
+    defer allocator.free(tmp_in_path);
+
+    const tmp_out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tmp_dir, tmp_out_name });
+    defer allocator.free(tmp_out_path);
+
+    {
+        var f = tmp_dir_handle.createFile(io, tmp_in_name, .{}) catch return null;
+        defer f.close(io);
+        f.writeStreamingAll(io, bin_data) catch return null;
+    }
+
+    const argv = [_][]const u8{ "upx", "--best", "-q", "-o", tmp_out_path, tmp_in_path };
+    const res = std.process.run(allocator, io, .{
+        .argv = &argv,
+        .environ_map = environ_map,
+    }) catch {
+        std.debug.print("[UPX] 'upx' not found in PATH — skipping UPX binary compression (install upx for even smaller single-file binaries)\n", .{});
+        return null;
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    if (res.term.exited != 0) {
+        std.debug.print("[UPX] 'upx' exited with code {d} — skipping UPX compression\n", .{res.term.exited});
+        return null;
+    }
+
+    const compressed = tmp_dir_handle.readFileAlloc(io, tmp_out_name, allocator, .unlimited) catch return null;
+    std.debug.print("[UPX] Successfully compressed runtime binary with UPX ({d} -> {d} bytes)\n", .{ bin_data.len, compressed.len });
+    return compressed;
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -186,7 +252,7 @@ pub fn main(init: std.process.Init) !void {
             try allocator.dupe(u8, app_dir);
         defer allocator.free(resolved_app_dir);
 
-        try createPackage(allocator, init.io, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
+        try createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
         return;
     }
 
@@ -241,6 +307,7 @@ fn printUsage() void {
 pub fn createPackage(
     allocator: std.mem.Allocator,
     io: std.Io,
+    environ_map: ?*const std.process.Environ.Map,
     aerogel_binary: []const u8,
     native_lib: []const u8,
     frontend_dir: []const u8,
@@ -336,9 +403,19 @@ pub fn createPackage(
     try zipper.writeZip(&writer, files.items, store, .{});
     const zip_bytes = writer.buffer[0..writer.end];
 
-    // Assembly
-    const bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .unlimited);
-    defer allocator.free(bin_data);
+    // Assembly & UPX Compression
+    const raw_bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .unlimited);
+    defer allocator.free(raw_bin_data);
+
+    var upx_compressed_bin: ?[]u8 = null;
+    if (environ_map) |env| {
+        upx_compressed_bin = tryUpxCompress(allocator, io, env, raw_bin_data) catch null;
+    }
+    defer if (upx_compressed_bin) |ub| allocator.free(ub);
+
+    const bin_data = if (upx_compressed_bin) |ub| ub else raw_bin_data;
+    const is_upx = upx_compressed_bin != null;
+
     var out = try std.Io.Dir.cwd().createFile(io, output_path, .{});
     defer out.close(io);
     try out.writeStreamingAll(io, bin_data);
@@ -405,7 +482,13 @@ pub fn createPackage(
     else
         0.0;
 
-    std.debug.print("Host Binary (aerogel):     {s:>12}\n", .{str_bin});
+    if (is_upx) {
+        var buf_raw: [32]u8 = undefined;
+        const str_raw = formatBytes(&buf_raw, raw_bin_data.len);
+        std.debug.print("Host Binary (UPX compressed): {s:>12}  (from {s})\n", .{ str_bin, str_raw });
+    } else {
+        std.debug.print("Host Binary (aerogel):     {s:>12}  (upx not found in PATH)\n", .{str_bin});
+    }
     std.debug.print("Payload (uncompressed):    {s:>12}\n", .{str_tot_u});
     std.debug.print("Payload (packaged):        {s:>12}  (-{d:.1}% compression)\n", .{ str_tot_c, total_savings });
     std.debug.print("Total Package Size:        {s:>12}\n", .{str_out});

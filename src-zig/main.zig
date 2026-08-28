@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init) !void {
             try allocator.dupe(u8, app_dir);
         defer allocator.free(resolved_app_dir);
 
-        try pkg.buildPackage(allocator, init.io, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
+        try pkg.buildPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }
