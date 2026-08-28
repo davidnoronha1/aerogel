@@ -25,7 +25,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run aerogel");
     run_step.dependOn(&run_cmd.step);
 
-    // 2. Pure static aerogel-nolibc executable (without libc)
+    // 2. Optional pure static aerogel-nolibc executable (without libc)
+    const build_nolibc = b.option(bool, "nolibc", "Build aerogel-nolibc binary") orelse false;
     const exe_nolibc = b.addExecutable(.{
         .name = "aerogel-nolibc",
         .root_module = b.createModule(.{
@@ -38,7 +39,13 @@ pub fn build(b: *std.Build) void {
     exe_nolibc.root_module.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
-    b.installArtifact(exe_nolibc);
+    const install_nolibc = b.addInstallArtifact(exe_nolibc, .{});
+    const nolibc_step = b.step("nolibc", "Build aerogel-nolibc binary");
+    nolibc_step.dependOn(&install_nolibc.step);
+
+    if (build_nolibc) {
+        b.getInstallStep().dependOn(&install_nolibc.step);
+    }
 
     // 3. Pure static aerogel-packager tool (without libc)
     const exe_packager = b.addExecutable(.{
