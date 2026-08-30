@@ -214,6 +214,7 @@ function FlowCanvas({ onReady }: EditorProps) {
   return (
     <div className="editor-shell">
       <ReactFlow
+        colorMode="dark"
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -226,7 +227,7 @@ function FlowCanvas({ onReady }: EditorProps) {
         proOptions={{ hideAttribution: true }}
         className="editor-flow"
       >
-        <Background gap={20} size={1} />
+        <Background gap={24} size={1.5} color="rgba(148, 163, 184, 0.12)" />
         <MiniMap pannable zoomable />
         <Controls />
       </ReactFlow>

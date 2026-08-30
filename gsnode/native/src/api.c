@@ -284,24 +284,154 @@ void get_gs_elements(GsElementsInfo *elements_info) {
 G_LOCK_DEFINE_STATIC(active_loop);
 static GMainLoop *g_active_loop = NULL;
 
-// Thread-safe log capture
+// Thread-safe log capture — fully in-process, no fd hijacking.
+// The previous pipe/dup2 approach hijacked process-wide stdout/stderr and
+// leaked fds to the Chrome child (FDs 3/4 are the CDP pipe). That caused
+// "Connection terminated while reading from pipe" and core dumps because
+// the browser inherited the log pipe and kept its write end open, so the
+// reader never saw EOF and the host hung.  We now forward purely via
+// GStreamer/GLib hooks; nothing touches FDs 1-4 so the devtools pipe is
+// unaffected, and all output still appears on the browser terminal via
+// `pipeline_log`.
 G_LOCK_DEFINE_STATIC(log_buf);
 static GString *g_log_buf = NULL;
 #define LOG_MAX (512 * 1024)
+
+static void send_pipeline_log(const char *msg) {
+  if (msg && *msg && __ag_host && __ag_host->send_message) {
+    __ag_host->send_message("pipeline_log", msg, (uint32_t)strlen(msg));
+  }
+}
+
+static gboolean g_log_capture_active = FALSE;
+
+static GLogWriterOutput glib_log_writer(GLogLevelFlags level,
+                                        const GLogField *fields,
+                                        gsize n_fields,
+                                        gpointer ud);
+
+static void start_log_capture(void) {
+  if (g_log_capture_active) return;
+  g_log_capture_active = TRUE;
+  // g_print / g_printerr are used by many GStreamer plugins and by our own
+  // native code. Routing them here duplicates output to the webui.
+  // g_log writer catches g_warning/g_critical/g_error which otherwise go to
+  // stderr via g_log_writer_default and would only appear on host console.
+  // All three return HANDLED / are replaced so nothing is printed to the
+  // host console – the browser terminal is the single sink.
+  // gst_debug is handled separately via pipeline_log_fn.
+  g_log_set_writer_func(glib_log_writer, NULL, NULL);
+}
+
+static void stop_log_capture(void) {
+  if (!g_log_capture_active) return;
+  g_log_capture_active = FALSE;
+  g_log_set_writer_func(NULL, NULL, NULL);
+}
+
+static gboolean heartbeat_cb(gpointer user_data) {
+  (void)user_data;
+  // Colored grey heartbeat so terminal shows live even for silent pipelines
+  // (e.g. videotestsrc ! fakesink produces no GST INFO after caps).
+  send_pipeline_log("\x1b[90m[heartbeat] pipeline running…\x1b[0m\n");
+  G_LOCK(log_buf);
+  if (g_log_buf && g_log_buf->len < LOG_MAX) g_string_append(g_log_buf, "[heartbeat] pipeline running…\n");
+  G_UNLOCK(log_buf);
+  return G_SOURCE_CONTINUE;
+}
+
+static void glib_print_cb(const gchar *string) {
+  if (!string) return;
+  G_LOCK(log_buf);
+  if (g_log_buf && g_log_buf->len < LOG_MAX) {
+    g_string_append(g_log_buf, string);
+  }
+  G_UNLOCK(log_buf);
+  send_pipeline_log(string);
+}
+
+static void glib_printerr_cb(const gchar *string) {
+  if (!string) return;
+  G_LOCK(log_buf);
+  if (g_log_buf && g_log_buf->len < LOG_MAX) {
+    g_string_append(g_log_buf, string);
+  }
+  G_UNLOCK(log_buf);
+  send_pipeline_log(string);
+}
+
+static GLogWriterOutput glib_log_writer(GLogLevelFlags level,
+                                        const GLogField *fields,
+                                        gsize n_fields,
+                                        gpointer ud) {
+  (void)level; (void)ud;
+  gchar *msg = g_log_writer_format_fields(level, fields, n_fields, FALSE);
+  if (msg && *msg) {
+    G_LOCK(log_buf);
+    if (g_log_buf && g_log_buf->len < LOG_MAX) {
+      g_string_append(g_log_buf, msg);
+      // ensure newline
+      if (g_log_buf->len > 0 && g_log_buf->str[g_log_buf->len - 1] != '\n')
+        g_string_append_c(g_log_buf, '\n');
+    }
+    G_UNLOCK(log_buf);
+    // g_log_writer_format_fields may not include trailing newline
+    gboolean need_nl = (msg[0] && msg[strlen(msg) - 1] != '\n');
+    if (need_nl) {
+      gchar *tmp = g_strdup_printf("%s\n", msg);
+      send_pipeline_log(tmp);
+      g_free(tmp);
+    } else {
+      send_pipeline_log(msg);
+    }
+  }
+  g_free(msg);
+  // HANDLED suppresses default stderr console output; we already forwarded to webui
+  return G_LOG_WRITER_HANDLED;
+}
 
 static void pipeline_log_fn(GstDebugCategory *cat, GstDebugLevel level,
                              const gchar *file, const gchar *fn,
                              gint line, GObject *obj,
                              GstDebugMessage *msg, gpointer ud) {
   (void)file; (void)fn; (void)line; (void)obj; (void)ud;
+  const gchar *cat_name = gst_debug_category_get_name(cat);
+  const gchar *lvl_name = gst_debug_level_get_name(level);
+  const gchar *msg_text = gst_debug_message_get(msg);
+  if (!msg_text) return;
+
+  const char *color = "";
+  const char *reset = "\x1b[0m";
+  // Vary color by category so terminal isn't all cyan
+  if (g_strcmp0(cat_name, "GST_STATES") == 0) color = "\x1b[35m"; // magenta for state
+  else if (g_strcmp0(cat_name, "GST_CAPS") == 0) color = "\x1b[33m"; // yellow for caps
+  else if (g_strcmp0(cat_name, "GST_EVENT") == 0) color = "\x1b[32m"; // green for events
+  else switch (level) {
+    case GST_LEVEL_ERROR:   color = "\x1b[31m"; break; // red
+    case GST_LEVEL_WARNING: color = "\x1b[33m"; break; // yellow
+    case GST_LEVEL_FIXME:   color = "\x1b[35m"; break; // magenta
+    case GST_LEVEL_INFO:    color = "\x1b[36m"; break; // cyan
+    case GST_LEVEL_DEBUG:   color = "\x1b[90m"; break; // grey
+    case GST_LEVEL_LOG:     color = "\x1b[90m"; break;
+    default: color = ""; reset = ""; break;
+  }
+  gchar *formatted;
+  if (color[0])
+    formatted = g_strdup_printf("%s[%s] %s: %s%s\n", color, lvl_name, cat_name, msg_text, reset);
+  else
+    formatted = g_strdup_printf("[%s] %s: %s\n", lvl_name, cat_name, msg_text);
+
   G_LOCK(log_buf);
   if (g_log_buf && g_log_buf->len < LOG_MAX) {
-    g_string_append_printf(g_log_buf, "%s %s: %s\n",
-                           gst_debug_level_get_name(level),
-                           gst_debug_category_get_name(cat),
-                           gst_debug_message_get(msg));
+    // store plain text without ANSI for final aggregated output
+    gchar *plain = g_strdup_printf("[%s] %s: %s\n", lvl_name, cat_name, msg_text);
+    g_string_append(g_log_buf, plain);
+    g_free(plain);
   }
   G_UNLOCK(log_buf);
+
+  send_pipeline_log(formatted);
+  g_free(formatted);
 }
 
 typedef struct {
@@ -316,34 +446,72 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer ud) {
   RunData *d = (RunData *)ud;
   switch (GST_MESSAGE_TYPE(msg)) {
     case GST_MESSAGE_ERROR: {
-      GError *err; gchar *dbg;
+      GError *err = NULL; gchar *dbg = NULL;
       gst_message_parse_error(msg, &err, &dbg);
-      d->error_message = g_strdup_printf("%s\n%s", err->message, dbg ? dbg : "");
+      d->error_message = g_strdup_printf("%s%s%s",
+                                         err ? err->message : "Unknown error",
+                                         dbg ? "\nDetails: " : "",
+                                         dbg ? dbg : "");
+      gchar *plain = g_strdup_printf("ERROR [%s]: %s\n%s\n",
+                                        GST_MESSAGE_SRC_NAME(msg),
+                                        err ? err->message : "",
+                                        dbg ? dbg : "");
+      gchar *colored = g_strdup_printf("\x1b[31m%s\x1b[0m", plain);
       G_LOCK(log_buf);
-      if (g_log_buf) g_string_append_printf(g_log_buf, "ERROR: %s\n", err->message);
+      if (g_log_buf) g_string_append(g_log_buf, plain);
       G_UNLOCK(log_buf);
-      g_error_free(err); g_free(dbg);
+      send_pipeline_log(colored);
+      g_free(plain);
+      g_free(colored);
+      if (err) g_error_free(err);
+      if (dbg) g_free(dbg);
       d->exit_code = 1;
       g_main_loop_quit(d->loop);
       break;
     }
-    case GST_MESSAGE_EOS:
+    case GST_MESSAGE_WARNING: {
+      GError *err = NULL; gchar *dbg = NULL;
+      gst_message_parse_warning(msg, &err, &dbg);
+      gchar *plain = g_strdup_printf("WARNING [%s]: %s\n%s\n",
+                                        GST_MESSAGE_SRC_NAME(msg),
+                                        err ? err->message : "",
+                                        dbg ? dbg : "");
+      gchar *colored = g_strdup_printf("\x1b[33m%s\x1b[0m", plain);
       G_LOCK(log_buf);
-      if (g_log_buf) g_string_append(g_log_buf, "EOS\n");
+      if (g_log_buf) g_string_append(g_log_buf, plain);
       G_UNLOCK(log_buf);
+      send_pipeline_log(colored);
+      g_free(plain);
+      g_free(colored);
+      if (err) g_error_free(err);
+      if (dbg) g_free(dbg);
+      break;
+    }
+    case GST_MESSAGE_EOS: {
+      const char *eos_plain = "EOS (End of stream)\n";
+      const char *eos_colored = "\x1b[32mEOS (End of stream)\x1b[0m\n";
+      G_LOCK(log_buf);
+      if (g_log_buf) g_string_append(g_log_buf, eos_plain);
+      G_UNLOCK(log_buf);
+      send_pipeline_log(eos_colored);
       d->exit_code = 0;
       g_main_loop_quit(d->loop);
       break;
+    }
     case GST_MESSAGE_STATE_CHANGED: {
       if (GST_MESSAGE_SRC(msg) == GST_OBJECT(d->pipeline)) {
         GstState old_s, new_s;
         gst_message_parse_state_changed(msg, &old_s, &new_s, NULL);
+        gchar *plain = g_strdup_printf("Pipeline state changed: %s → %s\n",
+                                          gst_element_state_get_name(old_s),
+                                          gst_element_state_get_name(new_s));
+        gchar *colored = g_strdup_printf("\x1b[35m%s\x1b[0m", plain);
         G_LOCK(log_buf);
-        if (g_log_buf)
-          g_string_append_printf(g_log_buf, "State: %s → %s\n",
-                                 gst_element_state_get_name(old_s),
-                                 gst_element_state_get_name(new_s));
+        if (g_log_buf) g_string_append(g_log_buf, plain);
         G_UNLOCK(log_buf);
+        send_pipeline_log(colored);
+        g_free(plain);
+        g_free(colored);
       }
       break;
     }
@@ -352,62 +520,74 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer ud) {
   return TRUE;
 }
 
-static gpointer run_thread(gpointer ud) {
-  RunData *d = (RunData *)ud;
-  GstBus *bus = gst_element_get_bus(d->pipeline);
-  gst_bus_add_watch(bus, bus_cb, d);
+typedef struct {
+  gchar    *pipeline_str;
+  uint32_t  token;
+} PipelineThreadData;
 
-  GstStateChangeReturn ret = gst_element_set_state(d->pipeline, GST_STATE_PLAYING);
-  if (ret == GST_STATE_CHANGE_FAILURE) {
-    d->error_message = g_strdup("Failed to set pipeline to PLAYING");
-    d->exit_code = 1;
-    gst_bus_remove_watch(bus);
-    gst_object_unref(bus);
-    return NULL;
-  }
+static gpointer pipeline_worker_thread(gpointer ud) {
+  PipelineThreadData *td = (PipelineThreadData *)ud;
+  uint32_t token = td->token;
+  gchar *pipeline_str = td->pipeline_str;
+  g_free(td);
 
-  g_main_loop_run(d->loop);
-
-  gst_element_set_state(d->pipeline, GST_STATE_NULL);
-  GstState state;
-  gst_element_get_state(d->pipeline, &state, NULL, 5 * GST_SECOND);
-  gst_bus_remove_watch(bus);
-  gst_object_unref(bus);
-  return NULL;
-}
-
-void run_pipeline(GsRunPipelineRequest *request, GsPipelineOutput *output) {
-  if (!gs_init_done) { gst_init(NULL, NULL); gs_init_done = true; }
-  gs_pipeline_output__init(output);
-
-  if (!request->pipeline || !*request->pipeline) {
-    output->exit_code = 1;
-    output->error = g_strdup("Pipeline string is empty");
-    return;
-  }
-
-  g_setenv("GST_DEBUG", "3", TRUE);
-
-  // Set up log capture
+  // Set up log capture — duplicate subprocess stdout/stderr to both host
+  // console and the browser terminal so output is visible "anywhere".
   G_LOCK(log_buf);
   if (g_log_buf) g_string_free(g_log_buf, TRUE);
   g_log_buf = g_string_new("");
+  gchar *start_plain = g_strdup_printf("Running pipeline: %s\n", pipeline_str);
+  gchar *start_colored = g_strdup_printf("\x1b[36mRunning pipeline: %s\x1b[0m\n", pipeline_str);
+  g_string_append(g_log_buf, start_plain);
   G_UNLOCK(log_buf);
+  send_pipeline_log(start_colored);
+  g_free(start_plain);
+  g_free(start_colored);
 
+  start_log_capture();
+  g_set_print_handler(glib_print_cb);
+  g_set_printerr_handler(glib_printerr_cb);
+
+  // Ensure GStreamer debug is actually active even without GST_DEBUG env.
+  // Use *:4 (INFO) so live caps/negotiation logs appear, not just FIXME (3).
+  g_setenv("GST_DEBUG", "*:4", TRUE);
   gst_debug_set_active(TRUE);
+  gst_debug_set_default_threshold(GST_LEVEL_INFO);
+  // Ensure colored output is enabled for terminal
+  gst_debug_set_colored(TRUE);
+  gst_debug_remove_log_function(NULL);
   gst_debug_add_log_function(pipeline_log_fn, NULL, NULL);
 
   GError *err = NULL;
-  GstElement *pipeline = gst_parse_launch(request->pipeline, &err);
+  GstElement *pipeline = gst_parse_launch(pipeline_str, &err);
+  g_free(pipeline_str);
+
+  GsPipelineOutput output;
+  gs_pipeline_output__init(&output);
+
   if (err || !pipeline) {
-    output->exit_code = 1;
-    output->error = g_strdup(err ? err->message : "Failed to create pipeline");
+    output.exit_code = 1;
+    output.error = g_strdup(err ? err->message : "Failed to create pipeline");
     if (err) g_error_free(err);
     gst_debug_remove_log_function(pipeline_log_fn);
-    return;
+    stop_log_capture();
+    g_set_print_handler(NULL);
+    g_set_printerr_handler(NULL);
+
+    G_LOCK(log_buf);
+    output.output = g_string_free(g_log_buf, FALSE);
+    g_log_buf = NULL;
+    G_UNLOCK(log_buf);
+
+    run_pipeline_complete(token, &output);
+    if (output.error) g_free(output.error);
+    if (output.output) g_free(output.output);
+    return NULL;
   }
 
-  GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+  GMainContext *ctx = g_main_context_new();
+  g_main_context_push_thread_default(ctx);
+  GMainLoop *loop = g_main_loop_new(ctx, FALSE);
 
   G_LOCK(active_loop);
   g_active_loop = loop;
@@ -415,24 +595,78 @@ void run_pipeline(GsRunPipelineRequest *request, GsPipelineOutput *output) {
 
   RunData d = { .pipeline = pipeline, .loop = loop, .exit_code = 0, .error_message = NULL };
 
-  GThread *t = g_thread_new("gst-run", run_thread, &d);
-  g_thread_join(t);
+  GstBus *bus = gst_element_get_bus(pipeline);
+  GSource *bus_source = gst_bus_create_watch(bus);
+  g_source_set_callback(bus_source, (GSourceFunc)bus_cb, &d, NULL);
+  g_source_attach(bus_source, ctx);
+  g_source_unref(bus_source);
+  gst_object_unref(bus);
+
+  guint heartbeat_id = g_timeout_add(800, heartbeat_cb, NULL);
+
+  GstStateChangeReturn ret = gst_element_set_state(pipeline, GST_STATE_PLAYING);
+  if (ret == GST_STATE_CHANGE_FAILURE) {
+    d.error_message = g_strdup("Failed to set pipeline to PLAYING state");
+    d.exit_code = 1;
+  } else {
+    g_main_loop_run(loop);
+  }
+
+  g_source_remove(heartbeat_id);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  GstState state;
+  gst_element_get_state(pipeline, &state, NULL, 2 * GST_SECOND);
 
   G_LOCK(active_loop);
   g_active_loop = NULL;
   G_UNLOCK(active_loop);
 
   gst_debug_remove_log_function(pipeline_log_fn);
+  stop_log_capture();
+  g_set_print_handler(NULL);
+  g_set_printerr_handler(NULL);
+
   g_main_loop_unref(loop);
+  g_main_context_pop_thread_default(ctx);
+  g_main_context_unref(ctx);
   gst_object_unref(pipeline);
 
   G_LOCK(log_buf);
-  output->output  = g_string_free(g_log_buf, FALSE);
+  output.output = g_string_free(g_log_buf, FALSE);
   g_log_buf = NULL;
   G_UNLOCK(log_buf);
 
-  output->exit_code   = d.exit_code;
-  output->error       = d.error_message ? d.error_message : g_strdup("");
+  output.exit_code = d.exit_code;
+  output.error = d.error_message ? d.error_message : g_strdup("");
+
+  run_pipeline_complete(token, &output);
+
+  if (output.error) g_free(output.error);
+  if (output.output) g_free(output.output);
+  return NULL;
+}
+
+void run_pipeline(GsRunPipelineRequest *request, uint32_t token) {
+  if (!gs_init_done) { gst_init(NULL, NULL); gs_init_done = true; }
+
+  if (!request->pipeline || !*request->pipeline) {
+    GsPipelineOutput output;
+    gs_pipeline_output__init(&output);
+    output.exit_code = 1;
+    output.error = g_strdup("Pipeline string is empty");
+    output.output = g_strdup("");
+    run_pipeline_complete(token, &output);
+    g_free(output.error);
+    g_free(output.output);
+    return;
+  }
+
+  PipelineThreadData *td = g_new0(PipelineThreadData, 1);
+  td->pipeline_str = g_strdup(request->pipeline);
+  td->token = token;
+
+  GThread *t = g_thread_new("gst-run", pipeline_worker_thread, td);
+  g_thread_unref(t);
 }
 
 void stop_pipeline(GsInfo *output) {
@@ -444,4 +678,17 @@ void stop_pipeline(GsInfo *output) {
     output->version = g_strdup("no pipeline running");
   }
   G_UNLOCK(active_loop);
+}
+
+void get_logs(GsPipelineOutput *output) {
+  gs_pipeline_output__init(output);
+  G_LOCK(log_buf);
+  if (g_log_buf) {
+    output->output = g_strdup(g_log_buf->str);
+  } else {
+    output->output = g_strdup("");
+  }
+  G_UNLOCK(log_buf);
+  output->error = g_strdup("");
+  output->exit_code = 0;
 }

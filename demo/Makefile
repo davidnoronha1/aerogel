@@ -17,17 +17,15 @@ build-js:
 	cp index.html dist/index.html
 
 build-native:
-	cd native && meson setup builddir 2>/dev/null || true
-	meson compile -C native/builddir
-	cp native/builddir/libnative.so ./native/libnative.so
+	cd native && zig build
 
 build: build-proto build-native build-js
 
-run:
+run: build-native
 	$(MAKE) -C .. build
 	../zig-out/bin/aerogel --config aerogel.cfg.json
 
-run-firefox:
+run-firefox: build-native
 	$(MAKE) -C .. build
 	../zig-out/bin/aerogel --config aerogel.cfg.json --variant firefox
 

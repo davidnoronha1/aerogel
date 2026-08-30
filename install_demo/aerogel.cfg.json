@@ -1,12 +1,14 @@
 {
-	"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97",
+	"appId": "aerogel-demo-c51f4156",
+	"appName": "Aerogel Demo",
 	"performInstallOnFirstRun": true,
 	"verifyShortcutsOnRun": true,
+	"pwa": true,
 	"port": 5183,
 	"appDirectory": "hello",
-	"installer": {
-		"port": 5183,
-		"appDirectory": "installer",
-		"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97"
+	"variants": {
+		"installer": {
+			"appDirectory": "installer"
+		}
 	}
 }

@@ -1,9 +1,9 @@
-// Thin dispatch from the exported functions to the per-platform implementations
-// in platform_hooks.h. Each hook is a single bounded call triggered by a user
-// click (reveal/trash/open/pick-folder) — not polled, unlike scan.c's
-// cooperative walk.
 #include "aerogel.h"
 #include "platform_hooks.h"
+#include "archive_reader.h"
+#include <sys/stat.h>
+#include <string.h>
+#include <stdio.h>
 
 // Wire strings are {offset, length} into the message and are not
 // null-terminated, so each hook copies the path out before handing it to the
@@ -27,6 +27,34 @@ static void path_op(aerogel_arena *a, const path_request *input, op_result *outp
 }
 
 void reveal_in_file_manager(aerogel_arena *a, const path_request *input, op_result *output) {
+    char path[4096];
+    if (!read_path(input, path, sizeof path)) {
+        output->ok = false;
+        output->error = ag_str(a, "Path is empty");
+        return;
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        char test_prefix[4096];
+        size_t len = strlen(path);
+        if (len >= sizeof(test_prefix)) len = sizeof(test_prefix) - 1;
+        memcpy(test_prefix, path, len);
+        test_prefix[len] = '\0';
+
+        char *last_slash = strrchr(test_prefix, '/');
+        while (last_slash != NULL) {
+            *last_slash = '\0';
+            if (stat(test_prefix, &st) == 0) {
+                const char *error = NULL;
+                output->ok = platform_reveal_in_file_manager(test_prefix, &error);
+                output->error = output->ok ? ag_str(a, "") : ag_str(a, error ? error : "Unknown error");
+                return;
+            }
+            last_slash = strrchr(test_prefix, '/');
+        }
+    }
+
     path_op(a, input, output, platform_reveal_in_file_manager);
 }
 
@@ -35,7 +63,55 @@ void move_to_trash(aerogel_arena *a, const path_request *input, op_result *outpu
 }
 
 void open_with_default_app(aerogel_arena *a, const path_request *input, op_result *output) {
-    path_op(a, input, output, platform_open_with_default_app);
+    char path[4096];
+    if (!read_path(input, path, sizeof path)) {
+        output->ok = false;
+        output->error = ag_str(a, "Path is empty");
+        return;
+    }
+
+    const char *error = NULL;
+
+    // Check if the path exists directly on disk
+    struct stat st;
+    if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        output->ok = platform_open_with_default_app(path, &error);
+        output->error = output->ok ? ag_str(a, "") : ag_str(a, error ? error : "Unknown error");
+        return;
+    }
+
+    // If path does not exist on disk directly, check if it's inside an archive
+    char test_prefix[4096];
+    size_t len = strlen(path);
+    if (len >= sizeof(test_prefix)) len = sizeof(test_prefix) - 1;
+    memcpy(test_prefix, path, len);
+    test_prefix[len] = '\0';
+
+    bool found_archive = false;
+    char extracted_preview_path[4096] = {0};
+
+    char *last_slash = strrchr(test_prefix, '/');
+    while (last_slash != NULL) {
+        *last_slash = '\0';
+        if (stat(test_prefix, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            const char *inner_rel = path + strlen(test_prefix) + 1;
+            if (extract_single_archive_file(test_prefix, inner_rel, extracted_preview_path, sizeof(extracted_preview_path), &error)) {
+                found_archive = true;
+                break;
+            }
+        }
+        last_slash = strrchr(test_prefix, '/');
+    }
+
+    if (found_archive) {
+        output->ok = platform_open_with_default_app(extracted_preview_path, &error);
+        output->error = output->ok ? ag_str(a, "") : ag_str(a, error ? error : "Unknown error");
+        return;
+    }
+
+    // Fallback: try opening path directly
+    output->ok = platform_open_with_default_app(path, &error);
+    output->error = output->ok ? ag_str(a, "") : ag_str(a, error ? error : "Unknown error");
 }
 
 // Mirrors the status values documented in schema.h.

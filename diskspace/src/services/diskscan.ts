@@ -25,7 +25,17 @@ declare global {
   }
 }
 
-const duck = () => window["🦆"];
+const duck = () => {
+  const d = typeof window !== "undefined" ? window["🦆"] : undefined;
+  if (!d) {
+    throw new Error(
+      "Aerogel native bridge (window[\"🦆\"]) is not available.\n" +
+      "Make sure you launch the application through Aerogel (e.g. `make run` or `../zig-out/bin/aerogel --config aerogel.cfg.json`), " +
+      "which launches the browser with the native bridge injected."
+    );
+  }
+  return d;
+};
 
 export interface TreeNodeChild {
   nodeId: number;
@@ -35,6 +45,7 @@ export interface TreeNodeChild {
   isSymlink: boolean;
   complete: boolean;
   isAggregate: boolean;
+  isArchive: boolean;
 }
 
 // start_scan is declared AEROGEL_EXPORT_ASYNC (see native/src/exported.h): the native side
@@ -65,39 +76,62 @@ export async function getTreeNode(nodeId: number): Promise<{
   children: TreeNodeChild[];
   totalChildCount: number;
 }> {
-  const r = await duck().call("get_tree_node", { nodeId });
-  // Materialised into plain objects because App.tsx keeps these in React state
-  // and filters them. For a hot path that only needs one or two fields, the view
-  // itself can be walked directly (`r.children.at(i).size`) with no allocation.
-  return {
-    ok: r.ok,
-    error: r.error,
-    children: r.ok ? r.children.map((c: MessageView) => ({
-      nodeId: c.nodeId,
-      name: c.name,
-      size: c.size,
-      isDir: c.isDir,
-      isSymlink: c.isSymlink,
-      complete: c.complete,
-      isAggregate: c.isAggregate,
-    })) : [],
-    totalChildCount: r.totalChildCount,
-  };
+  try {
+    const r = await duck().call("get_tree_node", { nodeId });
+    return {
+      ok: r.ok,
+      error: r.error,
+      children: r.ok ? r.children.map((c: MessageView) => ({
+        nodeId: c.nodeId,
+        name: c.name,
+        size: c.size,
+        isDir: c.isDir,
+        isSymlink: c.isSymlink,
+        complete: c.complete,
+        isAggregate: c.isAggregate,
+        isArchive: !!c.isArchive,
+      })) : [],
+      totalChildCount: r.totalChildCount,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || String(err),
+      children: [],
+      totalChildCount: 0,
+    };
+  }
 }
 
-export async function getNodePath(nodeId: number): Promise<{ ok: boolean; path: string }> {
-  const r = await duck().call("get_node_path", { nodeId });
-  return { ok: r.ok, path: r.path };
+export async function getNodePath(nodeId: number): Promise<{ ok: boolean; path: string; error?: string }> {
+  try {
+    const r = await duck().call("get_node_path", { nodeId });
+    return { ok: r.ok, path: r.path };
+  } catch (err: any) {
+    return { ok: false, path: "", error: err?.message || String(err) };
+  }
 }
 
 async function pathOp(fnName: string, path: string): Promise<{ ok: boolean; error: string }> {
-  const r = await duck().call(fnName, { path });
-  return { ok: r.ok, error: r.error };
+  try {
+    const r = await duck().call(fnName, { path });
+    return { ok: r.ok, error: r.error };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) };
+  }
 }
 
 export const revealInFileManager = (path: string) => pathOp("reveal_in_file_manager", path);
 export const moveToTrash = (path: string) => pathOp("move_to_trash", path);
 export const openWithDefaultApp = (path: string) => pathOp("open_with_default_app", path);
+
+export async function openNodeWithDefaultApp(nodeId: number): Promise<{ ok: boolean; error?: string }> {
+  const p = await getNodePath(nodeId);
+  if (!p.ok || !p.path) {
+    return { ok: false, error: p.error || "Path not found" };
+  }
+  return openWithDefaultApp(p.path);
+}
 
 export type PickFolderStatus = "OK" | "CANCELLED" | "UNAVAILABLE" | "ERROR";
 
@@ -105,8 +139,12 @@ export type PickFolderStatus = "OK" | "CANCELLED" | "UNAVAILABLE" | "ERROR";
 const PICK_FOLDER_STATUS: PickFolderStatus[] = ["OK", "CANCELLED", "UNAVAILABLE", "ERROR"];
 
 export async function pickFolder(): Promise<{ status: PickFolderStatus; path: string; error: string }> {
-  const r = await duck().call("pick_folder");
-  return { status: PICK_FOLDER_STATUS[r.result] ?? "ERROR", path: r.path, error: r.error };
+  try {
+    const r = await duck().call("pick_folder");
+    return { status: PICK_FOLDER_STATUS[r.result] ?? "ERROR", path: r.path, error: r.error };
+  } catch (err: any) {
+    return { status: "ERROR", path: "", error: err?.message || String(err) };
+  }
 }
 
 // Sentinel node id for the synthetic "N smaller items" aggregate row — must never

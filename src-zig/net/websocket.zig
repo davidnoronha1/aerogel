@@ -56,18 +56,18 @@ pub const FramePayloadFlags = packed struct(u8) {
     mask: bool,
 };
 
-pub const FrameHeaderSmall = extern struct {
+pub const FrameHeaderSmall = packed struct {
     flags: FrameFlags,
     payload: FramePayloadFlags,
 };
 
-pub const FrameHeader16 = extern struct {
+pub const FrameHeader16 = packed struct {
     flags: FrameFlags,
     payload: FramePayloadFlags,
     len_be: u16,
 };
 
-pub const FrameHeader64 = extern struct {
+pub const FrameHeader64 = packed struct {
     flags: FrameFlags,
     payload: FramePayloadFlags,
     len_be: u64,
@@ -78,6 +78,7 @@ pub const WebSocket = struct {
     sock: Socket,
     is_client: bool,
     send_lock: sync.Mutex = .{},
+    closed: bool = false,
 
     pub fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8, timeout_ms: i32) !WebSocket {
         const parsed = try raw_http.parseHttpUrl(url);
@@ -195,45 +196,31 @@ pub const WebSocket = struct {
         self.send_lock.lock();
         defer self.send_lock.unlock();
 
+        if (self.closed) return error.ConnectionClosed;
+
+        var header_buf: [14]u8 = undefined;
+        var header_len: usize = 0;
+
+        const b0: u8 = (if (fin) @as(u8, 0x80) else @as(u8, 0x00)) | @intFromEnum(opcode);
+        const mask_bit: u8 = if (self.is_client) 0x80 else 0x00;
+
         if (payload.len < 126) {
-            const h = FrameHeaderSmall{
-                .flags = .{
-                    .opcode = opcode,
-                    .fin = fin,
-                },
-                .payload = .{
-                    .mask = self.is_client,
-                    .len = @intCast(payload.len),
-                },
-            };
-            try self.sock.writeAll(self.io, std.mem.asBytes(&h));
+            header_buf[0] = b0;
+            header_buf[1] = mask_bit | @as(u8, @intCast(payload.len));
+            header_len = 2;
         } else if (payload.len <= 0xFFFF) {
-            const h = FrameHeader16{
-                .flags = .{
-                    .opcode = opcode,
-                    .fin = fin,
-                },
-                .payload = .{
-                    .mask = self.is_client,
-                    .len = 126,
-                },
-                .len_be = std.mem.nativeToBig(u16, @intCast(payload.len)),
-            };
-            try self.sock.writeAll(self.io, std.mem.asBytes(&h));
+            header_buf[0] = b0;
+            header_buf[1] = mask_bit | 126;
+            std.mem.writeInt(u16, header_buf[2..4], @intCast(payload.len), .big);
+            header_len = 4;
         } else {
-            const h = FrameHeader64{
-                .flags = .{
-                    .opcode = opcode,
-                    .fin = fin,
-                },
-                .payload = .{
-                    .mask = self.is_client,
-                    .len = 127,
-                },
-                .len_be = std.mem.nativeToBig(u64, @intCast(payload.len)),
-            };
-            try self.sock.writeAll(self.io, std.mem.asBytes(&h));
+            header_buf[0] = b0;
+            header_buf[1] = mask_bit | 127;
+            std.mem.writeInt(u64, header_buf[2..10], @intCast(payload.len), .big);
+            header_len = 10;
         }
+
+        try self.sock.writeAll(self.io, header_buf[0..header_len]);
 
         if (self.is_client) {
             var mask_key: [4]u8 = undefined;
@@ -255,31 +242,50 @@ pub const WebSocket = struct {
         }
     }
 
-    pub fn receiveMessage(self: *WebSocket, allocator: std.mem.Allocator) !?Message {
+    pub fn receiveMessageTimeout(self: *WebSocket, allocator: std.mem.Allocator, timeout_ms: i32) !?Message {
+        // Like receiveMessage but returns null on timeout (no data) so caller
+        // can flush queued broadcast messages. Used by handleWebSocketConnection
+        // to avoid blocking forever on ws.receiveMessage while native pthreads
+        // enqueue pipeline_log messages.
         var msg_list = std.array_list.Managed(u8).init(allocator);
         defer msg_list.deinit();
         var initial_opcode: ?Opcode = null;
 
-        while (true) {
-            var h: FrameHeaderSmall = undefined;
-            self.sock.readAll(self.io, std.mem.asBytes(&h)) catch |err| {
-                if (err == error.ConnectionClosed) return null;
+        // First header read with timeout
+        var b01: [2]u8 = undefined;
+        if (timeout_ms > 0) {
+            const n = self.sock.readTimeout(self.io, &b01, timeout_ms) catch |err| {
+                if (err == error.Timeout) return null;
                 return err;
             };
-
-            const fin = h.flags.fin;
-            const op = h.flags.opcode;
-            const is_masked = h.payload.mask;
-            var payload_len: u64 = h.payload.len;
+            if (n == 0) return error.ConnectionClosed;
+            if (n < 2) {
+                // need remaining byte
+                self.sock.readAll(self.io, b01[n..2]) catch |err| {
+                    return err;
+                };
+            }
+        } else {
+            self.sock.readAll(self.io, &b01) catch |err| {
+                return err;
+            };
+        }
+        // Process first frame's header already read in b01
+        {
+            const fin = (b01[0] & 0x80) != 0;
+            const op_raw: u4 = @truncate(b01[0] & 0x0F);
+            const op: Opcode = @enumFromInt(op_raw);
+            const is_masked = (b01[1] & 0x80) != 0;
+            var payload_len: u64 = b01[1] & 0x7F;
 
             if (payload_len == 126) {
-                var l2: u16 = undefined;
-                try self.sock.readAll(self.io, std.mem.asBytes(&l2));
-                payload_len = std.mem.bigToNative(u16, l2);
+                var l2: [2]u8 = undefined;
+                try self.sock.readAll(self.io, &l2);
+                payload_len = std.mem.readInt(u16, &l2, .big);
             } else if (payload_len == 127) {
-                var l8: u64 = undefined;
-                try self.sock.readAll(self.io, std.mem.asBytes(&l8));
-                payload_len = std.mem.bigToNative(u64, l8);
+                var l8: [8]u8 = undefined;
+                try self.sock.readAll(self.io, &l8);
+                payload_len = std.mem.readInt(u64, &l8, .big);
             }
 
             var mask_key: [4]u8 = [4]u8{ 0, 0, 0, 0 };
@@ -287,7 +293,6 @@ pub const WebSocket = struct {
                 try self.sock.readAll(self.io, &mask_key);
             }
 
-            // Read payload
             const frame_start = msg_list.items.len;
             if (payload_len > 0) {
                 var read_remaining = payload_len;
@@ -296,7 +301,7 @@ pub const WebSocket = struct {
                 while (read_remaining > 0) {
                     const to_read = @min(chunk_buf.len, read_remaining);
                     const n = try self.sock.read(self.io, chunk_buf[0..to_read]);
-                    if (n == 0) return null;
+                    if (n == 0) return error.ConnectionClosed;
                     if (is_masked) {
                         for (0..n) |i| {
                             chunk_buf[i] ^= mask_key[(total_read_this_frame + i) % 4];
@@ -308,21 +313,19 @@ pub const WebSocket = struct {
                 }
             }
 
-            // Handle control frames
             switch (op) {
                 .ping => {
                     const ping_payload = msg_list.items[frame_start..];
                     try self.sendPong(ping_payload);
                     msg_list.shrinkRetainingCapacity(frame_start);
-                    continue;
+                    // fall through to continue reading next frame without returning
                 },
                 .pong => {
                     msg_list.shrinkRetainingCapacity(frame_start);
-                    continue;
                 },
                 .close => {
                     self.sendClose() catch {};
-                    return null;
+                    return error.ConnectionClosed;
                 },
                 .text, .binary => {
                     if (initial_opcode == null) {
@@ -340,10 +343,92 @@ pub const WebSocket = struct {
                     .data = owned,
                 };
             }
+            // not fin — continue reading continuation frames (blocking)
+            initial_opcode = initial_opcode orelse op;
+        }
+
+        while (true) {
+            var b01_cont: [2]u8 = undefined;
+            try self.sock.readAll(self.io, &b01_cont);
+            const fin = (b01_cont[0] & 0x80) != 0;
+            const op_raw: u4 = @truncate(b01_cont[0] & 0x0F);
+            const op: Opcode = @enumFromInt(op_raw);
+            const is_masked = (b01_cont[1] & 0x80) != 0;
+            var payload_len: u64 = b01_cont[1] & 0x7F;
+            if (payload_len == 126) {
+                var l2: [2]u8 = undefined;
+                try self.sock.readAll(self.io, &l2);
+                payload_len = std.mem.readInt(u16, &l2, .big);
+            } else if (payload_len == 127) {
+                var l8: [8]u8 = undefined;
+                try self.sock.readAll(self.io, &l8);
+                payload_len = std.mem.readInt(u64, &l8, .big);
+            }
+            var mask_key: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+            if (is_masked) {
+                try self.sock.readAll(self.io, &mask_key);
+            }
+            const frame_start = msg_list.items.len;
+            if (payload_len > 0) {
+                var read_remaining = payload_len;
+                var chunk_buf: [8192]u8 = undefined;
+                var total_read_this_frame: usize = 0;
+                while (read_remaining > 0) {
+                    const to_read = @min(chunk_buf.len, read_remaining);
+                    const n = try self.sock.read(self.io, chunk_buf[0..to_read]);
+                    if (n == 0) return error.ConnectionClosed;
+                    if (is_masked) {
+                        for (0..n) |i| {
+                            chunk_buf[i] ^= mask_key[(total_read_this_frame + i) % 4];
+                        }
+                    }
+                    try msg_list.appendSlice(chunk_buf[0..n]);
+                    read_remaining -= n;
+                    total_read_this_frame += n;
+                }
+            }
+            switch (op) {
+                .ping => {
+                    const ping_payload = msg_list.items[frame_start..];
+                    try self.sendPong(ping_payload);
+                    msg_list.shrinkRetainingCapacity(frame_start);
+                    continue;
+                },
+                .pong => {
+                    msg_list.shrinkRetainingCapacity(frame_start);
+                    continue;
+                },
+                .close => {
+                    self.sendClose() catch {};
+                    return error.ConnectionClosed;
+                },
+                .text, .binary => {
+                    if (initial_opcode == null) {
+                        initial_opcode = op;
+                    }
+                },
+                .continuation => {},
+            }
+            if (fin) {
+                const final_op = initial_opcode orelse op;
+                const owned = try msg_list.toOwnedSlice();
+                return Message{
+                    .opcode = final_op,
+                    .data = owned,
+                };
+            }
         }
     }
 
+    pub fn receiveMessage(self: *WebSocket, allocator: std.mem.Allocator) !?Message {
+        return self.receiveMessageTimeout(allocator, 0);
+    }
+
     pub fn close(self: *WebSocket) void {
+        self.send_lock.lock();
+        defer self.send_lock.unlock();
+        if (self.closed) return;
+        self.closed = true;
         self.sock.close(self.io);
     }
 };

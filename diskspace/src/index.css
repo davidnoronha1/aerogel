@@ -1,10 +1,10 @@
 :root {
-  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   line-height: 1.5;
   font-weight: 400;
 
-  color: #e5e7eb;
-  background-color: #020617;
+  color: #f4f4f5;
+  background-color: #09090b;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -16,37 +16,45 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: #020617;
+  background: #09090b;
+  overflow: hidden;
 }
 
 #root {
   width: 100vw;
   height: 100vh;
+  overflow: hidden;
 }
 
 button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
+  border-radius: 6px;
+  border: 1px solid #27272a;
+  padding: 0.5em 1em;
+  font-size: 0.875rem;
   font-weight: 500;
   font-family: inherit;
-  background-color: #0f172a;
-  color: #e2e8f0;
+  background-color: #18181b;
+  color: #f4f4f5;
   cursor: pointer;
-  transition: border-color 0.25s;
+  transition: all 0.15s ease;
 }
+
 button:hover {
-  border-color: #60a5fa;
+  background-color: #27272a;
+  border-color: #3f3f46;
 }
+
 button:disabled {
-  opacity: 0.5;
-  cursor: default;
+  opacity: 0.4;
+  cursor: not-allowed;
 }
+
 button:disabled:hover {
-  border-color: transparent;
+  background-color: #18181b;
+  border-color: #27272a;
 }
-button:focus,
+
 button:focus-visible {
-  outline: 4px auto -webkit-focus-ring-color;
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
 }

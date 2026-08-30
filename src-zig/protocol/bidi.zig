@@ -131,7 +131,7 @@ pub fn setupFirefoxRemoteDebugging(
     io: std.Io,
     debug_port: u16,
     js_shim_source: []const u8,
-) !void {
+) !BidiSession {
     log_mod.logger.info("Setting up Firefox WebDriver BiDi debugging on port {d}", .{debug_port});
 
     var bidi_url_buf: [128]u8 = undefined;
@@ -150,7 +150,7 @@ pub fn setupFirefoxRemoteDebugging(
     }
 
     var session = session_opt orelse return error.Timeout;
-    defer session.close();
+    errdefer session.close();
     log_mod.logger.info("Connected to Firefox BiDi session", .{});
 
     // 1. session.new
@@ -193,4 +193,5 @@ pub fn setupFirefoxRemoteDebugging(
     reload_resp.deinit();
 
     log_mod.logger.info("WebDriver BiDi remote debugging setup complete for Firefox", .{});
+    return session;
 }

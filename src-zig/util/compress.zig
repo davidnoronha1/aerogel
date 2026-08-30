@@ -1,0 +1,59 @@
+const std = @import("std");
+
+pub fn isCompressibleMime(mime: []const u8) bool {
+    return std.mem.startsWith(u8, mime, "text/") or
+        std.mem.indexOf(u8, mime, "json") != null or
+        std.mem.indexOf(u8, mime, "javascript") != null or
+        std.mem.indexOf(u8, mime, "svg") != null or
+        std.mem.indexOf(u8, mime, "xml") != null or
+        std.mem.indexOf(u8, mime, "wasm") != null;
+}
+
+pub fn compressGzipWithOptions(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    opts: std.compress.flate.Compress.Options,
+) ![]u8 {
+    const init_cap = @max(@as(usize, 64 * 1024), input.len / 2);
+    var out_writer = try std.Io.Writer.Allocating.initCapacity(allocator, init_cap);
+    defer out_writer.deinit();
+
+    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var comp = try std.compress.flate.Compress.init(
+        &out_writer.writer,
+        &window_buf,
+        .gzip,
+        opts,
+    );
+
+    try comp.writer.writeAll(input);
+    try comp.finish();
+
+    return try out_writer.toOwnedSlice();
+}
+
+pub fn compressGzip(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    return compressGzipWithOptions(allocator, input, .best);
+}
+
+pub fn decompressGzip(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
+    var in_reader: std.Io.Reader = .fixed(compressed);
+    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp = std.compress.flate.Decompress.init(&in_reader, .gzip, &window_buf);
+
+    var out_writer: std.Io.Writer.Allocating = .init(allocator);
+    defer out_writer.deinit();
+
+    _ = try decomp.reader.streamRemaining(&out_writer.writer);
+    return try out_writer.toOwnedSlice();
+}
+
+pub fn tryCompressGzip(allocator: std.mem.Allocator, input: []const u8) ?[]u8 {
+    if (input.len < 64) return null;
+    const res = compressGzip(allocator, input) catch return null;
+    if (res.len >= input.len) {
+        allocator.free(res);
+        return null;
+    }
+    return res;
+}

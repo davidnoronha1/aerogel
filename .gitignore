@@ -1,18 +1,57 @@
-bin
-gsnode/js_dist
-gsnode/dist
-demo/js_dist
-diskspace/dist
+# Zig build caches and outputs
+.zig-cache/
+**/.zig-cache/
+zig-out/
+**/zig-out/
+zig-pkg/
+**/zig-pkg/
+
+# Compiled native libraries & binaries
 *.so
+*.so.*
 *.dylib
 *.dll
-builddir
-node_modules
-obj
-publish
-.zig-cache
-zig-out
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+bin/
+**/bin/
+builddir/
+**/builddir/
+obj/
+**/obj/
+publish/
+**/publish/
+
+# Aerogel packaged standalone outputs
 *-package
+**/*-package
 *-package-*
+**/*-package-*
 *-app
-demo-app*
+**/*-app
+*-dbg
+**/*-dbg
+
+# Frontend dependencies and distribution bundles
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+js_dist/
+**/js_dist/
+
+# Logs & temp files
+*.log
+/tmp/
+
+# OS and Editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

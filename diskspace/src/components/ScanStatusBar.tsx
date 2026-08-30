@@ -1,12 +1,32 @@
-// Visible only while a scan is running. There is no live progress to show —
-// start_scan's promise doesn't resolve until the whole walk is done (see
-// useScan.ts) — so this is deliberately just an indeterminate spinner; the
-// tree itself fills in incrementally via useScan's own refresh timer.
-export default function ScanStatusBar() {
+import { humanSize } from "../lib/format";
+
+export interface ScanStatusBarProps {
+  path?: string | null;
+  itemsCount?: number;
+  totalSize?: number;
+}
+
+export default function ScanStatusBar({ path, itemsCount, totalSize }: ScanStatusBarProps) {
   return (
-    <div className="scan-status-bar">
-      <span className="scan-status-bar__spinner" aria-hidden="true" />
-      <span>Scanning…</span>
+    <div className="scan-status-container">
+      <div className="scan-status-bar">
+        <div className="scan-status-bar__info">
+          <span className="scan-status-bar__dot" aria-hidden="true" />
+          <span className="scan-status-bar__label">Scanning filesystem…</span>
+          {path && <span className="scan-status-bar__path">{path}</span>}
+        </div>
+        {itemsCount !== undefined && itemsCount > 0 && (
+          <div className="scan-status-bar__stats">
+            <span>{itemsCount} items</span>
+            {totalSize !== undefined && totalSize > 0 && (
+              <span>· {humanSize(totalSize)}</span>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="scan-progress-track">
+        <div className="scan-progress-bar" />
+      </div>
     </div>
   );
 }

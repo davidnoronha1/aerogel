@@ -16,7 +16,31 @@ const installer_mod = @import("installer.zig");
 const socket_mod = @import("net/socket.zig");
 const time_mod = @import("util/time.zig");
 
+pub const AEROGEL_VERSION = "0.0.1";
+
+pub fn printBanner() void {
+    const esc = "\x1b";
+    std.debug.print(
+        \\{s}[38;5;51m    ___    ______ ____   ____   ______ ______ __   {s}[0m
+        \\{s}[38;5;45m   /   |  / ____// __ \ / __ \ / ____// ____// /   {s}[0m
+        \\{s}[38;5;39m  / /| | / __/  / /_/ // / / // / __ / __/  / /    {s}[0m
+        \\{s}[38;5;33m / ___ |/ /___ / _, _// /_/ // /_/ // /___ / /___  {s}[0m
+        \\{s}[38;5;27m/_/  |_/_____//_/ |_| \____/ \____//_____//_____/  {s}[0m
+        \\
+        \\  {s}[1mAerogel{s}[0m v{s} {s}[90m•{s}[0m Built with {s}[38;5;214mZig {s}{s}[0m
+        \\
+    , .{
+        esc, esc,
+        esc, esc,
+        esc, esc,
+        esc, esc,
+        esc, esc,
+        esc, esc, AEROGEL_VERSION, esc, esc, esc, builtin.zig_version_string, esc,
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
+    printBanner();
     time_mod.setIo(init.io);
     const allocator = init.gpa;
 
@@ -37,9 +61,24 @@ pub fn main(init: std.process.Init) !void {
             return error.MissingConfig;
         };
         defer allocator.free(cfg_json);
-        var cfg = try config_mod.Config.fromSlice(allocator, cfg_json, "embedded:config");
+        var cfg = try config_mod.Config.fromSlice(allocator, null, cfg_json, "embedded:config", null);
         defer cfg.deinit();
-        try runMicroapp(allocator, init, &cfg, &p, null, null);
+
+        if (cfg.performInstallOnFirstRun) {
+            const is_first_run = !installer_mod.isInstalled(allocator, init.io, init.environ_map, &cfg);
+            if (is_first_run) {
+                log_mod.logger.info("First run detected, starting installation flow", .{});
+                var installer_cfg = try config_mod.Config.fromSlice(allocator, null, cfg_json, "embedded:config", "installer");
+                defer installer_cfg.deinit();
+                log_mod.logger.info("Serving installer UI from: {s}", .{installer_cfg.appDirectory orelse "default"});
+                try runMicroapp(allocator, init, &installer_cfg, &p, null, null, null, &cfg);
+                return;
+            } else if (cfg.verifyShortcutsOnRun) {
+                try installer_mod.installApp(allocator, init.io, init.environ_map, &cfg, "", ".");
+            }
+        }
+
+        try runMicroapp(allocator, init, &cfg, &p, null, null, null, null);
         return;
     }
 
@@ -118,9 +157,7 @@ pub fn main(init: std.process.Init) !void {
     if (config_path == null) {
         const candidates = [_][]const u8{
             "aerogel.cfg.json",
-            "aerogel.cfg.zon",
             "config.json",
-            "config.zon",
         };
         for (candidates) |cand| {
             var check_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -153,11 +190,18 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var cfg = try config_mod.Config.fromFileWithVariant(allocator, init.io, resolved_config_path, variant);
+    var cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path, variant);
     defer cfg.deinit();
-    if (auto_run_override) |aro| cfg.autoRun = aro;
+    if (auto_run_override) |aro| cfg.autoRun = if (aro.len == 0) null else aro;
+    try cfg.validate();
 
     if (build_package) |out| {
+        if (cfg.autoRun) |ar| {
+            if (ar.len > 0) {
+                log_mod.logger.err("autoRun cannot be used when packaging: '{s}'", .{ar});
+                return error.AutoRunForbiddenInPackageVariant;
+            }
+        }
         const bin = aerogel_binary orelse {
             log_mod.logger.err("--buildPackage requires --aerogelBinary", .{});
             return error.MissingArg;
@@ -168,7 +212,7 @@ pub fn main(init: std.process.Init) !void {
         };
         const cfg_text = try std.Io.Dir.cwd().readFileAlloc(init.io, resolved_config_path, allocator, .limited(4 * 1024 * 1024));
         defer allocator.free(cfg_text);
-        const pkg = @import("package.zig");
+        const packager_mod = @import("packager.zig");
         const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
         if (lib == null) {
             log_mod.logger.err("Config missing loadLibrary for packaging", .{});
@@ -187,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
             try allocator.dupe(u8, app_dir);
         defer allocator.free(resolved_app_dir);
 
-        try pkg.buildPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
+        try packager_mod.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }
@@ -204,25 +248,24 @@ pub fn main(init: std.process.Init) !void {
 
     const active_pkg: ?*PackageReader = if (ext_package_opt) |*p| p else null;
 
+    const effective_working_dir = working_dir orelse (std.fs.path.dirname(resolved_config_path) orelse ".");
+
     if (cfg.performInstallOnFirstRun) {
-        const data_dir = try cfg.browserDataDir(allocator, init.environ_map);
-        defer allocator.free(data_dir);
-
-        var is_first_run = false;
-        std.Io.Dir.accessAbsolute(init.io, data_dir, .{}) catch {
-            is_first_run = true;
-        };
-
+        const is_first_run = !installer_mod.isInstalled(allocator, init.io, init.environ_map, &cfg);
         if (is_first_run) {
             log_mod.logger.info("First run detected, starting installation flow", .{});
-            try runMicroapp(allocator, init, &cfg, active_pkg, browser_prefix, working_dir);
+            var installer_cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path, "installer");
+            defer installer_cfg.deinit();
+            if (auto_run_override) |aro| installer_cfg.autoRun = aro;
+            log_mod.logger.info("Serving installer UI from: {s}", .{installer_cfg.appDirectory orelse "default"});
+            try runMicroapp(allocator, init, &installer_cfg, active_pkg, browser_prefix, effective_working_dir, resolved_config_path, &cfg);
             return;
         } else if (cfg.verifyShortcutsOnRun) {
-            try installer_mod.installShortcuts(allocator, init.io, init.environ_map, &cfg, resolved_config_path);
+            try installer_mod.installApp(allocator, init.io, init.environ_map, &cfg, resolved_config_path, effective_working_dir);
         }
     }
 
-    try runMicroapp(allocator, init, &cfg, active_pkg, browser_prefix, working_dir);
+    try runMicroapp(allocator, init, &cfg, active_pkg, browser_prefix, effective_working_dir, resolved_config_path, null);
 }
 
 fn printUsage() void {
@@ -233,7 +276,7 @@ fn printUsage() void {
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\
         \\Options:
-        \\  --config, -c <path>    config file (json or zon)
+        \\  --config, -c <path>    config file (json)
         \\  --variant, -v <name>   config variant to use (e.g. package, firefox, macos, windows)
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
@@ -310,6 +353,8 @@ fn runMicroapp(
     pkg: ?*PackageReader,
     browser_prefix: ?[]const u8,
     working_dir: ?[]const u8,
+    config_file_path: ?[]const u8,
+    target_install_cfg: ?*const config_mod.Config,
 ) !void {
     const data_dir = try cfg.browserDataDir(allocator, init.environ_map);
     defer allocator.free(data_dir);
@@ -339,21 +384,26 @@ fn runMicroapp(
                     .stdout = .inherit,
                     .stderr = .inherit,
                 }) catch |err| blk: {
-                    log_mod.logger.err("Failed to auto-run startup command '{s}': {any}", .{ cmd, err });
+                    log_mod.logger.err("Failed to auto-run command '{s}': {any}", .{ cmd, err });
                     break :blk null;
                 };
             }
         }
     }
-    defer if (auto_run_child) |*c| {
+    defer if (auto_run_child) |*ch| {
         log_mod.logger.info("Terminating auto-run child process...", .{});
-        c.kill(init.io);
-        _ = c.wait(init.io) catch {};
+        ch.kill(init.io);
+    };
+
+    // 1. Resolve browser preference
+    const engine_pref: platform.BrowserEngine = blk: {
+        if (std.mem.eql(u8, cfg.browser, "firefox")) break :blk .firefox;
+        if (std.mem.eql(u8, cfg.browser, "chrome")) break :blk .chrome;
+        break :blk .auto;
     };
 
     // 1. Resolve native library path
     var temp_extracted_lib: ?[]const u8 = null;
-
     var native_lib_path: ?[]const u8 = null;
     if (pkg) |p| {
         temp_extracted_lib = p.extractNativeLibToTempFile(init.io, init.environ_map) catch |err| blk: {
@@ -394,27 +444,53 @@ fn runMicroapp(
     defer if (native_cap_opt) |*nc| nc.deinit();
 
     // 3. Initialize Bridge
-    const app_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{cfg.port});
+    var app_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{cfg.port});
     defer allocator.free(app_origin);
 
-    var bridge_opt: ?*BridgeServer = null;
-    if (native_cap_opt) |*nc| {
-        bridge_opt = try BridgeServer.init(allocator, nc, app_origin);
-        bridge_opt.?.installHostApi();
-    }
-    defer if (bridge_opt) |b| b.deinit();
+    const bridge_server = try BridgeServer.init(allocator, if (native_cap_opt) |*nc| nc else null, app_origin);
+    bridge_server.installHostApi();
+    defer bridge_server.deinit();
 
+    const InstallCtx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        cfg: *const config_mod.Config,
+        config_path: []const u8,
+        working_dir: []const u8,
+
+        fn handleInstall(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            installer_mod.installApp(self.allocator, self.io, self.environ, self.cfg, self.config_path, self.working_dir) catch |err| {
+                log_mod.logger.err("Install handler failed: {any}", .{err});
+            };
+        }
+
+        fn handleUninstall(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            installer_mod.uninstallApp(self.allocator, self.io, self.environ, self.cfg) catch |err| {
+                log_mod.logger.err("Uninstall handler failed: {any}", .{err});
+            };
+        }
+    };
+    var install_ctx = InstallCtx{
+        .allocator = allocator,
+        .io = init.io,
+        .environ = init.environ_map,
+        .cfg = target_install_cfg orelse cfg,
+        .config_path = config_file_path orelse "",
+        .working_dir = working_dir orelse ".",
+    };
+    bridge_server.setInstallHandler(&install_ctx, &InstallCtx.handleInstall);
+    bridge_server.setUninstallHandler(&install_ctx, &InstallCtx.handleUninstall);
+
+    const bridge_opt: ?*BridgeServer = bridge_server;
     var bridge_port = cfg.port;
 
     // 4. Start FileServer or standalone Bridge
     var file_server_opt: ?*FileServer = null;
-    var server_thread: ?std.Thread = null;
+    var server_future: ?std.Io.Future(void) = null;
     if (cfg.fileServer) {
-        log_mod.logger.info("Starting file server for app {s} on port {d}", .{
-            cfg.appId orelse "app",
-            cfg.port,
-        });
-
         var resolved_base_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         var resolved_base_dir: []const u8 = cfg.appDirectory orelse "./www";
         if (working_dir) |wd| {
@@ -427,22 +503,40 @@ fn runMicroapp(
         else
             .{ .disk = resolved_base_dir };
 
-        file_server_opt = try FileServer.init(allocator, init.io, cfg.port, app_origin, asset_src, bridge_opt);
-        server_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
+        file_server_opt = try FileServer.init(allocator, init.io, cfg.port, app_origin, asset_src, bridge_opt, working_dir, cfg.allowedPaths);
+        const actual_port = file_server_opt.?.port;
+        bridge_port = actual_port;
+
+        if (actual_port != cfg.port) {
+            log_mod.logger.warn("Port {d} was in use; switched file server to port {d}", .{ cfg.port, actual_port });
+            allocator.free(app_origin);
+            app_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{actual_port});
+            if (bridge_opt) |b| {
+                try b.setOrigin(app_origin);
+            }
+        }
+
+        log_mod.logger.info("Starting file server for app {s} on port {d}", .{
+            cfg.appId orelse "app",
+            actual_port,
+        });
+
+        server_future = try init.io.concurrent(runFileServer, .{file_server_opt.?});
     } else {
         if (bridge_opt) |br| {
             bridge_port = socket_mod.findFreePort(init.io);
+            file_server_opt = try FileServer.init(allocator, init.io, bridge_port, app_origin, .{ .disk = "." }, br, working_dir, cfg.allowedPaths);
+            bridge_port = file_server_opt.?.port;
             log_mod.logger.info("Running standalone bridge server on port {d}", .{bridge_port});
-            file_server_opt = try FileServer.init(allocator, init.io, bridge_port, app_origin, .{ .disk = "." }, br);
-            server_thread = try std.Thread.spawn(.{}, runFileServerThread, .{file_server_opt.?});
+            server_future = try init.io.concurrent(runFileServer, .{file_server_opt.?});
         }
     }
     defer {
         if (file_server_opt) |fs| {
             fs.stop();
         }
-        if (server_thread) |t| {
-            t.join();
+        if (server_future) |*f| {
+            _ = f.await(init.io);
         }
         if (file_server_opt) |fs| {
             fs.deinit();
@@ -451,13 +545,6 @@ fn runMicroapp(
 
     // 5. Launch Browser
     if (cfg.launchBrowser) {
-        const engine_pref: platform.BrowserEngine = if (std.ascii.eqlIgnoreCase(cfg.browser, "firefox"))
-            .firefox
-        else if (std.ascii.eqlIgnoreCase(cfg.browser, "chrome"))
-            .chrome
-        else
-            .auto;
-
         var bridge_url_buf: [128]u8 = undefined;
         const bridge_url = try std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{
             bridge_port,
@@ -480,6 +567,7 @@ fn runMicroapp(
             .bridge_url = bridge_url,
             .bridge_origin = bridge_origin,
             .bridge_token = bridge_token_str,
+            .pwa = cfg.pwa,
         });
     } else {
         log_mod.logger.info("Host ready (no browser launch requested) — press Ctrl+C to exit", .{});
@@ -489,7 +577,7 @@ fn runMicroapp(
     }
 }
 
-fn runFileServerThread(server: *FileServer) void {
+fn runFileServer(server: *FileServer) void {
     server.run() catch |err| {
         log_mod.logger.err("FileServer error: {any}", .{err});
     };
@@ -507,7 +595,9 @@ test {
     _ = @import("net/websocket.zig");
     _ = @import("protocol/cdp.zig");
     _ = @import("protocol/bidi.zig");
+    _ = @import("protocol/pwa.zig");
     _ = @import("bridge/bridge.zig");
     _ = @import("browser/js_api.zig");
     _ = @import("server/file_server.zig");
+    _ = @import("installer.zig");
 }

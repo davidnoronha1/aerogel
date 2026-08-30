@@ -1,30 +1,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const zstd = @import("zstd");
-const mime = @import("util/mime.zig");
-const ignore_mod = @import("util/ignore.zig");
+const compress_mod = @import("util/compress.zig");
 
-// Tar + Zstandard package — solid archive compressed with zstd.
-// Self-extracting: aerogel binary + appended zstd(tar) + [u64 payload_len] + ["AEROGEL\x00"].
-// Decompression uses pure Zig zstd.zig with zero external dependencies.
+// Tar + Gzip package — solid archive compressed with gzip/deflate.
+// Self-extracting: aerogel binary + appended gzip(tar) + [u64 payload_len] + ["AEROGEL\x00"].
+// Decompression uses pure Zig std.compress.flate with zero external dependencies.
 // All allocations via passed allocator, all FS via Io, all env via Environ.Map.
 
 pub const MAGIC_TRAILER = "AEROGEL\x00";
-
-fn formatBytes(buf: []u8, bytes: u64) []const u8 {
-    if (bytes < 1024) {
-        return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
-    } else if (bytes < 1024 * 1024) {
-        const kb = @as(f64, @floatFromInt(bytes)) / 1024.0;
-        return std.fmt.bufPrint(buf, "{d:.1} KB", .{kb}) catch "?";
-    } else if (bytes < 1024 * 1024 * 1024) {
-        const mb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
-        return std.fmt.bufPrint(buf, "{d:.2} MB", .{mb}) catch "?";
-    } else {
-        const gb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
-        return std.fmt.bufPrint(buf, "{d:.2} GB", .{gb}) catch "?";
-    }
-}
 
 fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
     if (builtin.os.tag == .windows) {
@@ -38,9 +21,9 @@ fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
     return "/tmp";
 }
 
-pub fn getZstdPayload(bytes: []const u8) ![]const u8 {
-    // 1. Raw Zstandard frame magic check (\x28\xb5\x2f\xfd)
-    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "\x28\xb5\x2f\xfd")) {
+pub fn getPayload(bytes: []const u8) ![]const u8 {
+    // 1. Raw Gzip magic check (\x1f\x8b)
+    if (bytes.len >= 2 and bytes[0] == 0x1f and bytes[1] == 0x8b) {
         return bytes;
     }
 
@@ -52,49 +35,15 @@ pub fn getZstdPayload(bytes: []const u8) ![]const u8 {
             if (bytes.len >= 16 + payload_len) {
                 const start = bytes.len - 16 - payload_len;
                 const slice = bytes[start .. bytes.len - 16];
-                if (slice.len >= 4 and std.mem.eql(u8, slice[0..4], "\x28\xb5\x2f\xfd")) {
+                if (slice.len >= 2 and slice[0] == 0x1f and slice[1] == 0x8b) {
                     return slice;
                 }
+                return slice;
             }
         }
     }
 
     return error.InvalidPackage;
-}
-
-pub fn decompressZstd(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
-    var decompressor = zstd.StreamingDecompressor.init(allocator);
-    defer decompressor.deinit();
-
-    var out_list = std.array_list.Managed(u8).init(allocator);
-    errdefer out_list.deinit();
-
-    var chunk_buf: [128 * 1024]u8 = undefined;
-    var in_pos: usize = 0;
-    while (in_pos < compressed.len) {
-        const in_chunk = compressed[in_pos..@min(compressed.len, in_pos + 64 * 1024)];
-        in_pos += in_chunk.len;
-
-        var res = try decompressor.decompressStream(&chunk_buf, in_chunk);
-        if (res.out_produced > 0) {
-            try out_list.appendSlice(chunk_buf[0..res.out_produced]);
-        }
-        while (res.needs_more and res.out_produced == chunk_buf.len) {
-            res = try decompressor.decompressStream(&chunk_buf, &.{});
-            if (res.out_produced > 0) {
-                try out_list.appendSlice(chunk_buf[0..res.out_produced]);
-            }
-            if (res.out_produced == 0) break;
-        }
-    }
-    while (true) {
-        const res = try decompressor.decompressStream(&chunk_buf, &.{});
-        if (res.out_produced > 0) {
-            try out_list.appendSlice(chunk_buf[0..res.out_produced]);
-        }
-        if (!res.needs_more or res.out_produced == 0) break;
-    }
-    return out_list.toOwnedSlice();
 }
 
 pub const Entry = struct {
@@ -138,15 +87,13 @@ pub fn readTarEntries(allocator: std.mem.Allocator, tar_data: []const u8) ![]Ent
     return list.toOwnedSlice();
 }
 
-const packager = @import("packager.zig");
-pub const buildPackage = packager.createPackage;
-
 pub const PackageReader = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     tar_data: []u8,
     entries: []Entry,
     _temp_native_path: ?[]const u8 = null,
+    _memfd: ?i32 = null,
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !PackageReader {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(500 * 1024 * 1024));
@@ -157,8 +104,8 @@ pub const PackageReader = struct {
     }
 
     pub fn openBytes(allocator: std.mem.Allocator, bytes: []const u8) !PackageReader {
-        const zstd_slice = try getZstdPayload(bytes);
-        const tar_data = try decompressZstd(allocator, zstd_slice);
+        const payload_slice = try getPayload(bytes);
+        const tar_data = try compress_mod.decompressGzip(allocator, payload_slice);
         errdefer allocator.free(tar_data);
 
         const entries = try readTarEntries(allocator, tar_data);
@@ -176,8 +123,8 @@ pub const PackageReader = struct {
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, self_path, allocator, .limited(500 * 1024 * 1024)) catch return null;
         defer allocator.free(bytes);
 
-        const zstd_slice = getZstdPayload(bytes) catch return null;
-        const tar_data = decompressZstd(allocator, zstd_slice) catch return null;
+        const payload_slice = getPayload(bytes) catch return null;
+        const tar_data = compress_mod.decompressGzip(allocator, payload_slice) catch return null;
         errdefer allocator.free(tar_data);
 
         const entries = readTarEntries(allocator, tar_data) catch {
@@ -199,12 +146,20 @@ pub const PackageReader = struct {
         }
         self.allocator.free(self.entries);
         self.allocator.free(self.tar_data);
+        if (self._memfd) |fd| {
+            if (builtin.os.tag == .linux) {
+                _ = std.os.linux.close(fd);
+            }
+            self._memfd = null;
+        }
         if (self._temp_native_path) |p| {
-            if (self.io) |io| {
-                if (std.fs.path.isAbsolute(p)) {
-                    std.Io.Dir.deleteFileAbsolute(io, p) catch {};
-                } else {
-                    std.Io.Dir.cwd().deleteFile(io, p) catch {};
+            if (!std.mem.startsWith(u8, p, "/proc/self/fd/")) {
+                if (self.io) |io| {
+                    if (std.fs.path.isAbsolute(p)) {
+                        std.Io.Dir.deleteFileAbsolute(io, p) catch {};
+                    } else {
+                        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+                    }
                 }
             }
             self.allocator.free(p);
@@ -225,11 +180,6 @@ pub const PackageReader = struct {
         return try self.allocator.dupe(u8, entry.content);
     }
 
-    pub fn getContentType(self: *PackageReader, rel_path: []const u8) ?[]const u8 {
-        _ = self;
-        return mime.getMimeType(std.fs.path.extension(rel_path));
-    }
-
     pub fn getEmbeddedConfigJson(self: *PackageReader) !?[]u8 {
         const entry = self.find("config") orelse return null;
         return try self.allocator.dupe(u8, entry.content);
@@ -242,6 +192,25 @@ pub const PackageReader = struct {
     ) ![]const u8 {
         for (self.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "native/") and !std.mem.endsWith(u8, e.name, "/") and e.content.len > 0) {
+                // On Linux, use in-memory anonymous memfd to avoid touching disk
+                if (builtin.os.tag == .linux) {
+                    const MFD_CLOEXEC: u32 = 0x0001;
+                    const rc = std.os.linux.memfd_create("aerogel_native", MFD_CLOEXEC);
+                    const fd: i32 = @intCast(rc);
+                    if (fd >= 0) {
+                        var pos: usize = 0;
+                        while (pos < e.content.len) {
+                            const written = std.os.linux.write(fd, e.content.ptr + pos, e.content.len - pos);
+                            if (written <= 0) break;
+                            pos += @intCast(written);
+                        }
+                        self._memfd = fd;
+                        const mem_path = try std.fmt.allocPrint(self.allocator, "/proc/self/fd/{d}", .{fd});
+                        self._temp_native_path = mem_path;
+                        return mem_path;
+                    }
+                }
+
                 const path = try self.extractToTemp(e, io, environ);
                 self._temp_native_path = path;
                 return path;

@@ -3,71 +3,203 @@
 <head>
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width,initial-scale=1" />
-	<title>Install PWA</title>
+	<title>Aerogel Installer</title>
 	<link rel="manifest" href="/manifest.json" />
+	<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+	<link rel="alternate icon" href="/icon.png" type="image/png" />
 	<style>
-		body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; background:#f6f8fa; }
-		.card { text-align:center; padding:2rem; background:#fff; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,.08); width:320px; }
-		#install-btn { display:none; margin-top:1rem; padding:.6rem 1.1rem; border:0; background:#0366d6; color:#fff; border-radius:8px; font-size:1rem; cursor:pointer; }
-		#install-btn[disabled]{ opacity:.6; cursor:default;}
-		small { color:#6b7280; display:block; margin-top:.6rem; }
+		:root {
+			--bg: #09090b;
+			--surface: #18181b;
+			--border: #27272a;
+			--text: #fafafa;
+			--muted: #a1a1aa;
+			--accent: #ffffff;
+			--accent-text: #09090b;
+			--danger: #ef4444;
+			--success: #22c55e;
+			--titlebar-height: 38px;
+		}
+		* { box-sizing: border-box; }
+		body {
+			font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+			margin: 0;
+			padding: 0;
+			min-height: 100vh;
+			display: flex;
+			flex-direction: column;
+			background: var(--bg);
+			color: var(--text);
+			-webkit-font-smoothing: antialiased;
+		}
+		.titlebar {
+			position: fixed;
+			top: 0;
+			left: env(titlebar-area-x, 0);
+			width: env(titlebar-area-width, 100%);
+			height: var(--titlebar-height);
+			display: flex;
+			align-items: center;
+			padding: 0 16px;
+			background: var(--bg);
+			border-bottom: 1px solid var(--border);
+			app-region: drag;
+			-webkit-app-region: drag;
+			user-select: none;
+			font-size: 0.8rem;
+			color: var(--muted);
+			font-weight: 500;
+			z-index: 100;
+		}
+		.container {
+			flex: 1;
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			padding: 24px;
+			margin-top: var(--titlebar-height);
+		}
+		.card {
+			width: 100%;
+			max-width: 360px;
+			padding: 32px;
+			background: var(--surface);
+			border: 1px solid var(--border);
+			border-radius: 12px;
+		}
+		h1 {
+			margin: 0 0 8px;
+			font-size: 1.15rem;
+			font-weight: 600;
+			letter-spacing: -0.01em;
+		}
+		p {
+			margin: 0 0 24px;
+			font-size: 0.875rem;
+			color: var(--muted);
+			line-height: 1.5;
+		}
+		.actions {
+			display: flex;
+			flex-direction: column;
+			gap: 10px;
+		}
+		button {
+			width: 100%;
+			padding: 10px 16px;
+			border-radius: 8px;
+			font-size: 0.875rem;
+			font-weight: 500;
+			cursor: pointer;
+			transition: opacity 0.15s ease, transform 0.05s ease;
+			border: 1px solid transparent;
+		}
+		button:active:not(:disabled) {
+			transform: scale(0.99);
+		}
+		button:disabled {
+			opacity: 0.4;
+			cursor: not-allowed;
+		}
+		.btn-primary {
+			background: var(--accent);
+			color: var(--accent-text);
+			border-color: var(--accent);
+		}
+		.btn-secondary {
+			background: transparent;
+			color: var(--muted);
+			border-color: var(--border);
+		}
+		.btn-secondary:hover:not(:disabled) {
+			color: var(--text);
+			border-color: var(--muted);
+		}
+		#status {
+			margin-top: 16px;
+			font-size: 0.8rem;
+			color: var(--muted);
+			text-align: center;
+			min-height: 1.2em;
+		}
+		#status.ok { color: var(--success); }
+		#status.err { color: var(--danger); }
 	</style>
 </head>
 <body>
-	<div class="card">
-		<h1>Install this app</h1>
-		<p>Make the experience like a native app by installing it on your device.</p>
-		<button id="install-btn" aria-hidden="true">Install</button>
-		<small id="status">Waiting for install availability…</small>
+	<div class="titlebar">Aerogel Installer</div>
+
+	<div class="container">
+		<div class="card">
+			<h1>Install Application</h1>
+			<p>Register desktop shortcuts and configure standalone window launch.</p>
+			<div class="actions">
+				<button id="install-btn" class="btn-primary">Install Application</button>
+				<button id="uninstall-btn" class="btn-secondary">Uninstall Application</button>
+			</div>
+			<div id="status">Ready</div>
+		</div>
 	</div>
 
 	<script>
-		let deferredPrompt = null;
 		const installBtn = document.getElementById('install-btn');
+		const uninstallBtn = document.getElementById('uninstall-btn');
 		const status = document.getElementById('status');
+		let deferredPrompt = null;
 
-		// Show the install button when the browser triggers beforeinstallprompt
 		window.addEventListener('beforeinstallprompt', (e) => {
-			e.preventDefault(); // prevent the automatic prompt
+			e.preventDefault();
 			deferredPrompt = e;
-			installBtn.style.display = 'inline-block';
-			installBtn.setAttribute('aria-hidden', 'false');
-			status.textContent = 'Ready to install';
 		});
 
-		// Handle the user clicking the install button
 		installBtn.addEventListener('click', async () => {
-			if (!deferredPrompt) return;
 			installBtn.disabled = true;
-			deferredPrompt.prompt();
-			const choiceResult = await deferredPrompt.userChoice;
-			if (choiceResult.outcome === 'accepted') {
-				status.textContent = 'Installation accepted';
-			} else {
-				status.textContent = 'Installation dismissed';
+			uninstallBtn.disabled = true;
+			status.className = '';
+			status.textContent = 'Installing...';
+
+			try {
+				if (window["🦆"] && window["🦆"].installer) {
+					await window["🦆"].installer.install();
+				}
+				if (deferredPrompt) {
+					deferredPrompt.prompt();
+					await deferredPrompt.userChoice;
+					deferredPrompt = null;
+				}
+				status.className = 'ok';
+				status.textContent = 'Installed successfully';
+			} catch (err) {
+				console.error('Install error:', err);
+				status.className = 'err';
+				status.textContent = 'Installation failed: ' + err.message;
+			} finally {
+				installBtn.disabled = false;
+				uninstallBtn.disabled = false;
 			}
-			deferredPrompt = null;
-			installBtn.style.display = 'none';
-			installBtn.disabled = false;
 		});
 
-		// App installed (native event)
-		window.addEventListener('appinstalled', () => {
-			status.textContent = 'App installed';
-			installBtn.style.display = 'none';
+		uninstallBtn.addEventListener('click', async () => {
+			installBtn.disabled = true;
+			uninstallBtn.disabled = true;
+			status.className = '';
+			status.textContent = 'Uninstalling...';
+
+			try {
+				if (window["🦆"] && window["🦆"].installer) {
+					await window["🦆"].installer.uninstall();
+				}
+				status.className = 'ok';
+				status.textContent = 'Uninstalled successfully';
+			} catch (err) {
+				console.error('Uninstall error:', err);
+				status.className = 'err';
+				status.textContent = 'Uninstall failed: ' + err.message;
+			} finally {
+				installBtn.disabled = false;
+				uninstallBtn.disabled = false;
+			}
 		});
-
-		// // Optional: register a service worker if you have one (required for many PWA features)
-		// if ('serviceWorker' in navigator) {
-		// 	navigator.serviceWorker.register('/sw.js').catch(() => {
-		// 		// ignore registration errors in demo
-		// 	});
-		// }
-
-		// // iOS note: show manual install instructions if desired (iOS doesn't fire beforeinstallprompt)
-		// if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !window.matchMedia('(display-mode: standalone)').matches) {
-		// 	status.textContent = 'On iOS, use the Share menu → "Add to Home Screen" to install.';
-		// }
 	</script>
 </body>
 </html>

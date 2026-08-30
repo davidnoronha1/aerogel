@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const log_mod = @import("log.zig");
 
 pub const BrowserEngine = enum { auto, chrome, firefox };
-pub const ShortcutWrappedSentinel = "# aerogel-wrapped";
 
 pub const BrowserInfo = struct {
     path: []const u8,
@@ -166,69 +166,146 @@ pub fn resolveFirefoxProfileDir(
     return try std.fmt.allocPrint(allocator, "{s}/common/.mozilla/firefox/aerogel-{s}", .{ snap_root, base });
 }
 
-pub fn killBrowsersUsingDir(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
-    if (builtin.os.tag == .linux) {
-        return killBrowsersLinux(allocator, io, dir);
-    } else if (builtin.os.tag == .windows) {
-        return killBrowsersWindows(allocator, io, dir);
-    } else if (builtin.os.tag == .macos) {
-        return killBrowsersMacos(allocator, io, dir);
+pub const SpawnedBrowser = struct {
+    pid: if (builtin.os.tag == .windows) std.os.windows.HANDLE else std.c.pid_t,
+    read_fd: if (builtin.os.tag == .windows) std.os.windows.HANDLE else std.posix.fd_t,
+    write_fd: if (builtin.os.tag == .windows) std.os.windows.HANDLE else std.posix.fd_t,
+
+    pub fn wait(self: *SpawnedBrowser) !void {
+        if (builtin.os.tag == .windows) {
+            _ = std.os.windows.WaitForSingleObject(self.pid, std.os.windows.INFINITE) catch {};
+        } else {
+            var status: c_int = 0;
+            _ = std.c.waitpid(self.pid, &status, 0);
+        }
+    }
+
+    pub fn kill(self: *SpawnedBrowser) void {
+        if (builtin.os.tag == .windows) {
+            _ = std.os.windows.kernel32.TerminateProcess(self.pid, 1);
+        } else {
+            _ = std.c.kill(self.pid, @enumFromInt(15));
+        }
+    }
+};
+
+pub fn spawnBrowserWithPipes(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+) !SpawnedBrowser {
+    if (builtin.os.tag == .windows) {
+        return spawnBrowserWithPipesWindows(allocator, argv);
+    } else {
+        return spawnBrowserWithPipesPosix(allocator, argv);
     }
 }
 
-fn killBrowsersLinux(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
-    var dir_handle = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return;
-    defer dir_handle.close(io);
-    var it = dir_handle.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        var is_num = true;
-        for (entry.name) |c| if (c < '0' or c > '9') { is_num = false; break; };
-        if (!is_num) continue;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cmdline_path = std.fmt.bufPrint(&buf, "/proc/{s}/cmdline", .{entry.name}) catch continue;
-        const data = std.Io.Dir.cwd().readFileAlloc(io, cmdline_path, allocator, .limited(64 * 1024)) catch continue;
-        defer allocator.free(data);
-        if (std.mem.find(u8, data, dir) != null) {
-            _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "kill", "-9", entry.name } }) catch {};
-        }
+fn spawnBrowserWithPipesPosix(allocator: std.mem.Allocator, argv: []const []const u8) !SpawnedBrowser {
+    var pipe_in: [2]c_int = undefined;
+    if (std.c.pipe(&pipe_in) != 0) return error.PipeFailed;
+    var pipe_out: [2]c_int = undefined;
+    if (std.c.pipe(&pipe_out) != 0) {
+        _ = std.c.close(pipe_in[0]);
+        _ = std.c.close(pipe_in[1]);
+        return error.PipeFailed;
     }
+
+    const pid = std.c.fork();
+    if (pid < 0) {
+        _ = std.c.close(pipe_in[0]);
+        _ = std.c.close(pipe_in[1]);
+        _ = std.c.close(pipe_out[0]);
+        _ = std.c.close(pipe_out[1]);
+        return error.ForkFailed;
+    }
+
+    if (pid == 0) {
+        // Child: pipe_in[0] is read (FD 3), pipe_out[1] is write (FD 4)
+        _ = std.c.close(pipe_in[1]);
+        _ = std.c.close(pipe_out[0]);
+
+        _ = std.c.dup2(pipe_in[0], 3);
+        _ = std.c.dup2(pipe_out[1], 4);
+        if (pipe_in[0] != 3 and pipe_in[0] != 4) _ = std.c.close(pipe_in[0]);
+        if (pipe_out[1] != 3 and pipe_out[1] != 4) _ = std.c.close(pipe_out[1]);
+
+        // Clear FD_CLOEXEC on 3 and 4
+        _ = std.c.fcntl(3, std.c.F.SETFD, @as(c_int, 0));
+        _ = std.c.fcntl(4, std.c.F.SETFD, @as(c_int, 0));
+
+        // Prepare null-terminated argument array
+        const c_argv = allocator.allocSentinel(?[*:0]const u8, argv.len, null) catch std.c.exit(127);
+        for (argv, 0..) |arg, idx| {
+            const z_arg = allocator.dupeSentinel(u8, arg, 0) catch std.c.exit(127);
+            c_argv[idx] = z_arg.ptr;
+        }
+
+        const bin_z = allocator.dupeSentinel(u8, argv[0], 0) catch std.c.exit(127);
+        _ = std.c.execve(bin_z.ptr, c_argv.ptr, std.c.environ);
+        std.c.exit(127);
+    }
+
+    // Parent: pipe_out[0] is read from child, pipe_in[1] is write to child
+    _ = std.c.close(pipe_in[0]);
+    _ = std.c.close(pipe_out[1]);
+
+    return SpawnedBrowser{
+        .pid = pid,
+        .read_fd = pipe_out[0],
+        .write_fd = pipe_in[1],
+    };
 }
 
-fn killBrowsersWindows(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
-    const res = std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "wmic", "process", "get", "ProcessId,CommandLine", "/format:csv" },
-    }) catch return;
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.find(u8, line, dir) == null) continue;
-        if (std.mem.lastIndexOfScalar(u8, line, ',')) |idx| {
-            const pid_str = std.mem.trim(u8, line[idx + 1 ..], " \r\t");
-            if (pid_str.len > 0) {
-                _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "taskkill", "/F", "/PID", pid_str } }) catch {};
-            }
-        }
-    }
+fn spawnBrowserWithPipesWindows(allocator: std.mem.Allocator, argv: []const []const u8) !SpawnedBrowser {
+    _ = allocator;
+    _ = argv;
+    return error.UnsupportedOs;
 }
 
-fn killBrowsersMacos(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
-    const res = std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "ps", "-A", "-o", "pid=,args=" },
-    }) catch return;
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.find(u8, line, dir) == null) continue;
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        var it = std.mem.splitScalar(u8, trimmed, ' ');
-        const pid_str = it.first();
-        if (pid_str.len > 0) {
-            _ = std.process.run(allocator, io, .{ .argv = &[_][]const u8{ "kill", "-9", pid_str } }) catch {};
-        }
+/// Return the platform cache directory (e.g. $XDG_CACHE_DIR, $XDG_CACHE_HOME, ~/.cache, %LOCALAPPDATA%, ~/Library/Caches).
+/// Files here will be reused across app launches or between multiple apps.
+pub fn getCacheDir(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+) ![]const u8 {
+    if (environ.get("XDG_CACHE_DIR")) |v| {
+        return try allocator.dupe(u8, v);
     }
+    if (environ.get("XDG_CACHE_HOME")) |v| {
+        return try allocator.dupe(u8, v);
+    }
+    if (builtin.os.tag == .windows) {
+        if (environ.get("LOCALAPPDATA")) |appdata| {
+            return try allocator.dupe(u8, appdata);
+        }
+        if (environ.get("APPDATA")) |appdata| {
+            return try allocator.dupe(u8, appdata);
+        }
+        if (environ.get("USERPROFILE")) |home| {
+            return try std.fs.path.join(allocator, &[_][]const u8{ home, "AppData", "Local" });
+        }
+        const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse "C:\\Temp";
+        return try allocator.dupe(u8, tmp);
+    }
+    if (builtin.os.tag == .macos) {
+        const home = environ.get("HOME") orelse "/tmp";
+        return try std.fs.path.join(allocator, &[_][]const u8{ home, "Library", "Caches" });
+    }
+    const home = environ.get("HOME") orelse "/tmp";
+    return try std.fs.path.join(allocator, &[_][]const u8{ home, ".cache" });
+}
+
+/// Return the platform session temp directory (e.g. $TMPDIR, $XDG_RUNTIME_DIR, /tmp).
+/// Files here are valid for this app session and this app session only.
+pub fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
+    if (builtin.os.tag == .windows) {
+        if (environ.get("TEMP")) |v| return v;
+        if (environ.get("TMP")) |v| return v;
+        return "C:\\Temp";
+    }
+    if (environ.get("TMPDIR")) |v| return v;
+    if (environ.get("XDG_RUNTIME_DIR")) |v| return v;
+    return "/tmp";
 }
 
 pub fn getShortcutFolder(
@@ -255,125 +332,194 @@ pub fn getShortcutFolder(
     return try std.fs.path.join(allocator, &[_][]const u8{ home, ".local", "share", "applications" });
 }
 
-pub fn findShortcutsByContent(
+pub const ShortcutOptions = struct {
+    appId: []const u8,
+    name: []const u8,
+    exec_cmd: []const u8,
+    icon_path: ?[]const u8 = null,
+    working_dir: ?[]const u8 = null,
+    comment: ?[]const u8 = null,
+};
+
+pub fn getShortcutPath(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    app_id: []const u8,
+    name: []const u8,
+) ![]const u8 {
+    const folder = try getShortcutFolder(allocator, environ);
+    defer allocator.free(folder);
+
+    if (builtin.os.tag == .windows) {
+        const file_name = try std.fmt.allocPrint(allocator, "{s}.bat", .{name});
+        defer allocator.free(file_name);
+        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
+    } else if (builtin.os.tag == .macos) {
+        const file_name = try std.fmt.allocPrint(allocator, "{s}.app", .{name});
+        defer allocator.free(file_name);
+        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
+    } else {
+        const file_name = try std.fmt.allocPrint(allocator, "{s}.desktop", .{app_id});
+        defer allocator.free(file_name);
+        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
+    }
+}
+
+pub fn shortcutExists(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
-    substring: []const u8,
-) ![][]const u8 {
-    const folder = try getShortcutFolder(allocator, environ);
-    defer allocator.free(folder);
-    const pattern = if (builtin.os.tag == .windows) ".lnk" else if (builtin.os.tag == .macos) ".app" else ".desktop";
-    var result = std.array_list.Managed([]const u8).init(allocator);
-    errdefer {
-        for (result.items) |p| allocator.free(p);
-        result.deinit();
-    }
-    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return try result.toOwnedSlice();
-    defer dir.close(io);
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .directory) continue;
-        if (!std.mem.endsWith(u8, entry.path, pattern)) continue;
-        const full = try std.fs.path.join(allocator, &[_][]const u8{ folder, entry.path });
-        defer allocator.free(full);
-        const content = std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(2 * 1024 * 1024)) catch continue;
-        defer allocator.free(content);
-        if (indexOfIgnoreCase(content, substring) != null) {
-            try result.append(try allocator.dupe(u8, full));
-        }
-    }
-    return result.toOwnedSlice();
+    app_id: []const u8,
+    name: []const u8,
+) bool {
+    const p = getShortcutPath(allocator, environ, app_id, name) catch return false;
+    defer allocator.free(p);
+    std.Io.Dir.accessAbsolute(io, p, .{}) catch return false;
+    return true;
 }
 
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (haystack.len < needle.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        var match = true;
-        for (needle, 0..) |c, j| {
-            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return i;
-    }
-    return null;
-}
-
-pub fn wrapShortcutWithPreCommand(
+pub fn deleteShortcut(
     allocator: std.mem.Allocator,
     io: std.Io,
-    shortcut_path: []const u8,
-    pre_command: []const u8,
+    environ: *const std.process.Environ.Map,
+    app_id: []const u8,
+    name: []const u8,
 ) !void {
-    if (builtin.os.tag == .linux) return wrapDesktopFile(allocator, io, shortcut_path, pre_command);
-    if (builtin.os.tag == .windows) return wrapLnkFile(allocator, io, shortcut_path, pre_command);
-    if (builtin.os.tag == .macos) return wrapAppBundle(allocator, io, shortcut_path, pre_command);
-    return error.UnsupportedOs;
-}
-
-fn wrapDesktopFile(allocator: std.mem.Allocator, io: std.Io, shortcut_path: []const u8, pre_command: []const u8) !void {
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, shortcut_path, allocator, .limited(2 * 1024 * 1024));
-    defer allocator.free(data);
-    if (std.mem.indexOf(u8, data, ShortcutWrappedSentinel) != null) return;
-    var lines = std.array_list.Managed([]const u8).init(allocator);
-    defer lines.deinit();
-    var it = std.mem.splitScalar(u8, data, '\n');
-    var exec_idx: ?usize = null;
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "Exec=") and exec_idx == null) exec_idx = lines.items.len;
-        try lines.append(line);
-    }
-    const idx = exec_idx orelse return error.NoExecLine;
-    const original = std.mem.trimStart(u8, lines.items[idx], "Exec=");
-    const new_exec = try std.fmt.allocPrint(allocator, "Exec={s} --browserPrefix \"{s}\"", .{ pre_command, original });
-    defer allocator.free(new_exec);
-    lines.items[idx] = new_exec;
-    var out = try std.Io.Dir.cwd().createFile(io, shortcut_path, .{ .truncate = true });
-    defer out.close(io);
-    try out.writeStreamingAll(io, ShortcutWrappedSentinel);
-    try out.writeStreamingAll(io, "\n");
-    for (lines.items) |l| {
-        try out.writeStreamingAll(io, l);
-        try out.writeStreamingAll(io, "\n");
+    const p = try getShortcutPath(allocator, environ, app_id, name);
+    defer allocator.free(p);
+    log_mod.logger.info("Removing OS application shortcut at: {s}", .{p});
+    if (builtin.os.tag == .macos) {
+        std.Io.Dir.deleteTreeAbsolute(io, p) catch {};
+    } else {
+        std.Io.Dir.deleteFileAbsolute(io, p) catch {};
     }
 }
 
-fn wrapLnkFile(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) !void {
-    return error.NotImplemented;
+pub fn createShortcut(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    opts: ShortcutOptions,
+) !void {
+    const folder = try getShortcutFolder(allocator, environ);
+    defer allocator.free(folder);
+    std.Io.Dir.cwd().createDirPath(io, folder) catch {};
+
+    const target_path = try getShortcutPath(allocator, environ, opts.appId, opts.name);
+    defer allocator.free(target_path);
+
+    log_mod.logger.info("Creating OS application shortcut at: {s}", .{target_path});
+
+    if (builtin.os.tag == .windows) {
+        var file = try std.Io.Dir.cwd().createFile(io, target_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, "@echo off\r\n");
+        if (opts.working_dir) |wd| {
+            const cd_line = try std.fmt.allocPrint(allocator, "cd /d \"{s}\"\r\n", .{wd});
+            defer allocator.free(cd_line);
+            try file.writeStreamingAll(io, cd_line);
+        }
+        try file.writeStreamingAll(io, "start \"\" ");
+        try file.writeStreamingAll(io, opts.exec_cmd);
+        try file.writeStreamingAll(io, "\r\n");
+    } else if (builtin.os.tag == .macos) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const macos_dir = try std.fmt.bufPrint(&buf, "{s}/Contents/MacOS", .{target_path});
+        try std.Io.Dir.cwd().createDirPath(io, macos_dir);
+
+        var exec_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exec_file_path = try std.fmt.bufPrint(&exec_buf, "{s}/{s}", .{ macos_dir, opts.name });
+        var file = try std.Io.Dir.cwd().createFile(io, exec_file_path, .{ .truncate = true });
+        defer file.close(io);
+
+        try file.writeStreamingAll(io, "#!/bin/bash\nexec ");
+        try file.writeStreamingAll(io, opts.exec_cmd);
+        try file.writeStreamingAll(io, "\n");
+        _ = std.c.chmod(exec_file_path.ptr, 0o755);
+    } else {
+        // Linux standard XDG Desktop Entry
+        var file = try std.Io.Dir.cwd().createFile(io, target_path, .{ .truncate = true });
+        defer file.close(io);
+
+        try file.writeStreamingAll(io, "[Desktop Entry]\n");
+        try file.writeStreamingAll(io, "Version=1.0\n");
+        try file.writeStreamingAll(io, "Type=Application\n");
+        const name_line = try std.fmt.allocPrint(allocator, "Name={s}\n", .{opts.name});
+        defer allocator.free(name_line);
+        try file.writeStreamingAll(io, name_line);
+
+        if (opts.comment) |c| {
+            const comment_line = try std.fmt.allocPrint(allocator, "Comment={s}\n", .{c});
+            defer allocator.free(comment_line);
+            try file.writeStreamingAll(io, comment_line);
+        }
+
+        const exec_line = try std.fmt.allocPrint(allocator, "Exec={s}\n", .{opts.exec_cmd});
+        defer allocator.free(exec_line);
+        try file.writeStreamingAll(io, exec_line);
+
+        if (opts.icon_path) |ip| {
+            const icon_line = try std.fmt.allocPrint(allocator, "Icon={s}\n", .{ip});
+            defer allocator.free(icon_line);
+            try file.writeStreamingAll(io, icon_line);
+        }
+
+        if (opts.working_dir) |wd| {
+            const path_line = try std.fmt.allocPrint(allocator, "Path={s}\n", .{wd});
+            defer allocator.free(path_line);
+            try file.writeStreamingAll(io, path_line);
+        }
+
+        try file.writeStreamingAll(io, "Terminal=false\n");
+        try file.writeStreamingAll(io, "Categories=Utility;\n");
+        try file.writeStreamingAll(io, "StartupNotify=true\n");
+    }
 }
 
-fn wrapAppBundle(allocator: std.mem.Allocator, io: std.Io, shortcut_path: []const u8, pre_command: []const u8) !void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const macos_dir = std.fmt.bufPrint(&buf, "{s}/Contents/MacOS", .{shortcut_path}) catch return error.PathTooLong;
-    var dir = try std.Io.Dir.openDirAbsolute(io, macos_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    var exec_path: ?[]const u8 = null;
-    var exec_buf: [std.fs.max_path_bytes]u8 = undefined;
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const full = std.fmt.bufPrint(&exec_buf, "{s}/{s}", .{ macos_dir, entry.name }) catch continue;
-        exec_path = try allocator.dupe(u8, full);
-        break;
-    }
-    const ep = exec_path orelse return error.NoExecutable;
-    defer allocator.free(ep);
-    const content = try std.Io.Dir.cwd().readFileAlloc(io, ep, allocator, .limited(1024 * 1024));
-    defer allocator.free(content);
-    if (std.mem.indexOf(u8, content, ShortcutWrappedSentinel) != null) return;
-    var out = try std.Io.Dir.cwd().createFile(io, ep, .{ .truncate = true });
-    defer out.close(io);
-    try out.writeStreamingAll(io, "#!/bin/bash\n");
-    try out.writeStreamingAll(io, ShortcutWrappedSentinel);
-    try out.writeStreamingAll(io, "\n");
-    try out.writeStreamingAll(io, "exec ");
-    try out.writeStreamingAll(io, pre_command);
-    try out.writeStreamingAll(io, " --browserPrefix \"");
-    try out.writeStreamingAll(io, std.mem.trim(u8, content, " \r\n"));
-    try out.writeStreamingAll(io, "\"\n");
+test "platform: createShortcut and shortcutExists" {
+    const alloc = std.testing.allocator;
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+
+    const tmp_dir = "/tmp/aerogel-test-shortcuts";
+    try env_map.put("XDG_DATA_HOME", tmp_dir);
+
+    const app_id = "test-app-id-1234";
+    const app_name = "Test App";
+
+    const opts = ShortcutOptions{
+        .appId = app_id,
+        .name = app_name,
+        .exec_cmd = "/bin/true",
+        .comment = "Test comment",
+        .working_dir = "/tmp",
+    };
+
+    const io = std.testing.io;
+    try createShortcut(alloc, io, &env_map, opts);
+    try std.testing.expect(shortcutExists(alloc, io, &env_map, app_id, app_name));
+
+    const p = try getShortcutPath(alloc, &env_map, app_id, app_name);
+    defer alloc.free(p);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(1024 * 1024));
+    defer alloc.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "Exec=/bin/true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "Name=Test App") != null);
+}
+
+test "platform: getCacheDir and getTempDir" {
+    const alloc = std.testing.allocator;
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+
+    try env_map.put("XDG_CACHE_DIR", "/custom/cache");
+    try env_map.put("TMPDIR", "/custom/tmp");
+
+    const cache_dir = try getCacheDir(alloc, &env_map);
+    defer alloc.free(cache_dir);
+    try std.testing.expectEqualStrings("/custom/cache", cache_dir);
+
+    const tmp_dir = getTempDir(&env_map);
+    try std.testing.expectEqualStrings("/custom/tmp", tmp_dir);
 }

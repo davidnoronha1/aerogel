@@ -1,6 +1,29 @@
 {
 	"loadLibrary": [ "./native/libnative.so" ],
 	"port": 5173,
-	"appId": "c51f4156-f0bd-4130-88e4-8fb4f9f3cf97",
-	"fileServer": false
+	"appId": "gsnode-c51f4156",
+	"appName": "GSNode",
+	"fileServer": false,
+	"autoRun": "bun run dev",
+	"variants": {
+		"package": {
+			"fileServer": true,
+			"appDirectory": "./dist",
+			"autoRun": ""
+		},
+		"dist": {
+			"fileServer": true,
+			"appDirectory": "./dist",
+			"autoRun": ""
+		},
+		"firefox": {
+			"browser": "firefox"
+		},
+		"macos": {
+			"loadLibrary": [ "./native/libnative.dylib" ]
+		},
+		"windows": {
+			"loadLibrary": [ "./native/native.dll" ]
+		}
+	}
 }

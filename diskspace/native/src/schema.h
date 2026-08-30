@@ -39,7 +39,8 @@
     F(bool, is_dir)                     \
     F(bool, is_symlink)                 \
     F(bool, complete)                   \
-    F(bool, is_aggregate)
+    F(bool, is_aggregate)              \
+    F(bool, is_archive)
 
 #define FIELDS_tree_node_children(F, M, A, AS) \
     F(bool, ok)                            \

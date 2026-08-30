@@ -9,6 +9,7 @@ const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const sync = @import("../util/sync.zig");
 const random_mod = @import("../util/random.zig");
+const compress_mod = @import("../util/compress.zig");
 
 pub const WsPath = "/_aerogel/ws";
 pub const BlobPathPrefix = "/_aerogel/blob/";
@@ -22,13 +23,13 @@ pub const FlagCompressed: u16 = 0x1;
 
 pub const CompressionThreshold = 8 * 1024;
 
-pub const BridgeFrameHeader = extern struct {
+pub const BridgeFrameHeader = packed struct {
     token: u32,
     status_or_id: u16,
     flags: u16,
 };
 
-pub const BridgeTopicHeader = extern struct {
+pub const BridgeTopicHeader = packed struct {
     token: u32 = 0,
     status: u16 = StatusMessage,
     flags: u16 = 0,
@@ -91,13 +92,22 @@ export fn sendMessageCallback(topic_ptr: [*:0]const u8, data_ptr: ?*const anyopa
         @as([*]const u8, @ptrCast(data_ptr.?))[0..len]
     else
         &[_]u8{};
-    bridge.broadcastMessage(topic_str, data_slice);
+    // Enqueue instead of direct broadcast — direct ws.send from the
+    // native GStreamer pthread uses the main-thread's std.Io and is not
+    // thread-safe (silently fails via catch {}). The main Io thread
+    // (handleWebSocketConnection) will drain the queue.
+    bridge.enqueueMessage(topic_str, data_slice);
 }
 
 export fn asyncResultCallback(token: u32, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {
     const bridge = global_bridge orelse return;
     bridge.deliverAsyncResult(token, data_ptr, len);
 }
+
+pub const QueuedMessage = struct {
+    topic: []u8,
+    data: []u8,
+};
 
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
@@ -116,6 +126,19 @@ pub const BridgeServer = struct {
 
     native_lock: sync.Mutex = .{},
 
+    // Messages enqueued from native (GStreamer pthread) — drained on the
+    // main Io thread to avoid cross-thread std.Io usage.
+    queued_lock: sync.Mutex = .{},
+    queued_messages: std.array_list.Managed(QueuedMessage),
+    install_handler: ?struct {
+        ctx: *anyopaque,
+        callback: *const fn (ctx: *anyopaque) void,
+    } = null,
+    uninstall_handler: ?struct {
+        ctx: *anyopaque,
+        callback: *const fn (ctx: *anyopaque) void,
+    } = null,
+
     pub fn init(allocator: std.mem.Allocator, native: ?*NativeCapability, origin: []const u8) !*BridgeServer {
         const hex_secret = random_mod.randomHex(16);
 
@@ -128,10 +151,25 @@ pub const BridgeServer = struct {
             .connections = std.array_list.Managed(*WebSocket).init(allocator),
             .pending_async = std.AutoHashMap(u32, AsyncTarget).init(allocator),
             .blobs = std.AutoHashMap(u64, BlobHandle).init(allocator),
+            .queued_messages = std.array_list.Managed(QueuedMessage).init(allocator),
         };
 
         global_bridge = self;
         return self;
+    }
+
+    pub fn setInstallHandler(self: *BridgeServer, ctx: *anyopaque, callback: *const fn (ctx: *anyopaque) void) void {
+        self.install_handler = .{ .ctx = ctx, .callback = callback };
+    }
+
+    pub fn setUninstallHandler(self: *BridgeServer, ctx: *anyopaque, callback: *const fn (ctx: *anyopaque) void) void {
+        self.uninstall_handler = .{ .ctx = ctx, .callback = callback };
+    }
+
+    pub fn setOrigin(self: *BridgeServer, new_origin: []const u8) !void {
+        const duped = try self.allocator.dupe(u8, new_origin);
+        self.allocator.free(self.origin);
+        self.origin = duped;
     }
 
     pub fn installHostApi(self: *BridgeServer) void {
@@ -157,10 +195,20 @@ pub const BridgeServer = struct {
         }
     }
 
+    pub fn closeAllConnections(self: *BridgeServer) void {
+        self.connections_lock.lock();
+        defer self.connections_lock.unlock();
+        for (self.connections.items) |ws| {
+            ws.close();
+        }
+    }
+
     pub fn deinit(self: *BridgeServer) void {
         if (global_bridge == self) {
             global_bridge = null;
         }
+
+        self.closeAllConnections();
 
         if (self.native) |nat| {
             nat.installHostApi(.{
@@ -177,6 +225,14 @@ pub const BridgeServer = struct {
         self.pending_async_lock.lock();
         self.pending_async.deinit();
         self.pending_async_lock.unlock();
+
+        self.queued_lock.lock();
+        for (self.queued_messages.items) |m| {
+            self.allocator.free(m.topic);
+            self.allocator.free(m.data);
+        }
+        self.queued_messages.deinit();
+        self.queued_lock.unlock();
 
         self.blobs_lock.lock();
         var it = self.blobs.valueIterator();
@@ -239,7 +295,6 @@ pub const BridgeServer = struct {
         };
 
         const json_str = try std.fmt.allocPrint(arena_alloc, "{f}", .{std.json.fmt(manifest, .{})});
-        log_mod.logger.info("Built manifest: {s}", .{json_str});
         return try self.allocator.dupe(u8, json_str);
     }
 
@@ -286,24 +341,94 @@ pub const BridgeServer = struct {
     }
 
     pub fn broadcastMessage(self: *BridgeServer, topic: []const u8, data: []const u8) void {
-        const frame_len = @sizeOf(BridgeTopicHeader) + topic.len + data.len;
+        const frame_len = 10 + topic.len + data.len;
         const frame = self.allocator.alloc(u8, frame_len) catch return;
         defer self.allocator.free(frame);
 
-        const header = BridgeTopicHeader{
-            .topic_len = @intCast(topic.len),
-        };
-        @memcpy(frame[0..@sizeOf(BridgeTopicHeader)], std.mem.asBytes(&header));
-        @memcpy(frame[@sizeOf(BridgeTopicHeader) .. @sizeOf(BridgeTopicHeader) + topic.len], topic);
+        std.mem.writeInt(u32, frame[0..4], 0, .little);
+        std.mem.writeInt(u16, frame[4..6], StatusMessage, .little);
+        std.mem.writeInt(u16, frame[6..8], 0, .little);
+        std.mem.writeInt(u16, frame[8..10], @intCast(topic.len), .little);
+        @memcpy(frame[10 .. 10 + topic.len], topic);
         if (data.len > 0) {
-            @memcpy(frame[@sizeOf(BridgeTopicHeader) + topic.len ..], data);
+            @memcpy(frame[10 + topic.len ..], data);
         }
 
         self.connections_lock.lock();
         defer self.connections_lock.unlock();
 
         for (self.connections.items) |ws| {
-            ws.send(.binary, frame) catch {};
+            ws.send(.binary, frame) catch |err| log_mod.logger.warn("broadcast ws.send failed: {any}", .{err});
+        }
+    }
+
+    pub fn enqueueMessage(self: *BridgeServer, topic: []const u8, data: []const u8) void {
+        const t = self.allocator.dupe(u8, topic) catch return;
+        errdefer self.allocator.free(t);
+        const d = self.allocator.dupe(u8, data) catch {
+            self.allocator.free(t);
+            return;
+        };
+        self.queued_lock.lock();
+        defer self.queued_lock.unlock();
+        self.queued_messages.append(.{ .topic = t, .data = d }) catch {
+            self.allocator.free(t);
+            self.allocator.free(d);
+            return;
+        };
+        log_mod.logger.debug("enqueue topic='{s}' topic_len={d} data_len={d} queue={d}", .{ t, t.len, d.len, self.queued_messages.items.len });
+        var hdr: [10]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], 0, .little);
+        std.mem.writeInt(u16, hdr[4..6], StatusMessage, .little);
+        std.mem.writeInt(u16, hdr[6..8], 0, .little);
+        std.mem.writeInt(u16, hdr[8..10], @intCast(t.len), .little);
+        log_mod.logger.debug("enqueue hdr bytes {any} topic bytes {any}", .{ hdr[0..10], t[0..@min(t.len, 12)] });
+    }
+
+    pub fn flushQueuedMessages(self: *BridgeServer) void {
+        const pending = blk: {
+            self.queued_lock.lock();
+            const n = self.queued_messages.items.len;
+            self.queued_lock.unlock();
+            if (n > 0) log_mod.logger.debug("flushQueuedMessages: {d} queued", .{n});
+            break :blk n;
+        };
+        if (pending == 0) return;
+        self.queued_lock.lock();
+        if (self.queued_messages.items.len == 0) {
+            self.queued_lock.unlock();
+            return;
+        }
+        const to_send = self.queued_messages.toOwnedSlice() catch {
+            self.queued_lock.unlock();
+            return;
+        };
+        self.queued_lock.unlock();
+        defer {
+            for (to_send) |m| {
+                self.allocator.free(m.topic);
+                self.allocator.free(m.data);
+            }
+            self.allocator.free(to_send);
+        }
+        self.connections_lock.lock();
+        defer self.connections_lock.unlock();
+        for (to_send) |m| {
+            const frame_len = 10 + m.topic.len + m.data.len;
+            const frame = self.allocator.alloc(u8, frame_len) catch continue;
+            defer self.allocator.free(frame);
+            std.mem.writeInt(u32, frame[0..4], 0, .little);
+            std.mem.writeInt(u16, frame[4..6], StatusMessage, .little);
+            std.mem.writeInt(u16, frame[6..8], 0, .little);
+            std.mem.writeInt(u16, frame[8..10], @intCast(m.topic.len), .little);
+            @memcpy(frame[10 .. 10 + m.topic.len], m.topic);
+            if (m.data.len > 0) {
+                @memcpy(frame[10 + m.topic.len ..], m.data);
+            }
+            log_mod.logger.debug("flush topic='{s}' topic_len={d} frame_hex {any}", .{ m.topic, m.topic.len, frame[0..@min(frame.len, 20)] });
+            for (self.connections.items) |ws| {
+                ws.send(.binary, frame) catch |err| log_mod.logger.warn("ws.send failed: {any}", .{err});
+            }
         }
     }
 
@@ -360,14 +485,29 @@ pub const BridgeServer = struct {
                 }
             }
             self.connections_lock.unlock();
+
+            self.pending_async_lock.lock();
+            var it = self.pending_async.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.ws == ws) {
+                    _ = self.pending_async.remove(entry.key_ptr.*);
+                }
+            }
+            self.pending_async_lock.unlock();
         }
 
         // Sweep expired blobs on each new connection
         self.sweepExpiredBlobs();
 
         while (true) {
-            const msg = (try ws.receiveMessage(self.allocator)) orelse break;
+            self.flushQueuedMessages();
+            const msg_opt = ws.receiveMessageTimeout(self.allocator, 50) catch |err| {
+                if (err == error.Timeout) continue;
+                break;
+            };
+            const msg = msg_opt orelse continue;
             defer self.allocator.free(msg.data);
+            defer self.flushQueuedMessages();
 
             if (msg.opcode != .binary or msg.data.len < @sizeOf(BridgeFrameHeader)) continue;
 
@@ -385,6 +525,15 @@ pub const BridgeServer = struct {
                     if (2 + topic_len <= payload.len) {
                         const topic = payload[2 .. 2 + topic_len];
                         const msg_data = payload[2 + topic_len ..];
+                        if (std.mem.eql(u8, topic, "_aerogel/installer/install")) {
+                            if (self.install_handler) |h| {
+                                h.callback(h.ctx);
+                            }
+                        } else if (std.mem.eql(u8, topic, "_aerogel/installer/uninstall")) {
+                            if (self.uninstall_handler) |h| {
+                                h.callback(h.ctx);
+                            }
+                        }
                         self.native_lock.lock();
                         if (self.native) |nat| {
                             _ = nat.trySendMessageToNative(topic, msg_data);
@@ -451,8 +600,9 @@ pub const BridgeServer = struct {
                 }
 
                 const out_bytes = @as([*]const u8, @ptrCast(raw_res.ptr.?))[0..raw_res.len];
-                try self.sendResult(ws, token, StatusOk, out_bytes);
+                const send_res = self.sendResult(ws, token, StatusOk, out_bytes);
                 nat.freeOutput(raw_res.ptr);
+                send_res catch break;
             }
         }
     }
@@ -489,7 +639,16 @@ pub const BridgeServer = struct {
         defer if (compressed_buf) |b| self.allocator.free(b);
 
         if (payload.len > CompressionThreshold) {
-            if (tryGzip(self.allocator, payload)) |gz| {
+            // gzip only: unlike the blob GET path (serveBlob), this WS frame has no
+            // Accept-Encoding-style negotiation, so the client has no way to advertise
+            // Zstd support before decoding — and DecompressionStream("zstd") is not
+            // available in every browser (confirmed missing in current Chromium-based
+            // builds). Sending Zstd here previously left the client's gunzip() throwing
+            // on decode with nothing to catch the rejection (see js_api.zig's
+            // _onFrame), which permanently hung the pending call's promise. gzip's
+            // DecompressionStream support is universal, so it's the only safe choice
+            // for this unnegotiated path.
+            if (compress_mod.tryCompressGzip(self.allocator, payload)) |gz| {
                 if (gz.len < payload.len) {
                     flags |= FlagCompressed;
                     compressed_buf = gz;
@@ -543,10 +702,10 @@ pub const BridgeServer = struct {
             &[_]u8{};
 
         const is_gzip_accepted = std.mem.indexOf(u8, headers, "gzip") != null;
-        const is_compressible = isCompressibleMime(handle.mime) and handle.len > CompressionThreshold;
+        const is_compressible = compress_mod.isCompressibleMime(handle.mime) and handle.len > CompressionThreshold;
 
         if (is_compressible and is_gzip_accepted) {
-            if (tryGzip(self.allocator, data)) |gz| {
+            if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
                 defer self.allocator.free(gz);
                 var res_hdr: [512]u8 = undefined;
                 const hdr = try std.fmt.bufPrint(&res_hdr,
@@ -575,29 +734,3 @@ pub const BridgeServer = struct {
         try sock.writeAll(io, data);
     }
 };
-
-fn tryGzip(allocator: std.mem.Allocator, input: []const u8) ?[]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-
-    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var comp = std.compress.flate.Compress.init(
-        &out.writer,
-        &window_buf,
-        .gzip,
-        .default,
-    ) catch return null;
-
-    comp.writer.writeAll(input) catch return null;
-    comp.finish() catch return null;
-
-    return out.toOwnedSlice() catch null;
-}
-
-fn isCompressibleMime(mime: []const u8) bool {
-    return std.mem.startsWith(u8, mime, "text/") or
-        std.mem.indexOf(u8, mime, "json") != null or
-        std.mem.indexOf(u8, mime, "javascript") != null or
-        std.mem.indexOf(u8, mime, "svg") != null or
-        std.mem.indexOf(u8, mime, "xml") != null;
-}

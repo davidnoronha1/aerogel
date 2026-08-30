@@ -58,27 +58,45 @@ const ShimTemplate =
     \\  }},
     \\
     \\  async _onFrame(frame) {{
-    \\    const v0 = new DataView(frame, 0, 8);
+    \\    if (frame.byteLength < 8) return;
+    \\    const v0 = new DataView(frame);
+    \\    const token = v0.getUint32(0, true);
     \\    const status = v0.getUint16(4, true);
     \\    const flags = v0.getUint16(6, true);
     \\
     \\    if (flags & 0x1) {{
-    \\      const inflated = await AEROGEL.gunzip(new Uint8Array(frame, 8));
-    \\      const rebuilt = new Uint8Array(8 + inflated.length);
-    \\      rebuilt.set(new Uint8Array(frame, 0, 8), 0);
-    \\      rebuilt.set(inflated, 8);
-    \\      frame = rebuilt.buffer;
+    \\      try {{
+    \\        const inflated = await AEROGEL.gunzip(new Uint8Array(frame, 8));
+    \\        const rebuilt = new Uint8Array(8 + inflated.length);
+    \\        rebuilt.set(new Uint8Array(frame, 0, 8), 0);
+    \\        rebuilt.set(inflated, 8);
+    \\        frame = rebuilt.buffer;
+    \\      }} catch (e) {{
+    \\        // Never leave a call's promise pending forever on a bad decode —
+    \\        // reject it so the failure is visible instead of hanging the UI.
+    \\        const p = this._pending.get(token);
+    \\        if (p) {{
+    \\          this._pending.delete(token);
+    \\          p.reject(new Error("[🦆] failed to decompress response: " + e.message));
+    \\        }}
+    \\        return;
+    \\      }}
     \\    }}
     \\
-    \\    const v = new DataView(frame, 0, 8);
-    \\    const token = v.getUint32(0, true);
+    \\    const v = new DataView(frame);
     \\
     \\    if (status === 5) {{
+    \\      if (frame.byteLength < 10) return;
     \\      const topicLen = v.getUint16(8, true);
+    \\      if (10 + topicLen > frame.byteLength) return;
     \\      const topic = new TextDecoder().decode(new Uint8Array(frame, 10, topicLen));
     \\      const data = new Uint8Array(frame, 10 + topicLen);
+    \\      const txt = new TextDecoder().decode(data);
+    \\      console.log("[🦆] pipeline_log", topic, txt.slice(0,300));
     \\      const handlers = this._messageHandlers.get(topic);
-    \\      if (handlers) for (const cb of handlers) cb(data);
+    \\      console.log("[🦆] handlers", topic, handlers ? handlers.size : 0);
+    \\      if (handlers) for (const cb of handlers) {{ try {{ cb(data); }} catch(e){{ console.error(e); }} }}
+    \\      else console.warn("[🦆] no handler for", topic);
     \\      return;
     \\    }}
     \\
@@ -159,6 +177,27 @@ const ShimTemplate =
     \\    set.add(cb);
     \\    return () => set.delete(cb);
     \\  }},
+    \\
+    \\  installer: {{
+    \\    async install() {{
+    \\      await window["🦆"].send("_aerogel/installer/install", new Uint8Array(0));
+    \\      return {{ success: true }};
+    \\    }},
+    \\    async uninstall() {{
+    \\      await window["🦆"].send("_aerogel/installer/uninstall", new Uint8Array(0));
+    \\      return {{ success: true }};
+    \\    }}
+    \\  }},
+    \\  pwa: {{
+    \\    async install() {{
+    \\      await window["🦆"].send("_aerogel/installer/install", new Uint8Array(0));
+    \\      return {{ success: true }};
+    \\    }},
+    \\    async uninstall() {{
+    \\      await window["🦆"].send("_aerogel/installer/uninstall", new Uint8Array(0));
+    \\      return {{ success: true }};
+    \\    }}
+    \\  }}
     \\}};
     \\
     \\window["🦆"].ready = window["🦆"]._connect();

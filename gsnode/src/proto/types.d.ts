@@ -1,3 +1,13 @@
+export interface Igs_info {
+  version?: string | null;
+}
+
+export declare class gs_info implements Igs_info {
+  constructor(properties?: Igs_info);
+  version: string;
+  static decode(reader: Uint8Array, length?: number): gs_info;
+}
+
 export interface Igs_capability {
   name?: string | null;
   features?: string | null;

@@ -118,6 +118,32 @@ pub const Listener = struct {
         };
     }
 
+    /// Tries to bind to preferred_port. If preferred_port > 0 and already in use,
+    /// tries subsequent ports (preferred_port + 1 ... preferred_port + 50) and then ephemeral port 0.
+    pub fn bindAndListenWithFallback(io: Io, preferred_port: u16) !Listener {
+        if (preferred_port == 0) {
+            return bindAndListen(io, 0);
+        }
+
+        if (bindAndListen(io, preferred_port)) |l| {
+            return l;
+        } else |err| switch (err) {
+            error.AddressInUse,
+            error.AccessDenied,
+            => {
+                var p: u32 = @as(u32, preferred_port) + 1;
+                const max_port: u32 = @min(65535, @as(u32, preferred_port) + 50);
+                while (p <= max_port) : (p += 1) {
+                    if (bindAndListen(io, @intCast(p))) |l| {
+                        return l;
+                    } else |_| {}
+                }
+                return bindAndListen(io, 0);
+            },
+            else => return err,
+        }
+    }
+
     pub fn accept(self: *Listener, io: Io) !Socket {
         const stream = try self.server.accept(io);
         return Socket{

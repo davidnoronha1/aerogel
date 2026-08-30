@@ -1,14 +1,10 @@
 all: build
 
 setup:
-	cd native && meson setup builddir
+	# No setup needed with Zig
 
 build-proto-js:
 	bunx protobufjs-cli --target static-module --wrap es6 -o ./src/proto/types.js ./app.proto
-	# .d.ts, not .ts: tsconfig.app.json's erasableSyntaxOnly rejects the
-	# require-style import assignment pbts emits when this is type-checked
-	# as ordinary source; as a declaration file it's exempt. (Note: '$$' below
-	# is Make's escape for a literal '$' inside a recipe line.)
 	bunx pbts -o ./src/proto/types.d.ts ./src/proto/types.js
 	bunx protobufjs-cli --target json -o ./native/schemas.json ./app.proto
 
@@ -20,21 +16,26 @@ build-proto:
 	$(MAKE) build-proto-c
 
 build-native:
-	meson compile -C native/builddir
-	cp native/builddir/libnative.so ./native/libnative.so
+	cd native && zig build -Doptimize=ReleaseSmall
 
-run:
+run: build-native
 	$(MAKE) -C .. build
 	../zig-out/bin/aerogel \
 		--config ./aerogel.cfg.json
 
-run-macos:
+run-firefox: build-native
+	$(MAKE) -C .. build
+	../zig-out/bin/aerogel \
+		--config ./aerogel.cfg.json \
+		--variant firefox
+
+run-macos: build-native
 	$(MAKE) -C .. build
 	../zig-out/bin/aerogel \
 		--config ./aerogel.cfg.json \
 		--variant macos
 
-run-windows:
+run-windows: build-native
 	$(MAKE) -C .. build
 	../zig-out/bin/aerogel \
 		--config ./aerogel.cfg.json \
@@ -52,7 +53,8 @@ run-dist: build-native build-frontend
 		--variant dist
 
 run-native: build-native
-	./native/builddir/native
+	cd native && zig build dbg
+	./native/native-dbg
 
 build-frontend:
 	bun run build
@@ -61,7 +63,7 @@ build-host:
 	$(MAKE) -C .. build-prod
 
 # A single self-extracting file: the aerogel host binary with diskspace's native lib and
-# built frontend (zstd-compressed solid tar archive) appended.
+# built frontend (gzip-compressed solid tar archive) appended.
 # Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
 package: build-native build-frontend build-host
 	$(MAKE) -C .. build
@@ -93,4 +95,3 @@ run-package: package
 	./diskspace-package
 
 build: build-native
-

@@ -6,8 +6,11 @@ import { isHiddenName } from "./lib/entries";
 import EntryView from "./components/EntryView";
 import Treemap from "./components/Treemap";
 import Breadcrumb, { type BreadcrumbEntry } from "./components/Breadcrumb";
-import Toolbar from "./components/Toolbar";
 import ScanStatusBar from "./components/ScanStatusBar";
+import SearchBar from "./components/SearchBar";
+import Sidebar from "./components/Sidebar";
+import ColorSchemeSelector from "./components/ColorSchemeSelector";
+import type { ColorSchemeId } from "./lib/colorSchemes";
 
 function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, "");
@@ -23,26 +26,46 @@ export default function App() {
   const [currentNodeId, setCurrentNodeId] = useState(0);
   const [currentChildren, setCurrentChildren] = useState<TreeNodeChild[]>([]);
   const [treeError, setTreeError] = useState<string | null>(null);
-  const [hovered, setHovered] = useState<TreeNodeChild | null>(null);
-  // Off by default: on a home directory the dot-folders (.cache, .local, .mozilla)
-  // are frequently most of the usage, so hiding them by default would make a
-  // disk-usage tool quietly lie about where the space went.
   const [hideHidden, setHideHidden] = useState(false);
+  const [zoomTargetNodeId, setZoomTargetNodeId] = useState<number | null>(null);
+  const [showSidebar, setShowSidebar] = useState(true);
+  const [colorScheme, setColorScheme] = useState<ColorSchemeId>(() => {
+    try {
+      const saved = localStorage.getItem("aerogel:diskspace:colorscheme");
+      if (
+        saved === "monochrome" ||
+        saved === "category" ||
+        saved === "ocean" ||
+        saved === "sunset" ||
+        saved === "neon" ||
+        saved === "forest"
+      ) {
+        return saved;
+      }
+    } catch (_) {}
+    return "monochrome";
+  });
+
+  const handleColorSchemeChange = useCallback((newScheme: ColorSchemeId) => {
+    setColorScheme(newScheme);
+    try {
+      localStorage.setItem("aerogel:diskspace:colorscheme", newScheme);
+    } catch (_) {}
+  }, []);
 
   const handleScanRequested = useCallback(
     (path: string) => {
-      begin(path); // fire-and-forget; failure surfaces later via scanError
+      begin(path);
       setRootPath(path);
       setTrail([{ nodeId: 0, name: basename(path) || path }]);
       setCurrentNodeId(0);
       setCurrentChildren([]);
       setTreeError(null);
+      setZoomTargetNodeId(null);
     },
     [begin],
   );
 
-  // Refetch the currently-visible node's children on useScan's refresh timer
-  // (refreshTick, bounded to the active-scan window) or the user navigates the treemap.
   useEffect(() => {
     if (rootPath === null) return;
     let cancelled = false;
@@ -50,9 +73,6 @@ export default function App() {
       if (cancelled) return;
       if (!res.ok) {
         setTreeError(res.error || "Failed to load folder contents");
-        // Drop the stale tiles too. Leaving the previous folder's rects on screen
-        // made them still clickable, so each further click drilled into a node id
-        // from a different subtree and pushed another bogus breadcrumb entry.
         setCurrentChildren([]);
         return;
       }
@@ -64,9 +84,6 @@ export default function App() {
     };
   }, [rootPath, currentNodeId, refreshTick]);
 
-  // Confirm the folder actually loads before committing to it. Updating the trail
-  // first meant a failed drill still pushed a breadcrumb entry, so the crumbs
-  // drifted away from what was on screen and "back" landed somewhere unrelated.
   const handleDrillDown = useCallback(async (nodeId: number, name: string) => {
     const res = await getTreeNode(nodeId);
     if (!res.ok) {
@@ -77,6 +94,7 @@ export default function App() {
     setCurrentNodeId(nodeId);
     setCurrentChildren(res.children);
     setTrail((t) => [...t, { nodeId, name }]);
+    setZoomTargetNodeId(null);
   }, []);
 
   const handleBreadcrumbJump = useCallback(
@@ -86,26 +104,27 @@ export default function App() {
         setCurrentNodeId(next[next.length - 1].nodeId);
         return next;
       });
+      setZoomTargetNodeId(null);
     },
     [],
   );
-
-  const handleTrashed = useCallback((nodeId: number) => {
-    // The native scan tree is immutable for the rest of the session (v1 doesn't
-    // re-scan) — reflect the deletion by dropping it from the current view locally.
-    setCurrentChildren((children) => children.filter((c) => c.nodeId !== nodeId));
-  }, []);
 
   const handleNewScan = useCallback(() => {
     setRootPath(null);
     setTrail([]);
     setCurrentNodeId(0);
     setCurrentChildren([]);
+    setZoomTargetNodeId(null);
   }, []);
 
-  const visibleCount = hideHidden
-    ? currentChildren.filter((c) => c.isAggregate || !isHiddenName(c.name)).length
-    : currentChildren.length;
+  const handleZoomToChild = useCallback((child: TreeNodeChild) => {
+    setZoomTargetNodeId(child.nodeId);
+  }, []);
+
+  const visibleCount = currentChildren.filter((c) => {
+    if (hideHidden && !c.isAggregate && isHiddenName(c.name)) return false;
+    return true;
+  }).length;
 
   if (rootPath === null) {
     return (
@@ -118,43 +137,93 @@ export default function App() {
   return (
     <div className="app-container">
       <div className="toolbar">
-        <Breadcrumb trail={trail} onJump={handleBreadcrumbJump} />
-        <Toolbar hovered={hovered} onTrashed={handleTrashed} />
-        <label className="toolbar__toggle" title="Hide dot-prefixed files and folders at every level">
-          <input
-            type="checkbox"
-            checked={hideHidden}
-            onChange={(e) => setHideHidden(e.target.checked)}
-          />
-          Hide hidden
-        </label>
-        <button className="toolbar__new-scan" onClick={handleNewScan}>
-          New Scan
-        </button>
+        <div className="toolbar__left">
+          <button
+            className={`toolbar__sidebar-btn ${showSidebar ? "toolbar__sidebar-btn--active" : ""}`}
+            onClick={() => setShowSidebar((s) => !s)}
+            title={showSidebar ? "Hide file tree sidebar" : "Show file tree sidebar"}
+            aria-label="Toggle file tree sidebar"
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" className="toolbar__sidebar-icon">
+              <path d="M1.5 2.5A1 1 0 0 1 2.5 1.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11zm5 0v11h7a.5.5 0 0 0 .5-.5v-10a.5.5 0 0 0-.5-.5h-7zm-1 0h-3a.5.5 0 0 0-.5.5v10a.5.5 0 0 0 .5.5h3v-11z" />
+            </svg>
+            <span>Tree</span>
+          </button>
+          <Breadcrumb trail={trail} onJump={handleBreadcrumbJump} />
+        </div>
+
+        <div className="toolbar__right">
+          <SearchBar children={currentChildren} onZoomToChild={handleZoomToChild} />
+          <ColorSchemeSelector value={colorScheme} onChange={handleColorSchemeChange} />
+          <label className="toolbar__toggle" title="Hide dot-prefixed files and folders at every level">
+            <input
+              type="checkbox"
+              checked={hideHidden}
+              onChange={(e) => setHideHidden(e.target.checked)}
+            />
+            <span>Hide hidden</span>
+          </label>
+          <button className="toolbar__new-scan" onClick={handleNewScan}>
+            New Scan
+          </button>
+        </div>
       </div>
 
-      {scanning && <ScanStatusBar />}
+      {scanning && (
+        <ScanStatusBar
+          path={rootPath}
+          itemsCount={currentChildren.length}
+          totalSize={currentChildren.reduce((sum, c) => sum + (c.size || 0), 0)}
+        />
+      )}
       {scanError && <div className="app-error">{scanError}</div>}
       {treeError && <div className="app-error">{treeError}</div>}
 
-      <div className="app-treemap-column">
-        <Treemap
-          // Remounting on navigation resets zoom/pan and the per-folder caches,
-          // which is both simpler and safer than reaching in to reset them.
-          key={currentNodeId}
-          nodeChildren={currentChildren}
-          rootNodeId={currentNodeId}
-          hideHidden={hideHidden}
-          onDrillDown={handleDrillDown}
-          onHoverChange={setHovered}
-        />
-      </div>
+      <div className="app-main-layout">
+        {showSidebar && (
+          <Sidebar
+            rootPath={rootPath}
+            currentNodeId={currentNodeId}
+            trail={trail}
+            refreshTick={refreshTick}
+            hideHidden={hideHidden}
+            onSelectFolder={(nodeId, newTrail) => {
+              setCurrentNodeId(nodeId);
+              setTrail(newTrail);
+              setZoomTargetNodeId(null);
+            }}
+            onSelectFile={(child, parentTrail) => {
+              if (parentTrail.length > 0) {
+                const parentNode = parentTrail[parentTrail.length - 1];
+                setCurrentNodeId(parentNode.nodeId);
+                setTrail(parentTrail);
+              }
+              setZoomTargetNodeId(child.nodeId);
+            }}
+            onClose={() => setShowSidebar(false)}
+          />
+        )}
 
-      {!scanning && visibleCount === 0 && !treeError && (
-        <div className="app-empty-state">
-          {currentChildren.length === 0 ? "This folder has no files." : "Everything here is hidden."}
+        <div className="app-treemap-column">
+          <Treemap
+            key={currentNodeId}
+            nodeChildren={currentChildren}
+            rootNodeId={currentNodeId}
+            hideHidden={hideHidden}
+            colorScheme={colorScheme}
+            refreshTick={refreshTick}
+            scanning={scanning}
+            zoomTargetNodeId={zoomTargetNodeId}
+            onDrillDown={handleDrillDown}
+          />
+
+          {!scanning && visibleCount === 0 && !treeError && (
+            <div className="app-empty-state">
+              {currentChildren.length === 0 ? "This folder has no files." : "Everything here is filtered out."}
+            </div>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

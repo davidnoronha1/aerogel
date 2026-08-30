@@ -138,7 +138,6 @@ pub const NativeCapability = struct {
             const outTy = if (def.outputType) |t| std.mem.span(t) else "";
             const func_ptr = def.funcPtr orelse break;
             const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(func_ptr);
-            log_mod.logger.info("Loaded native function: '{s}' (id: {d}, in: '{s}', out: '{s}')", .{ name, self.functions.items.len, inTy, outTy });
             try self.functions.append(.{
                 .name = name,
                 .inputType = inTy,

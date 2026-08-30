@@ -1,4 +1,4 @@
 build:
-	meson compile -C builddir
+	zig build
 
 .PHONY: build
