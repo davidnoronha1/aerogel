@@ -9,8 +9,9 @@
 <p align="center">
   <a href="#core-principles">Core Principles</a> •
   <a href="#architecture">Architecture</a> •
-  <a href="#c-api-and-memory-arena-design">C API &amp; Arena Design</a> •
-  <a href="#example-microapps">Example Microapps</a> •
+  <a href="#documentation">Documentation</a> •
+  <a href="#c-api-and-memory-arena-design">C API &amp; Arena</a> •
+  <a href="#example-microapps">Microapps</a> •
   <a href="#building-and-usage">Quickstart</a>
 </p>
 
@@ -189,6 +190,16 @@ const node = await getTreeNode(101);
 console.log(node.ok);                 // true
 console.log(node.children[0].name);   // "src"
 ```
+
+---
+
+## Documentation
+
+Comprehensive guides and specifications:
+
+- **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
+- **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, `FIELDS` macro expansions, wire types, and export dispatchers.
+- **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
 
 ---
 
