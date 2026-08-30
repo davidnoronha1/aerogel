@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 230" width="100%" height="100%">
+  <defs>
+    <linearGradient id="aerogel-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00E5FF" />
+      <stop offset="45%" stop-color="#38EF7D" />
+      <stop offset="75%" stop-color="#11998E" />
+      <stop offset="100%" stop-color="#FF7F50" />
+    </linearGradient>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0f19" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+    <filter id="glow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#00E5FF" flood-opacity="0.3" />
+    </filter>
+  </defs>
+
+  <rect width="100%" height="100%" rx="14" fill="url(#bg-grad)" stroke="#1f2937" stroke-width="1.5" />
+
+  <g font-family="'JetBrains Mono', 'Fira Code', 'Courier New', monospace" font-weight="700" font-size="20" fill="url(#aerogel-grad)" filter="url(#glow)">
+    <text x="50%" y="58" text-anchor="middle" xml:space="preserve">    ___    ______ ____   ____   ______ ______ __   </text>
+    <text x="50%" y="82" text-anchor="middle" xml:space="preserve">   /   |  / ____// __ \ / __ \ / ____// ____// /   </text>
+    <text x="50%" y="106" text-anchor="middle" xml:space="preserve">  / /| | / __/  / /_/ // / / // / __ / __/  / /    </text>
+    <text x="50%" y="130" text-anchor="middle" xml:space="preserve"> / ___ |/ /___ / _, _// /_/ // /_/ // /___ / /___  </text>
+    <text x="50%" y="154" text-anchor="middle" xml:space="preserve">/_/  |_/_____//_/ |_| \____/ \____//_____//_____/  </text>
+  </g>
+
+  <text x="50%" y="196" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" fill="#9ca3af" letter-spacing="2">
+    MICROAPP HOST &amp; PACKAGER • BUILT WITH ZIG
+  </text>
+</svg>

@@ -1,14 +1,19 @@
-# Aerogel
+<p align="center">
+  <img src="assets/aerogel-banner.svg" alt="Aerogel" width="700" />
+</p>
 
-```text
-    ___    ______ ____   ____   ______ ______ __   
-   /   |  / ____// __ \ / __ \ / ____// ____// /   
-  / /| | / __/  / /_/ // / / // / __ / __/  / /    
- / ___ |/ /___ / _, _// /_/ // /_/ // /___ / /___  
-/_/  |_/_____//_/ |_| \____/ \____//_____//_____/  
+<p align="center">
+  <b>Ultra-lightweight microapp framework &amp; single-binary packager written in Zig.</b>
+</p>
 
-  Microapp Host & Packager • Built with Zig
-```
+<p align="center">
+  <a href="#core-principles">Core Principles</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#spotlight-microapp-diskspace">DiskSpace Demo</a> •
+  <a href="#building--usage">Quickstart</a>
+</p>
+
+---
 
 **Aerogel** is an ultra-lightweight microapp framework and self-extracting packager written in [Zig](https://ziglang.org/). It lets you build desktop applications using standard web technologies (React, Vite, HTML/CSS/JS) backed by fast native C/Zig code—packaged into a **single standalone executable under 500 KB** with zero Electron bloat.
 
