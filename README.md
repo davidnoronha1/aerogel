@@ -3,164 +3,239 @@
 </p>
 
 <p align="center">
-  <b>Ultra-lightweight microapp framework &amp; single-binary packager written in Zig.</b>
+  <b>Ultra-lightweight microapp framework and single-binary packager written in Zig.</b>
 </p>
 
 <p align="center">
   <a href="#core-principles">Core Principles</a> •
   <a href="#architecture">Architecture</a> •
-  <a href="#spotlight-microapp-diskspace">DiskSpace Demo</a> •
-  <a href="#building--usage">Quickstart</a>
+  <a href="#c-api-and-memory-arena-design">C API &amp; Arena Design</a> •
+  <a href="#example-microapps">Example Microapps</a> •
+  <a href="#building-and-usage">Quickstart</a>
 </p>
 
 ---
 
-**Aerogel** is an ultra-lightweight microapp framework and self-extracting packager written in [Zig](https://ziglang.org/). It lets you build desktop applications using standard web technologies (React, Vite, HTML/CSS/JS) backed by fast native C/Zig code—packaged into a **single standalone executable under 500 KB** with zero Electron bloat.
+**Aerogel** is an ultra-lightweight microapp framework and self-extracting packager written in [Zig](https://ziglang.org/). It enables building desktop applications using modern web technologies (React, Vite, HTML/CSS/JS) backed by native C and Zig libraries, compiled and packaged into a **single standalone executable under 500 KB** without Electron.
 
 ---
 
 ## Core Principles
 
-* **⚡ Ultra-Compact Footprint**: Complete standalone microapps package into **~500 KB total binary size** (including Web UI, native `.so`/`.dll` libraries, embedded config, and compressed runtime).
-* **🚀 Zero-Copy Native Bridge**: Binary RPC protocol with memory arena allocators (`aerogel.h`) for instant communication between TypeScript and native C/Zig.
-* **🌐 Native Browser Integration**: Connects directly to system browsers via Chrome DevTools Protocol (CDP) with isolated user data profiles.
-* **📦 Solid Single-Binary Packaging**: Combines frontend assets, native code, and runtime into a self-extracting executable using solid Gzip Level 9 + UPX compression.
-* **🔌 Dynamic Runtime Linking**: Binds to OS-level system libraries (like `libarchive`) via `dlopen`/`LoadLibrary` at runtime—adding zero binary overhead.
+- **Compact Binary Footprint**: Complete standalone microapps package into approximately 500 KB total binary size, including the compressed Web UI bundle, native dynamic libraries, configuration, and host runtime.
+- **Zero-Codegen Binary Protocol**: Flat memory arena buffers and offset-based references (`aerogel.h`) eliminate serialization boilerplate and codegen build steps between TypeScript and native C/Zig.
+- **Native Browser Engine Integration**: Attaches directly to installed system browsers via Chrome DevTools Protocol (CDP) or WebDriver BiDi with isolated user data profiles and custom window frames.
+- **Solid Single-Binary Packaging**: Combines frontend distribution assets, native binaries, and the host executable into a single self-extracting archive using solid Gzip Level 9 and optional UPX compression.
+- **Granular Security and Sandboxing**: Linux Landlock LSM sandbox restricts filesystem, network, and subprocess access per thread, combined with strict origin validation and Content-Security-Policy (CSP) headers.
+- **Dynamic Runtime Linking**: Resolves system libraries (such as `libarchive` or `libgstreamer-1.0`) at runtime via `dlopen`/`LoadLibrary` without static bloat.
 
 ---
 
 ## Architecture
 
-```
-┌──────────────────────────────────────────────────────────┐
-│              Single Standalone Binary                    │
-│   (e.g., ./diskspace-package • ~500 KB)                  │
-├──────────────────────────┬───────────────────────────────┤
-│    Aerogel Zig Host      │      Embedded Payload         │
-│  - Embedded HTTP Server  │  - Web UI (HTML/CSS/JS)       │
-│  - WebSocket Bridge      │  - Native Library (.so / .dll)│
-│  - CDP Browser Launcher  │  - Config (aerogel.cfg.json)  │
-└────────────┬─────────────┴───────────────┬───────────────┘
-             │ WebSocket                   │ dlopen()
-             ▼                             ▼
-   ┌───────────────────┐         ┌───────────────────┐
-   │    Web UI View    │ ◄═════► │  Native C/Zig Lib │
-   │ (React / Canvas)  │  Binary │ (Filesystem / JIT │
-   │                   │   RPC   │  Archive Engine)  │
-   └───────────────────┘         └───────────────────┘
+Aerogel separates application execution into two high-performance planes: an embedded streaming HTTP server for web assets and a binary WebSocket dataplane for zero-copy native function dispatch.
+
+### 1. Network & Dataplane Architecture
+
+```mermaid
+flowchart TD
+    subgraph Client ["Browser Process (Chrome / Firefox)"]
+        HTML[DOM / Web Application]
+        BridgeJS["aerogel.js (Private Closure)"]
+        MetaTag["<meta name='aerogel-bridge-token'> (Purged in <head>)"]
+    end
+
+    subgraph Host ["Aerogel Host Runtime (Zig)"]
+        HTTP[Streaming HTTP File Server]
+        WSServer[WebSocket Dataplane :PORT/_aerogel/ws]
+        OriginGuard[Strict Origin & Token Validator]
+        BridgeEngine[Bridge Server & Dispatcher]
+        Sandbox[Linux Landlock LSM Sandbox]
+    end
+
+    subgraph Native ["Native Dynamic Library (.so / .dll)"]
+        WorkerThread[Sandboxed Native Worker Thread]
+        SyncFuncs[Direct C ABI Functions]
+        AsyncFuncs[Async Workers & Thread Pools]
+    end
+
+    HTML -->|HTTP GET /| HTTP
+    HTTP -->|Injects Token + aerogel.js| MetaTag
+    MetaTag -->|Extracts Token & Deletes Node| BridgeJS
+
+    BridgeJS <-->|WebSocket Upgrade + Origin Header| OriginGuard
+    OriginGuard -->|Verified Connection| WSServer
+    WSServer <-->|Binary Frames [Token|FnID|Flags|Payload]| BridgeEngine
+    BridgeEngine -->|Enforces Permissions| Sandbox
+    Sandbox --> WorkerThread
+    WorkerThread --> SyncFuncs
+    WorkerThread --> AsyncFuncs
 ```
 
-1. **Host Execution**: The single binary extracts payload files in memory/file-descriptors and starts an ephemeral local file server on a dynamic port.
-2. **Browser Attachment**: Launches an isolated browser window via CDP with app-specific window bounds and user data directory.
-3. **Binary RPC Bridge**: The frontend calls native C/Zig functions over typed binary frames (`aerogel_export.h`) with zero JSON serialization overhead.
+### 2. Binary Framing & Frame Lifecycle
+
+Aerogel avoids JSON-RPC overhead over the WebSocket connection by using an 8-byte fixed binary header followed by contiguous payload buffers:
+
+```
+┌─────────────────┬──────────────────┬─────────────────┬──────────────────────────────────────┐
+│  Token (4 bytes)│ Function ID /    │  Flags (2 bytes)│           Payload Buffer             │
+│   uint32_le     │ Status (2 bytes) │    uint16_le    │       (Flat Message Arena)           │
+└─────────────────┴──────────────────┴─────────────────┴──────────────────────────────────────┘
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Browser JS Runtime
+    participant Host as Aerogel Host (Zig)
+    participant Nat as Native C/Zig Library
+
+    Note over UI,Host: WebSocket Upgrade Handshake
+    UI->>Host: Connect ws://localhost:PORT/_aerogel/ws (Origin verified)
+    UI->>Host: Send secret handshake token
+    Host->>UI: Emit JSON Function & Message Schema Manifest
+    UI->>UI: JIT-compile accessors directly over ArrayBuffer
+
+    Note over UI,Nat: Function Invocation
+    UI->>Host: Binary Frame (Token=1, FnID=4, Flags=0, Payload=ArenaBuffer)
+    Host->>Host: Check permissions.isFunctionAllowed()
+    Host->>Nat: callRaw("scan_start", input_bytes, &out_ptr, &out_len)
+    Nat->>Nat: Execute in flat arena (bump allocations)
+    Nat-->>Host: Return out_ptr and out_len
+    Host->>UI: Binary Frame (Token=1, Status=0 [OK], Flags=0, Payload=out_bytes)
+    Host->>Nat: __aerogel_free_ptr(out_ptr) [Single Free]
+    UI->>UI: Read output properties with zero decode pass
+```
 
 ---
 
-## Spotlight Microapp: DiskSpace
+## C API & Memory Arena Design
 
-**DiskSpace** is a high-performance disk space visualizer and in-memory archive explorer built on Aerogel.
+### Why Does the C API Look the Way It Does?
 
-* **60 FPS Squarified Treemap**: Deep zoom up to 20,000x, interactive area compression (`size^0.7`), and progressive tile rendering.
-* **📦 In-Memory Archive Exploration**: Inspects `.tar.zst`, `.tar.gz`, `.zip`, `.rar`, `.7z`, `.iso`, `.tar.bz2`, `.tar.xz`, `.cpio`, and `.deb` archives in RAM **without extracting any files to disk**.
-* **💥 On-Demand Aggregate Explosion**: Grouped `"N smaller items"` tiles explode into their full individual contents as you zoom in.
-* **📂 Single-File On-Demand Extraction**: Double-clicking any file inside an archive extracts only that single file to a temporary preview path and opens it in your default system application (`xdg-open` / OS viewer).
-* **🔍 Instant Search & Navigation**: `⌘F` / `Ctrl+F` quick search, keyboard selection, and interactive breadcrumbs.
-* **🎨 Color Schemes**: Easily switch between Monochrome, Pastel, Emerald, Sunset, Midnight, and Category palettes.
+Traditional foreign function interfaces (FFI) and RPC libraries suffer from several critical performance and safety drawbacks:
+1. **Per-Field Allocation Overhead**: Dynamically allocating individual strings or sub-objects with `malloc`/`free` leads to heap fragmentation and high allocator contention.
+2. **Complex Ownership & Memory Leaks**: When an error occurs midway through nested struct allocation across language boundaries, unwinding and freeing partially constructed structures is error-prone.
+3. **Pointer Representation Mismatches**: Pointer widths vary (32-bit vs 64-bit), and JavaScript cannot directly read or write host raw pointers.
+4. **Intermediate Serialization Costs**: Protobuf or JSON libraries require serializing into wire format on one side and deserializing into objects on the other, creating duplicate memory allocations and CPU overhead.
+
+### Aerogel Flat-Arena Model
+
+Aerogel solves these challenges by storing entire messages inside a **single contiguous memory buffer**:
+- **Offset-Based References**: Strings (`aerogel_str`), byte slices (`aerogel_bytes`), and arrays (`aerogel_array`) are represented as `{ uint32_t off; uint32_t len; }` offsets relative to the start of the message buffer—never raw memory pointers.
+- **Double-Expansion `FIELDS` Macro**: A single schema macro in `schema.h` defines both the standard C `struct` layout and automatically extracts byte offsets using the C compiler's `offsetof()`. The C compiler remains the sole authority on layout and struct padding.
+- **Zero-Decode Frontend Access**: When the browser receives the message buffer, JavaScript views are instantiated directly over `ArrayBuffer` and `DataView`. Reading a string or array computes `buffer.slice(off, off + len)` on access with zero upfront deserialization.
+- **Single-Reset Cleanup**: When the function finishes, the entire response buffer is reclaimed in a single free (`__aerogel_free_ptr`), guaranteeing zero memory leaks.
+
+### Schema Definition (`schema.h`)
+
+```c
+#ifndef SCHEMA_H
+#define SCHEMA_H
+
+#define FIELDS_node_request(F, M, A, AS) \
+    F(u32, node_id)
+
+#define FIELDS_node_child(F, M, A, AS) \
+    F(u32,  node_id) \
+    F(str,  name) \
+    F(u64,  size) \
+    F(bool, is_dir)
+
+#define FIELDS_node_response(F, M, A, AS) \
+    F(bool, ok) \
+    F(str,  error) \
+    A(node_child, children)
+
+#endif
+```
+
+### Native Implementation (`native/src/api.c`)
+
+```c
+#include "aerogel.h"
+#include "schema.h"
+#include "exported.h"
+
+void get_tree_node(aerogel_arena *a, const node_request *in, node_response *out) {
+    out->ok = true;
+    out->error = ag_str(a, "");
+
+    // Allocate an array of children in the flat arena
+    node_child *items = ag_array_alloc(a, node_child, &out->children, 2);
+    items[0].node_id = 101;
+    items[0].name = ag_str(a, "src");
+    items[0].size = 4096;
+    items[0].is_dir = true;
+
+    items[1].node_id = 102;
+    items[1].name = ag_str(a, "README.md");
+    items[1].size = 1200;
+    items[1].is_dir = false;
+}
+
+AEROGEL_BEGIN_EXPORT
+AEROGEL_EXPORT(get_tree_node, node_request, node_response)
+AEROGEL_END_EXPORT
+```
+
+### Client TypeScript Usage
+
+```typescript
+import { scanDirectory, getTreeNode } from "./services/diskscan";
+
+// Typed call resolving to zero-copy ArrayBuffer property accessors
+const node = await getTreeNode(101);
+console.log(node.ok);                 // true
+console.log(node.children[0].name);   // "src"
+```
+
+---
+
+## Example Microapps
+
+| Project | Description | Documentation |
+|---|---|---|
+| **DiskSpace** | High-performance disk usage visualizer with 60 FPS Canvas treemap and in-memory archive inspection. | [diskspace/README.md](diskspace/README.md) |
+| **GSNode** | Node-based GStreamer pipeline designer, registry inspector, and real-time log streamer. | [gsnode/README.md](gsnode/README.md) |
+| **Demo App** | Minimal microapp demonstrating binary message packing, unpacking, and native greetings. | [demo/](demo/) |
+| **Install Demo** | Example illustrating progressive web app (PWA) installation and desktop shortcut integration. | [install_demo/](install_demo/) |
 
 ---
 
 ## Prerequisites
 
-* **[Zig](https://ziglang.org/)**: `0.17.0-dev` (or latest master)
-* **[Bun](https://bun.sh/)** or **Node.js / npm**: For building frontend assets
-* **[UPX](https://github.com/upx/upx)** *(optional)*: For host runtime compression
-* **[libarchive](https://www.libarchive.org/)** *(optional)*: Pre-installed on Linux (`libarchive.so.13`), macOS (`/usr/lib/libarchive.dylib`), and Windows (`archive.dll`) for archive inspection.
+- **[Zig](https://ziglang.org/)**: `0.14.0+`
+- **[Bun](https://bun.sh/)** or **Node.js**: For frontend asset bundling
+- **[UPX](https://github.com/upx/upx)** *(optional)*: For binary compression
 
 ---
 
-## Building & Usage
+## Building and Usage
 
 ### 1. Build the Aerogel Runtime & Packager
+
 ```bash
-# Build development runtime and packager
+# Build development runtime
 make build
 
 # Build production runtime (stripped ReleaseSmall)
 make build-prod
 ```
 
-### 2. Build & Package DiskSpace
-```bash
-# Build native library, bundle frontend, and produce standalone binary
-make -C diskspace package
-```
+### 2. Package a Microapp into a Standalone Binary
 
-The standalone binary is created at `diskspace/diskspace-package`:
 ```bash
+# Package DiskSpace into a single executable
+make -C diskspace package
 ./diskspace/diskspace-package
 ```
 
 ### 3. Run in Development Mode
-To run an app in development mode with live frontend reloading:
+
 ```bash
+# Run Aerogel with live frontend reload
 ./zig-out/bin/aerogel --config diskspace/aerogel.cfg.json
-```
-
----
-
-## Creating an Aerogel Microapp
-
-### 1. Configuration (`aerogel.cfg.json`)
-```json
-{
-  "id": "my-app",
-  "name": "My App",
-  "root": "dist",
-  "nativeLibrary": "native/libnative.so",
-  "window": {
-    "width": 1100,
-    "height": 750,
-    "title": "My App"
-  }
-}
-```
-
-### 2. Schema Definition (`schema.h`)
-```c
-#include "aerogel.h"
-
-AEROGEL_MESSAGE(my_request,
-    F(aerogel_str, query)
-)
-
-AEROGEL_MESSAGE(my_response,
-    F(bool, ok),
-    F(aerogel_str, message)
-)
-```
-
-### 3. Native Export (`native/src/main.c`)
-```c
-#include "aerogel.h"
-#include "schema.h"
-#include "aerogel_export.h"
-
-void do_something(aerogel_arena *a, const my_request *in, my_response *out) {
-    out->ok = true;
-    out->message = ag_str(a, "Hello from native C!");
-}
-
-AEROGEL_BEGIN_EXPORT
-AEROGEL_EXPORT(do_something, my_request, my_response)
-AEROGEL_END_EXPORT
-```
-
-### 4. Frontend Call (`src/App.tsx`)
-```typescript
-import { callFn } from "./services/aerogel";
-
-const res = await callFn("do_something", { query: "test" });
-console.log(res.message); // "Hello from native C!"
 ```
 
 ---
@@ -170,24 +245,27 @@ console.log(res.message); // "Hello from native C!"
 ```text
 aerogel/
 ├── src-zig/              # Aerogel host runtime & packager written in Zig
-│   ├── main.zig          # Runtime entry point & CLI
-│   ├── packager.zig      # Solid archive packager & compressor
-│   ├── bridge/           # Native binary RPC server & WebSocket dispatcher
-│   ├── browser/          # CDP browser launcher & lifecycle management
-│   ├── server/           # Embedded streaming HTTP file server
-│   └── net/              # Networking & WebSocket implementation
-├── runtime/              # Zero-copy C ABI headers & JS shims
-│   ├── aerogel.h         # Memory arena allocator & wire serialization macros
-│   ├── aerogel_export.h  # RPC export dispatcher glue
-│   └── aerogel.js        # Client-side TypeScript/JS bridge library
-├── diskspace/            # DiskSpace microapp
-│   ├── native/           # C disk scanner & in-memory archive engine
-│   └── src/              # React + Vite canvas treemap UI
-└── demo/                 # Minimal example Aerogel microapp
+│   ├── main.zig          # CLI entry point and microapp lifecycle runner
+│   ├── config.zig        # Configuration parser, variant merger, and permissions validator
+│   ├── package.zig       # Self-extracting archive reader and single-binary unpacker
+│   ├── packager.zig      # Solid archive packager and payload compressor
+│   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, and blob server
+│   ├── browser/          # CDP / BiDi browser launcher and JS API shim generation
+│   ├── server/           # Embedded streaming HTTP file server with strict origin guards
+│   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
+│   └── security/         # Linux Landlock LSM per-thread sandboxing
+├── runtime/              # Zero-copy C ABI headers and client-side bridge runtime
+│   ├── aerogel.h         # Flat memory arena allocator and struct wire descriptors
+│   ├── aerogel_export.h  # RPC export dispatcher macros
+│   └── aerogel.js        # JavaScript runtime with JIT accessor compiler and frame decoder
+├── diskspace/            # DiskSpace microapp (React Canvas + C libarchive engine)
+├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
+├── demo/                 # Minimal example microapp
+└── install_demo/         # Installer and PWA desktop shortcut demo
 ```
 
 ---
 
 ## License
 
-MIT License. Developed with ❤️ using Zig, C, and Web Technologies.
+MIT License. Developed using Zig, C, and Web Technologies.
