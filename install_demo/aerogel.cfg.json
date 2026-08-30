@@ -6,6 +6,23 @@
 	"pwa": true,
 	"port": 5183,
 	"appDirectory": "hello",
+	"permissions": {
+		"functions": [],
+		"strictOrigin": true,
+		"csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*;",
+		"sandbox": {
+			"enabled": true,
+			"allowSubprocess": false,
+			"filesystem": {
+				"allowRead": [".", "/tmp"],
+				"allowWrite": ["/tmp"]
+			},
+			"network": {
+				"allowConnect": false,
+				"allowBind": false
+			}
+		}
+	},
 	"variants": {
 		"installer": {
 			"appDirectory": "installer"

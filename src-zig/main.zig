@@ -447,9 +447,16 @@ fn runMicroapp(
     var app_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{cfg.port});
     defer allocator.free(app_origin);
 
-    const bridge_server = try BridgeServer.init(allocator, if (native_cap_opt) |*nc| nc else null, app_origin);
+    const bridge_server = try BridgeServer.init(allocator, if (native_cap_opt) |*nc| nc else null, app_origin, cfg.permissions);
     bridge_server.installHostApi();
     defer bridge_server.deinit();
+
+    const sandbox_mod = @import("security/sandbox.zig");
+    if (cfg.permissions.sandbox.enabled) {
+        sandbox_mod.applySandbox(allocator, init.io, cfg.permissions.sandbox, cfg.allowedPaths, working_dir) catch |err| {
+            log_mod.logger.warn("Failed to apply sandbox: {any}", .{err});
+        };
+    }
 
     const InstallCtx = struct {
         allocator: std.mem.Allocator,
@@ -600,4 +607,5 @@ test {
     _ = @import("browser/js_api.zig");
     _ = @import("server/file_server.zig");
     _ = @import("installer.zig");
+    _ = @import("security/sandbox.zig");
 }

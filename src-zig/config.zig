@@ -1,5 +1,31 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const sandbox_mod = @import("security/sandbox.zig");
+pub const SandboxDisk = sandbox_mod.SandboxDisk;
+pub const SandboxConfig = sandbox_mod.SandboxConfig;
+
+pub const PermissionsDisk = struct {
+    functions: ?[][]const u8 = null,
+    sandbox: ?SandboxDisk = null,
+    strictOrigin: ?bool = null,
+    csp: ?[]const u8 = null,
+};
+
+pub const PermissionsConfig = struct {
+    functions: ?[]const []const u8 = null,
+    sandbox: SandboxConfig = .{},
+    strictOrigin: bool = true,
+    csp: ?[]const u8 = null,
+
+    pub fn isFunctionAllowed(self: *const PermissionsConfig, fn_name: []const u8) bool {
+        const list = self.functions orelse return true;
+        for (list) |p| {
+            if (std.mem.eql(u8, p, "*")) return true;
+            if (std.mem.eql(u8, p, fn_name)) return true;
+        }
+        return false;
+    }
+};
 
 /// What we accept from disk. All fields optional with defaults so missing
 /// keys don't error. Used for root config and variants.
@@ -18,6 +44,7 @@ pub const Disk = struct {
     autoRun: ?[]const u8 = null,
     pwa: ?bool = null,
     allowedPaths: ?[][]const u8 = null,
+    permissions: ?PermissionsDisk = null,
     variants: ?std.json.ArrayHashMap(Disk) = null,
 };
 
@@ -36,6 +63,7 @@ pub const Config = struct {
     autoRun: ?[]const u8 = null,
     pwa: bool = false,
     allowedPaths: ?[]const []const u8 = null,
+    permissions: PermissionsConfig = .{},
 
     filePath: ?[]const u8 = null,
     variantName: ?[]const u8 = null,
@@ -101,12 +129,32 @@ pub const Config = struct {
         return c;
     }
 
+    fn applyPermissionsDisk(p: *PermissionsConfig, pd: PermissionsDisk) void {
+        if (pd.functions) |fns| p.functions = fns;
+        if (pd.strictOrigin) |so| p.strictOrigin = so;
+        if (pd.csp) |c| p.csp = c;
+        if (pd.sandbox) |sb| {
+            if (sb.enabled) |e| p.sandbox.enabled = e;
+            if (sb.allowSubprocess) |as| p.sandbox.allowSubprocess = as;
+            if (sb.filesystem) |fs| {
+                if (fs.allowRead) |ar| p.sandbox.filesystem.allowRead = ar;
+                if (fs.allowWrite) |aw| p.sandbox.filesystem.allowWrite = aw;
+            }
+            if (sb.network) |net| {
+                if (net.allowConnect) |ac| p.sandbox.network.allowConnect = ac;
+                if (net.allowBind) |ab| p.sandbox.network.allowBind = ab;
+            }
+        }
+    }
+
     fn applyDisk(c: *Config, d: Disk) void {
         inline for (@typeInfo(Disk).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "variants")) continue;
             if (@field(d, name)) |val| {
                 if (comptime std.mem.eql(u8, name, "autoRun")) {
                     c.autoRun = if (val.len == 0) null else val;
+                } else if (comptime std.mem.eql(u8, name, "permissions")) {
+                    applyPermissionsDisk(&c.permissions, val);
                 } else {
                     @field(c, name) = val;
                 }
@@ -172,6 +220,15 @@ pub const Config = struct {
                 d.loadLibrary = if (self.loadLibrary) |l| @constCast(l) else null;
             } else if (comptime std.mem.eql(u8, name, "allowedPaths")) {
                 d.allowedPaths = if (self.allowedPaths) |p| @constCast(p) else null;
+            } else if (comptime std.mem.eql(u8, name, "permissions")) {
+                // PermissionsDisk is omitted in minimal toJson roundtrip unless configured
+                if (self.permissions.functions != null or self.permissions.csp != null or self.permissions.sandbox.enabled) {
+                    d.permissions = .{
+                        .functions = if (self.permissions.functions) |f| @constCast(f) else null,
+                        .strictOrigin = self.permissions.strictOrigin,
+                        .csp = self.permissions.csp,
+                    };
+                }
             } else {
                 @field(d, name) = @field(self, name);
             }
@@ -336,6 +393,108 @@ test "config: autoRun forbidden in package variant" {
         var cfg = try Config.fromSlice(alloc, null, json_ok, null, "package");
         defer cfg.deinit();
         try std.testing.expect(cfg.autoRun == null);
+    }
+}
+
+test "config: permissions parsing and isFunctionAllowed" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{
+        \\  "appId": "secure-app",
+        \\  "permissions": {
+        \\    "functions": ["scan_start", "scan_cancel"],
+        \\    "strictOrigin": true,
+        \\    "csp": "default-src 'self'",
+        \\    "sandbox": {
+        \\      "enabled": true,
+        \\      "allowSubprocess": false,
+        \\      "filesystem": {
+        \\        "allowRead": ["/tmp", "./dist"],
+        \\        "allowWrite": ["/tmp"]
+        \\      },
+        \\      "network": {
+        \\        "allowConnect": false,
+        \\        "allowBind": false
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+    var cfg = try Config.fromSlice(alloc, null, json, null, null);
+    defer cfg.deinit();
+
+    try std.testing.expect(cfg.permissions.isFunctionAllowed("scan_start"));
+    try std.testing.expect(cfg.permissions.isFunctionAllowed("scan_cancel"));
+    try std.testing.expect(!cfg.permissions.isFunctionAllowed("delete_system_files"));
+    try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
+    try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
+    try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
+    try std.testing.expectEqualStrings("default-src 'self'", cfg.permissions.csp.?);
+}
+
+test "config: load and verify all demo project permissions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. demo
+    {
+        var cfg = try Config.fromFile(alloc, io, "demo/aerogel.cfg.json", null);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("025ba0e1-8f5b-4812-8a5e-86bb8138ed1b", cfg.appId.?);
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_packing"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_unpacking"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("hello"));
+        try std.testing.expect(!cfg.permissions.isFunctionAllowed("unauthorized_op"));
+        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowConnect);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowBind);
+    }
+
+    // 2. diskspace
+    {
+        var cfg = try Config.fromFile(alloc, io, "diskspace/aerogel.cfg.json", null);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("4f6838b6-61d4-4ac4-961a-213f6f00c8c0", cfg.appId.?);
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("start_scan"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_tree_node"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_node_path"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("pick_folder"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("reveal_in_file_manager"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("move_to_trash"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("open_with_default_app"));
+        try std.testing.expect(!cfg.permissions.isFunctionAllowed("eval_arbitrary_code"));
+        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.allowSubprocess);
+    }
+
+    // 3. gsnode
+    {
+        var cfg = try Config.fromFile(alloc, io, "gsnode/aerogel.cfg.json", null);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("gsnode-c51f4156", cfg.appId.?);
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_gs_elements"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("run_pipeline"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("stop_pipeline"));
+        try std.testing.expect(!cfg.permissions.isFunctionAllowed("delete_system_files"));
+        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.allowSubprocess);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.network.allowConnect);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.network.allowBind);
+    }
+
+    // 4. install_demo
+    {
+        var cfg = try Config.fromFile(alloc, io, "install_demo/aerogel.cfg.json", null);
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("aerogel-demo-c51f4156", cfg.appId.?);
+        try std.testing.expect(!cfg.permissions.isFunctionAllowed("any_custom_function"));
+        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
+        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
     }
 }
 

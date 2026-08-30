@@ -104,6 +104,9 @@ export fn asyncResultCallback(token: u32, data_ptr: ?*const anyopaque, len: u32)
     bridge.deliverAsyncResult(token, data_ptr, len);
 }
 
+const config_mod = @import("../config.zig");
+pub const PermissionsConfig = config_mod.PermissionsConfig;
+
 pub const QueuedMessage = struct {
     topic: []u8,
     data: []u8,
@@ -114,6 +117,7 @@ pub const BridgeServer = struct {
     native: ?*NativeCapability,
     origin: []const u8,
     secret: [32]u8,
+    permissions: PermissionsConfig = .{},
 
     connections_lock: sync.Mutex = .{},
     connections: std.array_list.Managed(*WebSocket),
@@ -139,7 +143,7 @@ pub const BridgeServer = struct {
         callback: *const fn (ctx: *anyopaque) void,
     } = null,
 
-    pub fn init(allocator: std.mem.Allocator, native: ?*NativeCapability, origin: []const u8) !*BridgeServer {
+    pub fn init(allocator: std.mem.Allocator, native: ?*NativeCapability, origin: []const u8, permissions: ?PermissionsConfig) !*BridgeServer {
         const hex_secret = random_mod.randomHex(16);
 
         const self = try allocator.create(BridgeServer);
@@ -148,6 +152,7 @@ pub const BridgeServer = struct {
             .native = native,
             .origin = try allocator.dupe(u8, origin),
             .secret = hex_secret,
+            .permissions = permissions orelse .{},
             .connections = std.array_list.Managed(*WebSocket).init(allocator),
             .pending_async = std.AutoHashMap(u32, AsyncTarget).init(allocator),
             .blobs = std.AutoHashMap(u64, BlobHandle).init(allocator),
@@ -260,6 +265,7 @@ pub const BridgeServer = struct {
         if (self.native) |nat| {
             const fns_list = try nat.allFunctions(arena_alloc);
             for (fns_list) |f| {
+                if (!self.permissions.isFunctionAllowed(f.name)) continue;
                 try fn_manifests.append(.{
                     .id = @intCast(f.id),
                     .name = f.name,
@@ -561,6 +567,12 @@ pub const BridgeServer = struct {
 
             const target_fn = fns_list[fn_id];
 
+            if (!self.permissions.isFunctionAllowed(target_fn.name)) {
+                log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{target_fn.name});
+                try self.sendError(ws, token, "Permission denied for function");
+                continue;
+            }
+
             if (target_fn.is_async) {
                 self.pending_async_lock.lock();
                 try self.pending_async.put(token, .{ .ws = ws });
@@ -734,3 +746,22 @@ pub const BridgeServer = struct {
         try sock.writeAll(io, data);
     }
 };
+
+test "bridge: manifest filtering based on permissions" {
+    const alloc = std.testing.allocator;
+    const allowed = [_][]const u8{"allowed_fn"};
+    const perms = PermissionsConfig{
+        .functions = &allowed,
+        .strictOrigin = true,
+    };
+
+    var bridge = try BridgeServer.init(alloc, null, "http://localhost:8080", perms);
+    defer bridge.deinit();
+
+    try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));
+    try std.testing.expect(!bridge.permissions.isFunctionAllowed("blocked_fn"));
+
+    const manifest_json = try bridge.buildManifest();
+    defer alloc.free(manifest_json);
+    try std.testing.expect(manifest_json.len > 0);
+}

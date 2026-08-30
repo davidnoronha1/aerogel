@@ -4,6 +4,27 @@
 	"appId": "025ba0e1-8f5b-4812-8a5e-86bb8138ed1b",
 	"fileServer": true,
 	"appDirectory": ".",
+	"permissions": {
+		"functions": [
+			"test_packing",
+			"test_unpacking",
+			"hello"
+		],
+		"strictOrigin": true,
+		"csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*;",
+		"sandbox": {
+			"enabled": true,
+			"allowSubprocess": false,
+			"filesystem": {
+				"allowRead": ["."],
+				"allowWrite": []
+			},
+			"network": {
+				"allowConnect": false,
+				"allowBind": false
+			}
+		}
+	},
 	"variants": {
 		"package": {
 			"appDirectory": "./dist"

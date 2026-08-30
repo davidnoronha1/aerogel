@@ -292,7 +292,33 @@ pub const FileServer = struct {
                     return;
                 }
 
-                if (origin_val) |orig| {
+                if (br.permissions.strictOrigin) {
+                    if (origin_val == null) {
+                        log_mod.logger.warn("Rejected bridge connection: missing Origin header", .{});
+                        try sock.writeAll(self.io, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                        sock.close(self.io);
+                        return;
+                    }
+                    const orig = origin_val.?;
+                    var match = false;
+                    if (std.ascii.eqlIgnoreCase(orig, br.origin)) {
+                        match = true;
+                    } else if (std.mem.startsWith(u8, br.origin, "http://localhost:") and std.mem.startsWith(u8, orig, "http://127.0.0.1:")) {
+                        if (std.mem.eql(u8, br.origin["http://localhost:".len..], orig["http://127.0.0.1:".len..])) {
+                            match = true;
+                        }
+                    } else if (std.mem.startsWith(u8, br.origin, "http://127.0.0.1:") and std.mem.startsWith(u8, orig, "http://localhost:")) {
+                        if (std.mem.eql(u8, br.origin["http://127.0.0.1:".len..], orig["http://localhost:".len..])) {
+                            match = true;
+                        }
+                    }
+                    if (!match) {
+                        log_mod.logger.warn("Rejected bridge connection from disallowed origin '{s}' (expected '{s}')", .{ orig, br.origin });
+                        try sock.writeAll(self.io, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                        sock.close(self.io);
+                        return;
+                    }
+                } else if (origin_val) |orig| {
                     if (!std.mem.eql(u8, orig, "null") and !std.ascii.eqlIgnoreCase(orig, br.origin)) {
                         log_mod.logger.warn("Rejected bridge connection from origin {s}", .{orig});
                         try sock.writeAll(self.io, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
@@ -336,13 +362,14 @@ pub const FileServer = struct {
                 var bridge_url_buf: [128]u8 = undefined;
                 const bridge_url = std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ self.port, bridge_mod.WsPath }) catch "";
                 const js_api = @import("../browser/js_api.zig");
-                const shim = js_api.buildJSApiSource(self.allocator, bridge_url, self.origin, &br.secret) catch null;
+                const shim = js_api.buildJSApiSource(self.allocator, bridge_url, self.origin, null) catch null;
                 if (shim) |s| {
                     defer self.allocator.free(s);
                     log_mod.logger.debug("[HTTP] 200 OK: {s} -> generated bridge shim ({d} bytes)", .{ raw_url, s.len });
                     try self.sendBuffer(sock, "application/javascript", s, accept_gzip);
                     return;
                 }
+                _ = br;
             }
         }
 
@@ -508,6 +535,11 @@ pub const FileServer = struct {
             },
         }
 
+        if (std.mem.eql(u8, raw_url, "/favicon.ico")) {
+            try sock.writeAll(self.io, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            return;
+        }
+
         log_mod.logger.debug("[HTTP] 404 Not Found: {s}", .{raw_url});
         try sock.writeAll(self.io, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
     }
@@ -520,10 +552,12 @@ pub const FileServer = struct {
     }
 
     fn injectShim(self: *FileServer, html: []const u8) ![]u8 {
-        const tag = "<script src=\"/_aerogel/aerogel.js\"></script>";
-        if (std.mem.indexOf(u8, html, "/_aerogel/aerogel.js") != null) {
-            return try self.allocator.dupe(u8, html);
-        }
+        var tag_buf: [256]u8 = undefined;
+        const tag = if (self.bridge) |br|
+            try std.fmt.bufPrint(&tag_buf, "<meta name=\"aerogel-bridge-token\" content=\"{s}\"><script src=\"/_aerogel/aerogel.js\"></script>", .{br.secret})
+        else
+            "<script src=\"/_aerogel/aerogel.js\"></script>";
+
         if (std.mem.indexOf(u8, html, "<head>")) |idx| {
             const insert_pos = idx + "<head>".len;
             return try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ html[0..insert_pos], tag, html[insert_pos..] });
@@ -547,29 +581,62 @@ pub const FileServer = struct {
         if (is_compressible and accept_gzip) {
             if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
                 defer self.allocator.free(gz);
-                var res_hdr: [512]u8 = undefined;
-                const hdr = try std.fmt.bufPrint(&res_hdr,
-                    "HTTP/1.1 200 OK\r\n" ++
-                        "Content-Type: {s}\r\n" ++
-                        "Content-Encoding: gzip\r\n" ++
-                        "Content-Length: {d}\r\n" ++
-                        "Connection: close\r\n\r\n",
-                    .{ content_type, gz.len },
-                );
+                var res_hdr: [1024]u8 = undefined;
+                var hdr: []const u8 = undefined;
+                if (self.bridge != null and self.bridge.?.permissions.csp != null) {
+                    hdr = try std.fmt.bufPrint(&res_hdr,
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: {s}\r\n" ++
+                            "Content-Security-Policy: {s}\r\n" ++
+                            "X-Content-Type-Options: nosniff\r\n" ++
+                            "X-Frame-Options: SAMEORIGIN\r\n" ++
+                            "Content-Encoding: gzip\r\n" ++
+                            "Content-Length: {d}\r\n" ++
+                            "Connection: close\r\n\r\n",
+                        .{ content_type, self.bridge.?.permissions.csp.?, gz.len },
+                    );
+                } else {
+                    hdr = try std.fmt.bufPrint(&res_hdr,
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: {s}\r\n" ++
+                            "X-Content-Type-Options: nosniff\r\n" ++
+                            "X-Frame-Options: SAMEORIGIN\r\n" ++
+                            "Content-Encoding: gzip\r\n" ++
+                            "Content-Length: {d}\r\n" ++
+                            "Connection: close\r\n\r\n",
+                        .{ content_type, gz.len },
+                    );
+                }
                 try sock.writeAll(self.io, hdr);
                 try sock.writeAll(self.io, gz);
                 return;
             }
         }
 
-        var res_hdr: [512]u8 = undefined;
-        const hdr = try std.fmt.bufPrint(&res_hdr,
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: {s}\r\n" ++
-                "Content-Length: {d}\r\n" ++
-                "Connection: close\r\n\r\n",
-            .{ content_type, data.len },
-        );
+        var res_hdr: [1024]u8 = undefined;
+        var hdr: []const u8 = undefined;
+        if (self.bridge != null and self.bridge.?.permissions.csp != null) {
+            hdr = try std.fmt.bufPrint(&res_hdr,
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: {s}\r\n" ++
+                    "Content-Security-Policy: {s}\r\n" ++
+                    "X-Content-Type-Options: nosniff\r\n" ++
+                    "X-Frame-Options: SAMEORIGIN\r\n" ++
+                    "Content-Length: {d}\r\n" ++
+                    "Connection: close\r\n\r\n",
+                .{ content_type, self.bridge.?.permissions.csp.?, data.len },
+            );
+        } else {
+            hdr = try std.fmt.bufPrint(&res_hdr,
+                "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: {s}\r\n" ++
+                    "X-Content-Type-Options: nosniff\r\n" ++
+                    "X-Frame-Options: SAMEORIGIN\r\n" ++
+                    "Content-Length: {d}\r\n" ++
+                    "Connection: close\r\n\r\n",
+                .{ content_type, data.len },
+            );
+        }
         try sock.writeAll(self.io, hdr);
         try sock.writeAll(self.io, data);
     }
@@ -643,4 +710,22 @@ test "file_server: isPathAllowed access control" {
     // Forbidden paths outside working_dir and allowed paths
     try std.testing.expect(!fs.isPathAllowed("/etc/passwd"));
     try std.testing.expect(!fs.isPathAllowed("/tmp/secret.txt"));
+}
+
+test "file_server: injectShim with meta token" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var bridge = try BridgeServer.init(alloc, null, "http://localhost:8080", null);
+    defer bridge.deinit();
+
+    var fs = try FileServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, bridge, null, null);
+    defer fs.deinit();
+
+    const sample_html = "<!DOCTYPE html><html><head><title>Test</title></head><body><h1>Hello</h1></body></html>";
+    const injected = try fs.injectShim(sample_html);
+    defer alloc.free(injected);
+
+    try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
 }
