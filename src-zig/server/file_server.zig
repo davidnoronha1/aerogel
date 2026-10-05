@@ -716,7 +716,7 @@ test "file_server: injectShim with meta token" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var bridge = try BridgeServer.init(alloc, null, "http://localhost:8080", null);
+    var bridge = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
     defer bridge.deinit();
 
     var fs = try FileServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, bridge, null, null);

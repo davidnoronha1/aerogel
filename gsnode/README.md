@@ -19,31 +19,31 @@ GSNode is a visual, node-based GStreamer pipeline editor, element inspector, and
 ```mermaid
 flowchart TD
     subgraph Frontend ["Web UI (React + ReactFlow)"]
-        Canvas[Node Graph Canvas]
-        GstService[gst.ts Service]
-        Terminal[Web Log Terminal]
-        BridgeClient[window.aerogel / JS Bridge]
+        Canvas["Node Graph Canvas"]
+        GstService["gst.ts Service"]
+        Terminal["Web Log Terminal"]
+        BridgeClient["window.aerogel / JS Bridge"]
     end
 
     subgraph Host ["Aerogel Runtime (Zig)"]
-        WS[WebSocket Dataplane :5173]
-        BridgeServer[Bridge Server]
-        MsgQueue[Topic Message Queue]
+        WS["WebSocket Dataplane (:5173)"]
+        BridgeServer["Bridge Server"]
+        MsgQueue["Topic Message Queue"]
     end
 
     subgraph Native ["Native C Library (libnative.so)"]
-        Registry[GStreamer Registry Scanner]
-        PipelineEngine[gst_parse_launch & GMainLoop]
-        LogHook[GLib / GstDebug Log Hook]
+        Registry["GStreamer Registry Scanner"]
+        PipelineEngine["gst_parse_launch & GMainLoop"]
+        LogHook["GLib / GstDebug Log Hook"]
     end
 
     Canvas --> GstService
     GstService --> BridgeClient
-    BridgeClient <-->|Binary Frames| WS
+    BridgeClient <-->|"Binary Frames"| WS
     WS <--> BridgeServer
-    BridgeServer <-->|C ABI / dlopen| Native
+    BridgeServer <-->|"C ABI / dlopen"| Native
 
-    LogHook -->|send_message 'pipeline_log'| MsgQueue
+    LogHook -->|"send_message pipeline_log"| MsgQueue
     MsgQueue --> WS
     WS --> Terminal
 ```

@@ -4,45 +4,85 @@ The Aerogel bridge provides a high-throughput binary communication channel betwe
 
 ---
 
-## 1. Architectural Overview
+## 1. Architectural Overview & Thread Model
 
-Aerogel separates the application runtime into two independent planes:
-1. **Control Plane (CDP / BiDi)**: Manages window geometry, user data profiles, and browser lifecycle.
-2. **Dataplane (Binary WebSocket)**: Handles high-throughput, low-latency RPC invocations, event streaming, and large binary blobs.
+Aerogel uses a strict multi-threaded architecture across process boundaries to separate UI rendering, HTTP asset streaming, WebSocket frame dispatch, and sandboxed native execution.
 
 ```mermaid
 flowchart TD
-    subgraph Client ["Browser Process (Frontend)"]
-        UI[Web UI Application]
-        JSBridge["aerogel.js (Private Closure)"]
-        DOMHead["<head> Meta Tag (Token)"]
+    subgraph BrowserProcess ["Browser Process (Chrome / Firefox)"]
+        subgraph BrowserMainThread ["Browser Main / Renderer Thread"]
+            UI["Web UI (React / DOM / Canvas)"]
+            DOMHead["DOM Meta Tag (Bridge Token)"]
+            JSBridge["aerogel.js (Private Closure)"]
+        end
     end
 
-    subgraph Host ["Aerogel Host (Zig)"]
-        HTTPServer[Embedded HTTP Server]
-        WSServer[WebSocket Server :PORT/_aerogel/ws]
-        OriginValidator[Strict Origin & Token Validator]
-        BridgeEngine[Bridge Dispatcher]
-        Sandbox[Linux Landlock LSM Sandbox]
+    subgraph HostProcess ["Aerogel Host Process (Zig)"]
+        subgraph MainThread ["Main / Supervisor Thread"]
+            CLI["CLI & Config Loader"]
+            CDP["CDP / Browser Supervisor"]
+        end
+
+        subgraph FileServerThread ["HTTP File Server Thread"]
+            HTTPServer["Streaming HTTP File Server"]
+            ShimInjector["HTML Token & Shim Injector"]
+            BlobServer["Raw Binary Blob Endpoint"]
+        end
+
+        subgraph BridgeThread ["WebSocket Bridge Thread"]
+            WSServer["WebSocket Server (:PORT/_aerogel/ws)"]
+            OriginValidator["Strict Origin & Token Validator"]
+            Gatekeeper["Function Permission Gatekeeper"]
+            TopicQueue["Topic Message Dispatcher"]
+        end
+
+        subgraph WorkerThread ["Sandboxed Worker Thread (Landlock LSM)"]
+            SandboxEnv["Landlock LSM + PR_SET_NO_NEW_PRIVS"]
+            BridgeDispatcher["callRaw Dispatcher"]
+            ArenaAlloc["Monotonic Arena Allocator"]
+        end
     end
 
-    subgraph Native ["Native Shared Library (.so / .dll)"]
-        CFunctions[Exported C ABI Handlers]
-        TopicQueue[Event Topic Emitter]
+    subgraph NativeThreads ["Native Library Threads (libnative.so)"]
+        subgraph NativeExecution ["Native Execution (Inherits Landlock)"]
+            CExport["Exported C ABI Handlers"]
+            AsyncThread["Async Worker Threads (e.g. GStreamer / Scanner)"]
+        end
     end
 
-    UI --> JSBridge
-    HTTPServer -->|Injects Token| DOMHead
-    DOMHead -->|Token Extracted & Deleted| JSBridge
+    CLI --> CDP
+    CDP -.->|"Launches Process"| BrowserProcess
 
-    JSBridge <-->|ws://localhost:PORT/_aerogel/ws| OriginValidator
+    UI -->|"HTTP GET /"| HTTPServer
+    HTTPServer --> ShimInjector
+    ShimInjector -->|"Injects HTML Token"| DOMHead
+    DOMHead -->|"Extracts & Deletes Tag"| JSBridge
+
+    JSBridge <-->|"ws://localhost:PORT/_aerogel/ws"| OriginValidator
     OriginValidator --> WSServer
-    WSServer <--> BridgeEngine
-    BridgeEngine -->|Enforces Permissions| Sandbox
-    Sandbox --> CFunctions
-    TopicQueue -->|send_message| WSServer
+    WSServer <--> Gatekeeper
+    Gatekeeper <-->|"In-Memory Queue"| BridgeDispatcher
+
+    BridgeDispatcher --> SandboxEnv
+    SandboxEnv --> CExport
+    CExport --> ArenaAlloc
+    CExport -.->|"Spawns (Inherits Sandbox)"| AsyncThread
+    AsyncThread -->|"send_message 'topic'"| TopicQueue
+    TopicQueue --> WSServer
     WSServer --> JSBridge
 ```
+
+### Thread Responsibilities
+
+| Thread | Process | Responsibility |
+|---|---|---|
+| **Browser Main Thread** | Browser Process | Renders DOM / Canvas, executes `aerogel.js`, reads JIT `DataView` properties. |
+| **Main / Supervisor Thread** | Aerogel Host (Zig) | Parses CLI flags & config, manages CDP connection and browser lifecycle. |
+| **HTTP File Server Thread** | Aerogel Host (Zig) | Streams static web files, injects handshake `<meta>` token, serves binary blobs. |
+| **WebSocket Bridge Thread** | Aerogel Host (Zig) | Handles WebSocket upgrades, validates `Origin` headers, parses 8-byte binary frames, gatekeeps RPCs against `permissions.functions`. |
+| **Sandboxed Worker Thread** | Aerogel Host (Zig) | Locked down via **Linux Landlock LSM** (`PR_SET_NO_NEW_PRIVS`), executes native C ABI functions, manages flat arena allocations. |
+| **Native Library Worker Threads** | Shared Library (`.so`) | Background threads spawned by native code (e.g. GStreamer pipeline threads, disk scanning thread pools). Automatically inherit Landlock restrictions. |
 
 ---
 

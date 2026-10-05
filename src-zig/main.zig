@@ -447,16 +447,9 @@ fn runMicroapp(
     var app_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{cfg.port});
     defer allocator.free(app_origin);
 
-    const bridge_server = try BridgeServer.init(allocator, if (native_cap_opt) |*nc| nc else null, app_origin, cfg.permissions);
+    const bridge_server = try BridgeServer.init(allocator, init.io, if (native_cap_opt) |*nc| nc else null, app_origin, cfg.permissions);
     bridge_server.installHostApi();
     defer bridge_server.deinit();
-
-    const sandbox_mod = @import("security/sandbox.zig");
-    if (cfg.permissions.sandbox.enabled) {
-        sandbox_mod.applySandbox(allocator, init.io, cfg.permissions.sandbox, cfg.allowedPaths, working_dir) catch |err| {
-            log_mod.logger.warn("Failed to apply sandbox: {any}", .{err});
-        };
-    }
 
     const InstallCtx = struct {
         allocator: std.mem.Allocator,
@@ -551,6 +544,7 @@ fn runMicroapp(
     }
 
     // 5. Launch Browser
+    var browser_pid: std.c.pid_t = 0;
     if (cfg.launchBrowser) {
         var bridge_url_buf: [128]u8 = undefined;
         const bridge_url = try std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{
@@ -575,12 +569,27 @@ fn runMicroapp(
             .bridge_origin = bridge_origin,
             .bridge_token = bridge_token_str,
             .pwa = cfg.pwa,
-        });
-    } else {
-        log_mod.logger.info("Host ready (no browser launch requested) — press Ctrl+C to exit", .{});
-        while (true) {
-            time_mod.sleepMs(1000);
+        }, &browser_pid);
+        if (browser_pid != 0) {
+            bridge_server.browser_pid = browser_pid;
         }
+    } else {
+        log_mod.logger.info("Host ready (no browser launch requested)", .{});
+    }
+
+    // 6. Apply sandbox to main thread AFTER all init is complete, then
+    //    enter the native call dispatch loop. The main thread is now
+    //    sandboxed via Landlock and handles all native sync + async calls.
+    const sandbox_mod = @import("security/sandbox.zig");
+    if (cfg.permissions.sandbox.enabled) {
+        sandbox_mod.applySandbox(allocator, init.io, cfg.permissions.sandbox, cfg.allowedPaths, working_dir) catch |err| {
+            log_mod.logger.warn("Failed to apply sandbox: {any}", .{err});
+        };
+    }
+
+    log_mod.logger.info("Entering native call dispatch loop", .{});
+    while (bridge_server.waitForNativeCall()) |req| {
+        bridge_server.executeNativeCall(req);
     }
 }
 

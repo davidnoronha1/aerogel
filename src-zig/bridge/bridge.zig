@@ -112,12 +112,23 @@ pub const QueuedMessage = struct {
     data: []u8,
 };
 
+pub const NativeCallRequest = struct {
+    token: u32,
+    fn_id: u16,
+    is_async: bool,
+    payload: []const u8,
+    msg_data: []u8,
+    ws: *WebSocket,
+};
+
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     native: ?*NativeCapability,
     origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
+    browser_pid: ?std.c.pid_t = null,
 
     connections_lock: sync.Mutex = .{},
     connections: std.array_list.Managed(*WebSocket),
@@ -129,6 +140,12 @@ pub const BridgeServer = struct {
     blobs: std.AutoHashMap(u64, BlobHandle),
 
     native_lock: sync.Mutex = .{},
+
+    // Dispatch queue for native calls — the main thread (sandboxed via
+    // Landlock) consumes from here; the I/O reactor thread enqueues.
+    native_work_lock: std.Io.Mutex = std.Io.Mutex.init,
+    native_work_cond: std.Io.Condition = std.Io.Condition.init,
+    native_work_queue: std.array_list.Managed(NativeCallRequest),
 
     // Messages enqueued from native (GStreamer pthread) — drained on the
     // main Io thread to avoid cross-thread std.Io usage.
@@ -143,12 +160,13 @@ pub const BridgeServer = struct {
         callback: *const fn (ctx: *anyopaque) void,
     } = null,
 
-    pub fn init(allocator: std.mem.Allocator, native: ?*NativeCapability, origin: []const u8, permissions: ?PermissionsConfig) !*BridgeServer {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, origin: []const u8, permissions: ?PermissionsConfig) !*BridgeServer {
         const hex_secret = random_mod.randomHex(16);
 
         const self = try allocator.create(BridgeServer);
         self.* = BridgeServer{
             .allocator = allocator,
+            .io = io,
             .native = native,
             .origin = try allocator.dupe(u8, origin),
             .secret = hex_secret,
@@ -156,6 +174,7 @@ pub const BridgeServer = struct {
             .connections = std.array_list.Managed(*WebSocket).init(allocator),
             .pending_async = std.AutoHashMap(u32, AsyncTarget).init(allocator),
             .blobs = std.AutoHashMap(u64, BlobHandle).init(allocator),
+            .native_work_queue = std.array_list.Managed(NativeCallRequest).init(allocator),
             .queued_messages = std.array_list.Managed(QueuedMessage).init(allocator),
         };
 
@@ -175,6 +194,105 @@ pub const BridgeServer = struct {
         const duped = try self.allocator.dupe(u8, new_origin);
         self.allocator.free(self.origin);
         self.origin = duped;
+    }
+
+    pub fn submitNativeCall(self: *BridgeServer, token: u32, fn_id: u16, is_async: bool, payload: []const u8, msg_data: []u8, ws: *WebSocket) !void {
+        const req = NativeCallRequest{
+            .token = token,
+            .fn_id = fn_id,
+            .is_async = is_async,
+            .payload = payload,
+            .msg_data = msg_data,
+            .ws = ws,
+        };
+        self.native_work_lock.lock(self.io) catch {};
+        try self.native_work_queue.append(req);
+        self.native_work_lock.unlock(self.io);
+        self.native_work_cond.signal(self.io);
+    }
+
+    pub fn waitForNativeCall(self: *BridgeServer) ?NativeCallRequest {
+        self.native_work_lock.lock(self.io) catch return null;
+        while (self.native_work_queue.items.len == 0) {
+            // Use a 1-second timed wait so we can periodically check if the
+            // browser process is still alive.
+            self.native_work_cond.waitTimeout(self.io, &self.native_work_lock, .{
+                .duration = .{
+                    .raw = .{ .nanoseconds = 1_000_000_000 },
+                    .clock = .awake,
+                },
+            }) catch {
+                // Timeout — check if browser has exited
+                if (self.browser_pid) |pid| {
+                    var status: c_int = 0;
+                    const WNOHANG: c_int = 1;
+                    const result = std.c.waitpid(pid, &status, WNOHANG);
+                    log_mod.logger.info("waitpid({d}): result={d} status={d}", .{ pid, result, status });
+                    if (result != 0) {
+                        // Browser exited (result == pid) or error (result == -1)
+                        log_mod.logger.info("Browser process exited, shutting down", .{});
+                        self.native_work_lock.unlock(self.io);
+                        return null;
+                    }
+                } else {
+                    log_mod.logger.info("No browser_pid set, cannot detect browser exit", .{});
+                }
+                continue;
+            };
+        }
+        const req = self.native_work_queue.orderedRemove(0);
+        self.native_work_lock.unlock(self.io);
+        return req;
+    }
+
+    pub fn executeNativeCall(self: *BridgeServer, req: NativeCallRequest) void {
+        defer self.allocator.free(req.msg_data);
+
+        if (self.native == null) {
+            self.sendError(req.ws, req.token, "No native capabilities loaded") catch {};
+            return;
+        }
+        const nat = self.native.?;
+
+        if (req.is_async) {
+            const async_offset = nat.functions.items.len;
+            if (req.fn_id < async_offset) {
+                self.sendError(req.ws, req.token, "Invalid async function id") catch {};
+                return;
+            }
+            const async_idx = req.fn_id - async_offset;
+            if (async_idx >= nat.async_functions.items.len) {
+                self.sendError(req.ws, req.token, "Async function not found") catch {};
+                return;
+            }
+            const af = nat.async_functions.items[async_idx];
+            const in_ptr: [*]const u8 = if (req.payload.len > 0) req.payload.ptr else @ptrFromInt(0x1);
+            af.func(in_ptr, @intCast(req.payload.len), req.token);
+        } else {
+            const fns_list = nat.allFunctions(self.allocator) catch {
+                self.sendError(req.ws, req.token, "Failed to enumerate functions") catch {};
+                return;
+            };
+            defer self.allocator.free(fns_list);
+
+            if (req.fn_id >= fns_list.len) {
+                self.sendError(req.ws, req.token, "Unknown function id") catch {};
+                return;
+            }
+            const target_fn = fns_list[req.fn_id];
+
+            const raw_res = nat.callRaw(target_fn.name, req.payload) catch |err| {
+                self.sendError(req.ws, req.token, @errorName(err)) catch {};
+                return;
+            };
+            if (raw_res.ptr == null) {
+                self.sendError(req.ws, req.token, "Native function returned null pointer") catch {};
+                return;
+            }
+            const out_bytes = @as([*]const u8, @ptrCast(raw_res.ptr.?))[0..raw_res.len];
+            self.sendResult(req.ws, req.token, StatusOk, out_bytes) catch {};
+            nat.freeOutput(raw_res.ptr);
+        }
     }
 
     pub fn installHostApi(self: *BridgeServer) void {
@@ -512,10 +630,12 @@ pub const BridgeServer = struct {
                 break;
             };
             const msg = msg_opt orelse continue;
-            defer self.allocator.free(msg.data);
             defer self.flushQueuedMessages();
 
-            if (msg.opcode != .binary or msg.data.len < @sizeOf(BridgeFrameHeader)) continue;
+            if (msg.opcode != .binary or msg.data.len < @sizeOf(BridgeFrameHeader)) {
+                self.allocator.free(msg.data);
+                continue;
+            }
 
             const frame = msg.data;
             const header_ptr: *const BridgeFrameHeader = @ptrCast(@alignCast(frame[0..@sizeOf(BridgeFrameHeader)].ptr));
@@ -547,21 +667,28 @@ pub const BridgeServer = struct {
                         self.native_lock.unlock();
                     }
                 }
-                try self.sendAck(ws, token);
+                self.sendAck(ws, token) catch {};
+                self.allocator.free(msg.data);
                 continue;
             }
 
             if (self.native == null) {
-                try self.sendError(ws, token, "No native capabilities loaded");
+                self.sendError(ws, token, "No native capabilities loaded") catch {};
+                self.allocator.free(msg.data);
                 continue;
             }
 
             const nat = self.native.?;
-            const fns_list = try nat.allFunctions(self.allocator);
+            const fns_list = nat.allFunctions(self.allocator) catch {
+                self.sendError(ws, token, "Failed to enumerate functions") catch {};
+                self.allocator.free(msg.data);
+                continue;
+            };
             defer self.allocator.free(fns_list);
 
             if (fn_id >= fns_list.len) {
-                try self.sendError(ws, token, "Unknown function id");
+                self.sendError(ws, token, "Unknown function id") catch {};
+                self.allocator.free(msg.data);
                 continue;
             }
 
@@ -569,53 +696,34 @@ pub const BridgeServer = struct {
 
             if (!self.permissions.isFunctionAllowed(target_fn.name)) {
                 log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{target_fn.name});
-                try self.sendError(ws, token, "Permission denied for function");
+                self.sendError(ws, token, "Permission denied for function") catch {};
+                self.allocator.free(msg.data);
                 continue;
             }
 
             if (target_fn.is_async) {
                 self.pending_async_lock.lock();
-                try self.pending_async.put(token, .{ .ws = ws });
+                self.pending_async.put(token, .{ .ws = ws }) catch {
+                    self.pending_async_lock.unlock();
+                    self.sendError(ws, token, "Failed to register async call") catch {};
+                    self.allocator.free(msg.data);
+                    continue;
+                };
                 self.pending_async_lock.unlock();
+            }
 
-                var found_async: ?native_mod.AsyncFn = null;
-                for (nat.async_functions.items) |af| {
-                    if (std.mem.eql(u8, af.name, target_fn.name)) {
-                        found_async = af;
-                        break;
-                    }
-                }
-
-                if (found_async) |af| {
-                    self.native_lock.lock();
-                    const in_ptr: [*]const u8 = if (payload.len > 0) payload.ptr else @ptrFromInt(0x1);
-                    af.func(in_ptr, @intCast(payload.len), token);
-                    self.native_lock.unlock();
-                } else {
+            // Transfer ownership of msg.data to the request — the main
+            // thread will free it after executing the native call.
+            self.submitNativeCall(token, fn_id, target_fn.is_async, payload, msg.data, ws) catch {
+                if (target_fn.is_async) {
                     self.pending_async_lock.lock();
                     _ = self.pending_async.remove(token);
                     self.pending_async_lock.unlock();
-                    try self.sendError(ws, token, "Async function not found");
                 }
-            } else {
-                self.native_lock.lock();
-                const raw_res = nat.callRaw(target_fn.name, payload) catch |err| {
-                    self.native_lock.unlock();
-                    try self.sendError(ws, token, @errorName(err));
-                    continue;
-                };
-                self.native_lock.unlock();
-
-                if (raw_res.ptr == null) {
-                    try self.sendError(ws, token, "Native function returned null pointer");
-                    continue;
-                }
-
-                const out_bytes = @as([*]const u8, @ptrCast(raw_res.ptr.?))[0..raw_res.len];
-                const send_res = self.sendResult(ws, token, StatusOk, out_bytes);
-                nat.freeOutput(raw_res.ptr);
-                send_res catch break;
-            }
+                self.sendError(ws, token, "Failed to dispatch native call") catch {};
+                self.allocator.free(msg.data);
+                continue;
+            };
         }
     }
 
@@ -755,7 +863,7 @@ test "bridge: manifest filtering based on permissions" {
         .strictOrigin = true,
     };
 
-    var bridge = try BridgeServer.init(alloc, null, "http://localhost:8080", perms);
+    var bridge = try BridgeServer.init(alloc, std.testing.io, null, "http://localhost:8080", perms);
     defer bridge.deinit();
 
     try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));

@@ -1,0 +1,36 @@
+{
+	"loadLibrary": [ "./native/libnative.so" ],
+	"port": 6789,
+	"appId": "135ca1f2-9a6c-4823-9b6f-97cc9249fed2",
+	"fileServer": true,
+	"appDirectory": ".",
+	"permissions": {
+		"functions": [
+			"test_packing",
+			"test_unpacking",
+			"hello"
+		],
+		"strictOrigin": true,
+		"csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*;",
+		"sandbox": {
+			"enabled": true,
+			"allowSubprocess": false,
+			"filesystem": {
+				"allowRead": ["."],
+				"allowWrite": []
+			},
+			"network": {
+				"allowConnect": false,
+				"allowBind": false
+			}
+		}
+	},
+	"variants": {
+		"package": {
+			"appDirectory": "./dist"
+		},
+		"firefox": {
+			"browser": "firefox"
+		}
+	}
+}

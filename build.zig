@@ -97,6 +97,18 @@ pub fn build(b: *std.Build) void {
     const package_step = b.step("package", "Run aerogel packager");
     package_step.dependOn(&run_packager.step);
 
+    // 4b. aerogel-tool (renamed + expanded from aerogel-packager, with libc)
+    const exe_tool = b.addExecutable(.{
+        .name = "aerogel-tool",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src-zig/tool.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.installArtifact(exe_tool);
+
     // ==========================================
     // Native Microapp C Libraries (Zig Build)
     // ==========================================
@@ -129,6 +141,34 @@ pub fn build(b: *std.Build) void {
     copy_demo.step.dependOn(&demo_lib.step);
     const demo_step = b.step("demo-native", "Build demo native shared library");
     demo_step.dependOn(&copy_demo.step);
+
+    // --- 5b. bridge_demo native library (pure Zig) ---
+    const bridge_demo_aerogel_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/aerogel.zig"),
+    });
+    const bridge_demo_mod = b.createModule(.{
+        .root_source_file = b.path("bridge_demo/native/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bridge_demo_mod.addImport("aerogel", bridge_demo_aerogel_mod);
+    const bridge_demo_lib = b.addLibrary(.{
+        .name = "bridge-demo-native",
+        .root_module = bridge_demo_mod,
+        .linkage = .dynamic,
+    });
+    const bridge_demo_dest = if (target_os == .windows)
+        "bridge_demo/native/native.dll"
+    else if (target_os == .macos)
+        "bridge_demo/native/libnative.dylib"
+    else
+        "bridge_demo/native/libnative.so";
+    const copy_bridge_demo = b.addUpdateSourceFiles();
+    copy_bridge_demo.addCopyFileToSource(bridge_demo_lib.getEmittedBin(), bridge_demo_dest);
+    copy_bridge_demo.step.dependOn(&bridge_demo_lib.step);
+    const bridge_demo_step = b.step("bridge-demo-native", "Build bridge_demo native shared library (pure Zig)");
+    bridge_demo_step.dependOn(&copy_bridge_demo.step);
 
     // --- 6. diskspace native library ---
     var diskspace_c_files: std.ArrayList([]const u8) = .empty;
@@ -224,6 +264,7 @@ pub fn build(b: *std.Build) void {
     all_native_step.dependOn(&copy_demo.step);
     all_native_step.dependOn(&copy_diskspace.step);
     all_native_step.dependOn(&copy_gsnode.step);
+    all_native_step.dependOn(&copy_bridge_demo.step);
 
     // Tests (runs with libc)
     const test_mod = b.createModule(.{
@@ -241,4 +282,17 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
+
+    // Runtime unit tests
+    const runtime_test_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/aerogel.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+    const runtime_tests = b.addTest(.{
+        .root_module = runtime_test_mod,
+    });
+    const run_runtime_tests = b.addRunArtifact(runtime_tests);
+    test_step.dependOn(&run_runtime_tests.step);
 }

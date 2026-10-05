@@ -3,24 +3,24 @@
 Aerogel runs a native-code "microapp" inside a real browser window: a native Zig host
 launches a browser, points it at a local web page (its own file server, or a
 Vite dev server), and gives that page's JS a fast, authenticated channel to
-call into a native (C) library. `diskspace`, `gsnode`, and `demo` are three
-such microapps built on the same host.
+call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
+(`demo`) are three such microapps built on the same host.
 
 ## Repo layout
 
 - `src-zig/` — the native Zig host (`main.zig`, `bridge/bridge.zig`, `browser/js_api.zig`,
   `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/file_server.zig`,
   `net/websocket.zig`, `net/raw_http.zig`, `net/socket.zig`, `native.zig`, `config.zig`,
-  `package.zig`, `packager.zig`, `installer.zig`, `util/`).
-- `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` — the native-side and
+  `package.zig`, `tool.zig` (`aerogel-tool`), `installer.zig`, `util/`).
+- `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` / `aerogel.zig` — the native-side and
   JS-side runtime shared by every microapp (the flat-arena schema layer, blob
-  helpers, function export macros).
-- `diskspace/`, `gsnode/`, `demo/` — individual microapps. Each has its own
-  `native/` (C sources built via meson/make) and a Vite+TS frontend.
-- `docs/BRIDGE.md` — deep-dive design doc for the data-plane rewrite (read
+  helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
+- `diskspace/`, `gsnode/`, `bridge_demo/` (`demo/` legacy) — individual microapps. Each has its own
+  `native/` (C or Zig sources) and a Vite+TS frontend.
+- `docs/bridge.md` — deep-dive design doc for the data-plane rewrite (read
   this for full rationale; the summary below is derived from it).
 - `install_demo/` — installer flow prototype.
-- `build.zig` — Zig build definitions for `aerogel-prod`, `aerogel-debug`, `aerogel-packager`, etc.
+- `build.zig` — Zig build definitions for `aerogel-prod`, `aerogel-debug`, `aerogel-tool`, etc.
 
 ## Data architecture: two planes, kept deliberately separate
 
@@ -170,7 +170,7 @@ actually matters:
 
 ### Schema layer (message encoding) — separate concern from the transport
 
-`docs/BRIDGE.md` §4 is explicit that the wire format was never the bottleneck
+`docs/bridge.md` §4 is explicit that the wire format was never the bottleneck
 (transport was) and measures ~33–155 µs/call after the rewrite, payload-size
 mostly free at that scale. Status:
 
@@ -178,11 +178,15 @@ mostly free at that scale. Status:
   `runtime/aerogel.js`, no codegen, no `.proto`, no generated files — layout
   comes from C macros in each app's `native/src/schema.h`, published to the
   browser at handshake time.
-- `demo` and `gsnode` still use **protobuf-c** with their own generated
+- `bridge_demo` runs on the **pure Zig** flat-arena SDK: `runtime/aerogel.zig` +
+  `runtime/aerogel.js`, no codegen, no `.proto` — layout comes from Zig
+  `extern struct` comptime reflection (`AgMsg`/`AgField`), with
+  `aerogel-tool types` generating `aerogel-types.ts` via `TypedBridgeClient`.
+- `gsnode` (and legacy `demo/`) still use **protobuf-c** with their own generated
   `native.h`/`schemas.json`. This is fine and unchanged by the bridge
   rewrite — `callFn` only moves bytes, so it's agnostic to what's inside them.
 - Do not port more apps to protobuf, and do not add a new schema mechanism,
-  without re-reading `docs/BRIDGE.md` §4 — the options (keep protobuf but
+  without re-reading `docs/bridge.md` §4 — the options (keep protobuf but
   runtime-load the JSON descriptor / X-macro reflection / flat arena) and why
   flat arena won for `diskspace` are laid out there.
 
@@ -217,12 +221,13 @@ and shim injection.
 
 ## Working in this repo
 
-- Build host binaries: `zig build` (outputs `aerogel-prod`, `aerogel-debug`, `aerogel`, `aerogel-packager` in `zig-out/bin/`)
+- Build host binaries: `zig build` (outputs `aerogel-prod`, `aerogel-debug`, `aerogel`, `aerogel-tool` in `zig-out/bin/`)
 - Run tests: `zig build test`
 - Package an app: `make package` or `zig build package -- ...`
+- Generate typed bindings: `aerogel-tool types --library ./native/libnative.so --output ./js/aerogel-types.ts`
 - `callFn`'s signature (`name, Uint8Array -> Promise<Uint8Array>`) is a
   contract every app frontend relies on; changes to the framing above it
-  should not require app code changes, per the design goal in `docs/BRIDGE.md`.
+  should not require app code changes, per the design goal in `docs/bridge.md`.
 - Each microapp's `aerogel.cfg.json` sets `fileServer` — check it before assuming
   same-origin behavior; every current app config uses `fileServer: false`
   (Vite serves the page), which is the standalone-bridge-port path.

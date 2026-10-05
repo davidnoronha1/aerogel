@@ -36,41 +36,71 @@
 
 Aerogel separates application execution into two high-performance planes: an embedded streaming HTTP server for web assets and a binary WebSocket dataplane for zero-copy native function dispatch.
 
-### 1. Network & Dataplane Architecture
+### 1. Thread Model & Dataplane Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Client ["Browser Process (Chrome / Firefox)"]
-        HTML[DOM / Web Application]
-        BridgeJS["aerogel.js (Private Closure)"]
-        MetaTag["<meta name='aerogel-bridge-token'> (Purged in <head>)"]
+    subgraph BrowserProcess ["Browser Process (Chrome / Firefox)"]
+        subgraph BrowserMainThread ["Browser Main / Renderer Thread"]
+            UI["Web UI (React / DOM / Canvas)"]
+            DOMHead["DOM Meta Tag (Bridge Token)"]
+            JSBridge["aerogel.js (Private Closure)"]
+        end
     end
 
-    subgraph Host ["Aerogel Host Runtime (Zig)"]
-        HTTP[Streaming HTTP File Server]
-        WSServer[WebSocket Dataplane :PORT/_aerogel/ws]
-        OriginGuard[Strict Origin & Token Validator]
-        BridgeEngine[Bridge Server & Dispatcher]
-        Sandbox[Linux Landlock LSM Sandbox]
+    subgraph HostProcess ["Aerogel Host Process (Zig)"]
+        subgraph MainThread ["Main / Supervisor Thread"]
+            CLI["CLI & Config Loader"]
+            CDP["CDP / Browser Supervisor"]
+        end
+
+        subgraph FileServerThread ["HTTP File Server Thread"]
+            HTTPServer["Streaming HTTP File Server"]
+            ShimInjector["HTML Token & Shim Injector"]
+            BlobServer["Raw Binary Blob Endpoint"]
+        end
+
+        subgraph BridgeThread ["WebSocket Bridge Thread"]
+            WSServer["WebSocket Server (:PORT/_aerogel/ws)"]
+            OriginValidator["Strict Origin & Token Validator"]
+            Gatekeeper["Function Permission Gatekeeper"]
+            TopicQueue["Topic Message Dispatcher"]
+        end
+
+        subgraph WorkerThread ["Sandboxed Worker Thread (Landlock LSM)"]
+            SandboxEnv["Landlock LSM + PR_SET_NO_NEW_PRIVS"]
+            BridgeDispatcher["callRaw Dispatcher"]
+            ArenaAlloc["Monotonic Arena Allocator"]
+        end
     end
 
-    subgraph Native ["Native Dynamic Library (.so / .dll)"]
-        WorkerThread[Sandboxed Native Worker Thread]
-        SyncFuncs[Direct C ABI Functions]
-        AsyncFuncs[Async Workers & Thread Pools]
+    subgraph NativeThreads ["Native Library Threads (libnative.so)"]
+        subgraph NativeExecution ["Native Execution (Inherits Landlock)"]
+            CExport["Exported C ABI Handlers"]
+            AsyncThread["Async Worker Threads (e.g. GStreamer / Scanner)"]
+        end
     end
 
-    HTML -->|HTTP GET /| HTTP
-    HTTP -->|Injects Token + aerogel.js| MetaTag
-    MetaTag -->|Extracts Token & Deletes Node| BridgeJS
+    CLI --> CDP
+    CDP -.->|"Launches Process"| BrowserProcess
 
-    BridgeJS <-->|WebSocket Upgrade + Origin Header| OriginGuard
-    OriginGuard -->|Verified Connection| WSServer
-    WSServer <-->|Binary Frames [Token|FnID|Flags|Payload]| BridgeEngine
-    BridgeEngine -->|Enforces Permissions| Sandbox
-    Sandbox --> WorkerThread
-    WorkerThread --> SyncFuncs
-    WorkerThread --> AsyncFuncs
+    UI -->|"HTTP GET /"| HTTPServer
+    HTTPServer --> ShimInjector
+    ShimInjector -->|"Injects HTML Token"| DOMHead
+    DOMHead -->|"Extracts & Deletes Tag"| JSBridge
+
+    JSBridge <-->|"ws://localhost:PORT/_aerogel/ws"| OriginValidator
+    OriginValidator --> WSServer
+    WSServer <--> Gatekeeper
+    Gatekeeper <-->|"In-Memory Queue"| BridgeDispatcher
+
+    BridgeDispatcher --> SandboxEnv
+    SandboxEnv --> CExport
+    CExport --> ArenaAlloc
+    CExport -.->|"Spawns (Inherits Sandbox)"| AsyncThread
+    AsyncThread -->|"send_message 'topic'"| TopicQueue
+    TopicQueue --> WSServer
+    WSServer --> JSBridge
 ```
 
 ### 2. Binary Framing & Frame Lifecycle
@@ -209,7 +239,8 @@ Comprehensive guides and specifications:
 |---|---|---|
 | **DiskSpace** | High-performance disk usage visualizer with 60 FPS Canvas treemap and in-memory archive inspection. | [diskspace/README.md](diskspace/README.md) |
 | **GSNode** | Node-based GStreamer pipeline designer, registry inspector, and real-time log streamer. | [gsnode/README.md](gsnode/README.md) |
-| **Demo App** | Minimal microapp demonstrating binary message packing, unpacking, and native greetings. | [demo/](demo/) |
+| **Bridge Demo** | Minimal pure-Zig microapp demonstrating flat-arena message packing, `TypedBridgeClient`, and `aerogel-tool` codegen. | [bridge_demo/](bridge_demo/) |
+| **Demo App** | Legacy protobuf-C demo (kept for reference; use `bridge_demo` for new development). | [demo/](demo/) |
 | **Install Demo** | Example illustrating progressive web app (PWA) installation and desktop shortcut integration. | [install_demo/](install_demo/) |
 
 ---
@@ -224,14 +255,17 @@ Comprehensive guides and specifications:
 
 ## Building and Usage
 
-### 1. Build the Aerogel Runtime & Packager
+### 1. Build the Aerogel Runtime & Tool
 
 ```bash
-# Build development runtime
+# Build development runtime and aerogel-tool
 make build
 
 # Build production runtime (stripped ReleaseSmall)
 make build-prod
+
+# Generate typed bindings for the pure-Zig bridge demo
+make -C bridge_demo generate-types  # or: aerogel-tool types --library bridge_demo/native/libnative.so --output bridge_demo/js/aerogel-types.ts
 ```
 
 ### 2. Package a Microapp into a Standalone Binary
@@ -255,23 +289,25 @@ make -C diskspace package
 
 ```text
 aerogel/
-├── src-zig/              # Aerogel host runtime & packager written in Zig
+├── src-zig/              # Aerogel host runtime & tool written in Zig
 │   ├── main.zig          # CLI entry point and microapp lifecycle runner
 │   ├── config.zig        # Configuration parser, variant merger, and permissions validator
 │   ├── package.zig       # Self-extracting archive reader and single-binary unpacker
-│   ├── packager.zig      # Solid archive packager and payload compressor
+│   ├── tool.zig          # Unified CLI: package / inspect / unpack / types (TypeScript codegen)
 │   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, and blob server
 │   ├── browser/          # CDP / BiDi browser launcher and JS API shim generation
 │   ├── server/           # Embedded streaming HTTP file server with strict origin guards
 │   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
 │   └── security/         # Linux Landlock LSM per-thread sandboxing
-├── runtime/              # Zero-copy C ABI headers and client-side bridge runtime
-│   ├── aerogel.h         # Flat memory arena allocator and struct wire descriptors
-│   ├── aerogel_export.h  # RPC export dispatcher macros
+├── runtime/              # Zero-copy ABI headers and client-side bridge runtime
+│   ├── aerogel.h         # Flat memory arena allocator (C) and struct wire descriptors
+│   ├── aerogel.zig       # Pure-Zig SDK: arena, reflection, comptime exportLibrary
+│   ├── aerogel_export.h  # RPC export dispatcher macros (C)
 │   └── aerogel.js        # JavaScript runtime with JIT accessor compiler and frame decoder
 ├── diskspace/            # DiskSpace microapp (React Canvas + C libarchive engine)
 ├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
-├── demo/                 # Minimal example microapp
+├── bridge_demo/          # Minimal pure-Zig microapp (TypedBridgeClient demo)
+├── demo/                 # Legacy protobuf-C demo (reference)
 └── install_demo/         # Installer and PWA desktop shortcut demo
 ```
 

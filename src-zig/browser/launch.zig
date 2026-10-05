@@ -25,6 +25,7 @@ pub fn launchWithDebugging(
     io: std.Io,
     environ: *const std.process.Environ.Map,
     options: LaunchOptions,
+    browser_pid: ?*std.c.pid_t,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -133,10 +134,8 @@ pub fn launchWithDebugging(
     const shim_source = try js_api.buildJSApiSource(arena_alloc, bridge_url, bridge_origin, bridge_token);
 
     var cdp_session_opt: ?cdp.CdpSession = null;
-    defer if (cdp_session_opt) |*s| s.close();
 
     var bidi_session_opt: ?bidi.BidiSession = null;
-    defer if (bidi_session_opt) |*s| s.close();
 
     if (resolved_engine == .firefox) {
         log_mod.logger.info("Spawning Firefox with debug port {d}", .{debug_port});
@@ -154,8 +153,10 @@ pub fn launchWithDebugging(
             return err;
         };
 
-        log_mod.logger.info("Browser active and attached. Waiting for window close...", .{});
-        _ = try child.wait(io);
+        log_mod.logger.info("Browser active and attached.", .{});
+        if (browser_pid) |bp| {
+            if (child.id) |id| bp.* = id;
+        }
     } else {
         log_mod.logger.info("Spawning Chromium with CDP pipes", .{});
         var spawned = try platform.spawnBrowserWithPipes(arena_alloc, argv.items);
@@ -210,9 +211,11 @@ pub fn launchWithDebugging(
             }
         }
 
-        log_mod.logger.info("Browser active and attached. Waiting for window close...", .{});
-        try spawned.wait();
+        log_mod.logger.info("Browser active and attached.", .{});
+        if (browser_pid) |bp| {
+            bp.* = spawned.pid;
+        }
     }
 
-    log_mod.logger.info("Browser window closed. Exiting.", .{});
+    log_mod.logger.info("Browser launched successfully.", .{});
 }

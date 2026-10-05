@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aerogel Bridge Demo</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #222; }
+        h2 { margin-top: 0; color: #1a1a2e; }
+        .btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+        button { padding: 0.45rem 1rem; border: 1px solid #ccc; border-radius: 6px; background: #f5f5f5; cursor: pointer; font-size: 14px; }
+        button:hover { background: #e8e8f0; border-color: #aaa; }
+        #clearOutput { color: #888; }
+        #output {
+            background: #111;
+            color: #ddd;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            height: 65vh;
+            overflow-y: auto;
+            font: 13px/1.6 ui-monospace, monospace;
+            white-space: pre-wrap;
+        }
+        #output .ts { color: #666; }
+        #output .call { color: #7cc7ff; }
+        #output .ok { color: #8fd68f; }
+        #output .err { color: #ff8f8f; }
+    </style>
+</head>
+<body>
+    <h2>🌬️ Aerogel Bridge Demo (Pure Zig)</h2>
+    <div class="btn-row">
+        <button id="helloBtn">Hello Test</button>
+        <button id="packingBtn">Packing Test</button>
+        <button id="unpackingBtn">Unpacking Test</button>
+        <button id="bridgeTest">Test Bridge (send)</button>
+        <button id="clearOutput">Clear</button>
+    </div>
+    <div id="output"></div>
+
+    <script>
+        const output = document.getElementById("output");
+
+        window.agLog = function (kind, ...parts) {
+            const line = document.createElement("div");
+            const ts = new Date().toLocaleTimeString();
+            const msg = parts.join(" ");
+            line.innerHTML = `<span class="ts">[${ts}]</span> <span class="${kind}">${msg}</span>`;
+            output.appendChild(line);
+            output.scrollTop = output.scrollHeight;
+        };
+
+        document.getElementById("clearOutput").addEventListener("click", () => {
+            output.innerHTML = "";
+        });
+
+        document.getElementById("bridgeTest").addEventListener("click", async () => {
+            window.agLog("call", 'send("hello", ...)');
+            try {
+                await window["🦆"].send("hello", new TextEncoder().encode("hello from the page"));
+                window.agLog("ok", "sent ok");
+            } catch (e) {
+                window.agLog("err", "error: " + e.message);
+            }
+        });
+    </script>
+    <script src="js_dist/app.js"></script>
+</body>
+</html>

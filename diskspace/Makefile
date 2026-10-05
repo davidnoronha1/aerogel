@@ -67,7 +67,7 @@ build-host:
 # Runs standalone with zero flags and nothing else installed (`./diskspace-package`).
 package: build-native build-frontend build-host
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager \
+	../zig-out/bin/aerogel-tool package \
 		--config ./aerogel.cfg.json \
 		--buildPackage ./diskspace-package \
 		--aerogelBinary ../zig-out/bin/aerogel-prod
@@ -75,7 +75,7 @@ package: build-native build-frontend build-host
 package-debug: build-native build-frontend
 	$(MAKE) -C .. build-debug
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager \
+	../zig-out/bin/aerogel-tool package \
 		--config ./aerogel.cfg.json \
 		--debug \
 		--buildPackage ./diskspace-package-debug \
@@ -83,13 +83,11 @@ package-debug: build-native build-frontend
 
 inspect:
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager \
-		--inspect ./diskspace-package
+	../zig-out/bin/aerogel-tool inspect ./diskspace-package
 
 unpack:
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager \
-		--unpack ./diskspace-package
+	../zig-out/bin/aerogel-tool unpack ./diskspace-package
 
 run-package: package
 	./diskspace-package

@@ -21,27 +21,27 @@ DiskSpace is a high-performance disk usage visualizer and in-memory archive insp
 ```mermaid
 flowchart TD
     subgraph Frontend ["Web UI (React + Canvas)"]
-        UI[Treemap Canvas View]
-        Hook[useScan / Services]
-        BridgeClient[window.aerogel / JS Bridge]
+        UI["Treemap Canvas View"]
+        Hook["useScan / Services"]
+        BridgeClient["window.aerogel / JS Bridge"]
     end
 
     subgraph Host ["Aerogel Runtime (Zig)"]
-        WS[WebSocket Dataplane :5174]
-        BridgeServer[Bridge Server]
+        WS["WebSocket Dataplane (:5174)"]
+        BridgeServer["Bridge Server"]
     end
 
     subgraph Native ["Native C Library (libnative.so)"]
-        Scanner[Multi-Threaded Scanner]
-        ArchiveEngine[libarchive In-Memory Parser]
-        Arena[Flat Arena Allocator]
+        Scanner["Multi-Threaded Scanner"]
+        ArchiveEngine["libarchive In-Memory Parser"]
+        Arena["Flat Arena Allocator"]
     end
 
     UI --> Hook
     Hook --> BridgeClient
-    BridgeClient <-->|Binary RPC| WS
+    BridgeClient <-->|"Binary RPC"| WS
     WS <--> BridgeServer
-    BridgeServer <-->|C ABI / dlopen| Native
+    BridgeServer <-->|"C ABI / dlopen"| Native
     Scanner --> Arena
     ArchiveEngine --> Arena
 ```
