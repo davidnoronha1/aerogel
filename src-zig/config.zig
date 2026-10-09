@@ -486,9 +486,9 @@ test "config: load and verify all demo project permissions" {
         try std.testing.expectEqual(true, cfg.permissions.sandbox.network.allowBind);
     }
 
-    // 4. install_demo
+    // 4. demos/install_demo
     {
-        var cfg = try Config.fromFile(alloc, io, "install_demo/aerogel.cfg.json", null);
+        var cfg = try Config.fromFile(alloc, io, "demos/install_demo/aerogel.cfg.json", null);
         defer cfg.deinit();
         try std.testing.expectEqualStrings("aerogel-demo-c51f4156", cfg.appId.?);
         try std.testing.expect(!cfg.permissions.isFunctionAllowed("any_custom_function"));

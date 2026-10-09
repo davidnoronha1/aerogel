@@ -689,17 +689,17 @@ test "file_server: isPathAllowed access control" {
     const io = std.testing.io;
 
     const allowed = [_][]const u8{"/tmp/custom_allowed"};
-    var fs = try FileServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "install_demo/hello" }, null, "install_demo", &allowed);
+    var fs = try FileServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, null, "demos/install_demo", &allowed);
     defer fs.deinit();
 
     const cwd = try std.process.currentPathAlloc(io, alloc);
     defer alloc.free(cwd);
 
-    const valid_child = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "install_demo", "hello", "index.html" });
+    const valid_child = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "demos/install_demo", "hello", "index.html" });
     defer alloc.free(valid_child);
     try std.testing.expect(fs.isPathAllowed(valid_child));
 
-    const valid_shared = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "install_demo", "icon.svg" });
+    const valid_shared = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "demos/install_demo", "icon.svg" });
     defer alloc.free(valid_shared);
     try std.testing.expect(fs.isPathAllowed(valid_shared));
 

@@ -1,0 +1,6 @@
+[submodule "diskspace"]
+	path = diskspace
+	url = https://github.com/davidnoronha1/diskspace.git
+[submodule "gsnode"]
+	path = gsnode
+	url = https://github.com/davidnoronha1/gsnode.git

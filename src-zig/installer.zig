@@ -162,7 +162,7 @@ test "installer: installApp, isInstalled, and uninstallApp" {
     };
 
     const io = std.testing.io;
-    try installApp(alloc, io, &env_map, &cfg, "install_demo/aerogel.cfg.json", "install_demo");
+    try installApp(alloc, io, &env_map, &cfg, "demos/install_demo/aerogel.cfg.json", "demos/install_demo");
     try std.testing.expect(isInstalled(alloc, io, &env_map, &cfg));
 
     const p = try platform.getShortcutPath(alloc, &env_map, cfg.appId.?, cfg.appName.?);

@@ -239,9 +239,9 @@ Comprehensive guides and specifications:
 |---|---|---|
 | **DiskSpace** | High-performance disk usage visualizer with 60 FPS Canvas treemap and in-memory archive inspection. | [diskspace/README.md](diskspace/README.md) |
 | **GSNode** | Node-based GStreamer pipeline designer, registry inspector, and real-time log streamer. | [gsnode/README.md](gsnode/README.md) |
-| **Bridge Demo** | Minimal pure-Zig microapp demonstrating flat-arena message packing, `TypedBridgeClient`, and `aerogel-tool` codegen. | [bridge_demo/](bridge_demo/) |
-| **Demo App** | Legacy protobuf-C demo (kept for reference; use `bridge_demo` for new development). | [demo/](demo/) |
-| **Install Demo** | Example illustrating progressive web app (PWA) installation and desktop shortcut integration. | [install_demo/](install_demo/) |
+| **Bridge Demo** | Minimal pure-Zig microapp demonstrating flat-arena message packing, `TypedBridgeClient`, and `aerogel-tool` codegen. | [bridge_demo/](demos/bridge_demo/) |
+| **Demo App** | Legacy protobuf-C demo (kept for reference; use `bridge_demo` for new development). | [demos/pb_demo/](demos/pb_demo/) |
+| **Install Demo** | Example illustrating progressive web app (PWA) installation and desktop shortcut integration. | [install_demo/](demos/install_demo/) |
 
 ---
 
@@ -265,7 +265,7 @@ make build
 make build-prod
 
 # Generate typed bindings for the pure-Zig bridge demo
-make -C bridge_demo generate-types  # or: aerogel-tool types --library bridge_demo/native/libnative.so --output bridge_demo/js/aerogel-types.ts
+make -C demos/bridge_demo generate-types  # or: aerogel-tool types --library demos/bridge_demo/native/libnative.so --output demos/bridge_demo/js/aerogel-types.ts
 ```
 
 ### 2. Package a Microapp into a Standalone Binary
@@ -306,9 +306,10 @@ aerogel/
 │   └── aerogel.js        # JavaScript runtime with JIT accessor compiler and frame decoder
 ├── diskspace/            # DiskSpace microapp (React Canvas + C libarchive engine)
 ├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
-├── bridge_demo/          # Minimal pure-Zig microapp (TypedBridgeClient demo)
-├── demo/                 # Legacy protobuf-C demo (reference)
-└── install_demo/         # Installer and PWA desktop shortcut demo
+└── demos/
+    ├── bridge_demo/      # Minimal pure-Zig microapp (TypedBridgeClient demo)
+    ├── pb_demo/          # Legacy protobuf-C demo (reference)
+    └── install_demo/     # Installer and PWA desktop shortcut demo
 ```
 
 ---

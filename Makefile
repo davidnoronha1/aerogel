@@ -23,7 +23,7 @@ run-diskspace: build-native
 	zig build run -- --workingDir diskspace --config aerogel.cfg.json
 
 run-bridge-demo: build-native
-	zig build run -- --workingDir bridge_demo --config aerogel.cfg.json
+	zig build run -- --workingDir demos/bridge_demo --config aerogel.cfg.json
 
 run-demo: run-bridge-demo
 
@@ -37,8 +37,8 @@ bringup: build-native
 	zig build run -- --workingDir pwa-test --config aerogel.cfg.json
 
 package: build-prod
-	$(MAKE) -C bridge_demo build
-	zig-out/bin/aerogel-tool package --workingDir bridge_demo --config aerogel.cfg.json \
+	$(MAKE) -C demos/bridge_demo build
+	zig-out/bin/aerogel-tool package --workingDir demos/bridge_demo --config aerogel.cfg.json \
 		--buildPackage demo-app \
 		--aerogelBinary zig-out/bin/aerogel-prod
 
@@ -46,8 +46,8 @@ package-diskspace: build-prod
 	$(MAKE) -C diskspace package
 
 package-debug: build-debug
-	$(MAKE) -C bridge_demo build
-	zig-out/bin/aerogel-tool package --workingDir bridge_demo --config aerogel.cfg.json \
+	$(MAKE) -C demos/bridge_demo build
+	zig-out/bin/aerogel-tool package --workingDir demos/bridge_demo --config aerogel.cfg.json \
 		--debug \
 		--buildPackage demo-app-debug \
 		--aerogelBinary zig-out/bin/aerogel-debug
@@ -57,7 +57,7 @@ test:
 
 clean:
 	rm -rf zig-out .zig-cache demo-app* diskspace-package* \
-		demo/native/libnative.so \
-		bridge_demo/native/libnative.so bridge_demo/native/libnative.dylib bridge_demo/native/native.dll \
-		bridge_demo/js_dist bridge_demo/dist bridge_demo/js/aerogel-types.ts \
+		demos/pb_demo/native/libnative.so \
+		demos/bridge_demo/native/libnative.so demos/bridge_demo/native/libnative.dylib demos/bridge_demo/native/native.dll \
+		demos/bridge_demo/js_dist demos/bridge_demo/dist demos/bridge_demo/js/aerogel-types.ts \
 		diskspace/native/libnative.* gsnode/native/libnative.*
