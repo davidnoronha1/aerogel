@@ -58,6 +58,6 @@ test:
 clean:
 	rm -rf zig-out .zig-cache demo-app* diskspace-package* \
 		demos/pb_demo/native/libnative.so \
-		demos/bridge_demos/pb_demo/native/libnative.so demos/bridge_demo/native/libnative.dylib demos/bridge_demo/native/native.dll \
+		demos/bridge_demo/native/libnative.so demos/bridge_demo/native/libnative.dylib demos/bridge_demo/native/native.dll \
 		demos/bridge_demo/js_dist demos/bridge_demo/dist demos/bridge_demo/js/aerogel-types.ts \
 		diskspace/native/libnative.* gsnode/native/libnative.*
