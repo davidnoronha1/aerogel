@@ -6,7 +6,7 @@ build-native:
 	cd native && zig build
 
 generate-types: build-native
-	../zig-out/bin/aerogel-tool types --library ./native/libnative.so --output ./js/aerogel-types.ts
+	../../zig-out/bin/aerogel-tool types --library ./native/libnative.so --output ./js/aerogel-types.ts
 
 build-js:
 	bun build js/app.ts --bundle --outdir=js_dist --target=browser
@@ -18,7 +18,7 @@ build: build-native generate-types build-js
 
 run: build-native
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel --config aerogel.cfg.json
+	../../zig-out/bin/aerogel --config aerogel.cfg.json
 
 clean:
 	rm -rf js_dist dist native/libnative.so native/libnative.dylib native/native.dll native/.zig-cache

@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const target_os = target.result.os.tag;
 
     const aerogel_mod = b.createModule(.{
-        .root_source_file = b.path("../../runtime/aerogel.zig"),
+        .root_source_file = b.path("../../../runtime/aerogel.zig"),
     });
 
     const mod = b.createModule(.{

@@ -15,11 +15,11 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 - `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` / `aerogel.zig` — the native-side and
   JS-side runtime shared by every microapp (the flat-arena schema layer, blob
   helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
-- `diskspace/`, `gsnode/`, `bridge_demo/` (`demo/` legacy) — individual microapps. Each has its own
+- `diskspace/`, `gsnode/`, `demos/bridge_demo/` (`demos/pb_demo/` legacy) — individual microapps. Each has its own
   `native/` (C or Zig sources) and a Vite+TS frontend.
 - `docs/bridge.md` — deep-dive design doc for the data-plane rewrite (read
   this for full rationale; the summary below is derived from it).
-- `install_demo/` — installer flow prototype.
+- `demos/install_demo/` — installer flow prototype.
 - `build.zig` — Zig build definitions for `aerogel-prod`, `aerogel-debug`, `aerogel-tool`, etc.
 
 ## Data architecture: two planes, kept deliberately separate

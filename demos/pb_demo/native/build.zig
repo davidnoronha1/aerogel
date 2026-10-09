@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.addIncludePath(b.path("src"));
-    mod.addIncludePath(b.path("../../runtime"));
+    mod.addIncludePath(b.path("../../../runtime"));
     mod.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &.{

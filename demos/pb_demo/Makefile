@@ -23,23 +23,23 @@ build: build-proto build-native build-js
 
 run: build-native
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel --config aerogel.cfg.json
+	../../zig-out/bin/aerogel --config aerogel.cfg.json
 
 run-firefox: build-native
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel --config aerogel.cfg.json --variant firefox
+	../../zig-out/bin/aerogel --config aerogel.cfg.json --variant firefox
 
 package: build
 	$(MAKE) -C .. build-prod
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
-		--buildPackage ../demo-app \
-		--aerogelBinary ../zig-out/bin/aerogel-prod
+	../../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
+		--buildPackage ../../demo-app \
+		--aerogelBinary ../../zig-out/bin/aerogel-prod
 
 package-debug: build
 	$(MAKE) -C .. build-debug
 	$(MAKE) -C .. build
-	../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
+	../../zig-out/bin/aerogel-packager --config aerogel.cfg.json \
 		--debug \
-		--buildPackage ../demo-app-debug \
-		--aerogelBinary ../zig-out/bin/aerogel-debug
+		--buildPackage ../../demo-app-debug \
+		--aerogelBinary ../../zig-out/bin/aerogel-debug

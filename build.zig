@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("runtime/aerogel.zig"),
     });
     const bridge_demo_mod = b.createModule(.{
-        .root_source_file = b.path("bridge_demo/native/src/main.zig"),
+        .root_source_file = b.path("demos/bridge_demo/native/src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -159,11 +159,11 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
     });
     const bridge_demo_dest = if (target_os == .windows)
-        "bridge_demo/native/native.dll"
+        "demos/bridge_demo/native/native.dll"
     else if (target_os == .macos)
-        "bridge_demo/native/libnative.dylib"
+        "demos/bridge_demo/native/libnative.dylib"
     else
-        "bridge_demo/native/libnative.so";
+        "demos/bridge_demo/native/libnative.so";
     const copy_bridge_demo = b.addUpdateSourceFiles();
     copy_bridge_demo.addCopyFileToSource(bridge_demo_lib.getEmittedBin(), bridge_demo_dest);
     copy_bridge_demo.step.dependOn(&bridge_demo_lib.step);
