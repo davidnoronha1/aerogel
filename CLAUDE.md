@@ -8,8 +8,9 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 
 ## Repo layout
 
-- `src-zig/` — the native Zig host (`main.zig`, `bridge/bridge.zig`, `browser/js_api.zig`,
-  `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/file_server.zig`,
+- `src-zig/` — the native Zig host (`main.zig`, `lib.zig` public package API, `app.zig` app
+  lifecycle, `bridge/bridge.zig`, `browser/js_api.zig`,
+  `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/http_server.zig`,
   `net/websocket.zig`, `net/raw_http.zig`, `net/socket.zig`, `native.zig`, `config.zig`,
   `package.zig`, `tool.zig` (`aerogel-tool`), `installer.zig`, `util/`).
 - `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` / `aerogel.zig` — the native-side and

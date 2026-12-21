@@ -1,0 +1,73 @@
+//! Aerogel public library API.
+//!
+//! Add Aerogel as a Zig package dependency and build an app with:
+//!
+//! ```zig
+//! const std = @import("std");
+//! const aerogel = @import("aerogel");
+//!
+//! pub fn main(init: std.process.Init) !void {
+//!     const app = try aerogel.App.init(init, .{
+//!         .config = .{
+//!             .appId = "my-app",
+//!             .port = 8080,
+//!         },
+//!         .working_dir = ".",
+//!     });
+//!     defer app.deinit();
+//!
+//!     try app.server.?.get("/api/health", health);
+//!     try app.run();
+//! }
+//!
+//! fn health(req: *aerogel.Request, res: *aerogel.Response) anyerror!void {
+//!     _ = req;
+//!     try res.text("ok");
+//! }
+//! ```
+//!
+//! Middleware runs in registration order. `HTTPServer.addDefaultMiddleware()`
+//! appends the built-in `ws_handler` and static `file_server` handlers last,
+//! so custom middleware and route shortcuts added after `App.init` run first.
+
+const app_mod = @import("app.zig");
+const config_mod = @import("config.zig");
+const bridge_mod = @import("bridge/bridge.zig");
+const server_mod = @import("server/http_server.zig");
+const package_mod = @import("package.zig");
+const installer_mod = @import("installer.zig");
+const sandbox_mod = @import("security/sandbox.zig");
+
+pub const AEROGEL_VERSION = "0.0.1";
+
+/// App lifecycle, config loading, embedded package detection, browser launch,
+/// native library loading, and default installer hooks.
+pub const App = app_mod.App;
+pub const Options = app_mod.Options;
+
+/// Configuration types.
+pub const Config = config_mod.Config;
+pub const PermissionsConfig = config_mod.PermissionsConfig;
+pub const PermissionsDisk = config_mod.PermissionsDisk;
+pub const SandboxConfig = sandbox_mod.SandboxConfig;
+pub const SandboxDisk = sandbox_mod.SandboxDisk;
+
+/// Express-style HTTP server and middleware types.
+pub const HTTPServer = server_mod.HTTPServer;
+pub const Request = server_mod.Request;
+pub const Response = server_mod.Response;
+pub const Middleware = server_mod.Middleware;
+pub const Next = server_mod.Next;
+pub const AssetSource = server_mod.AssetSource;
+pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
+pub const SimpleMiddlewareFn = server_mod.SimpleMiddlewareFn;
+pub const RouteHandlerFn = server_mod.RouteHandlerFn;
+pub const PlainHandlerFn = server_mod.PlainHandlerFn;
+
+/// Bridge and package access for advanced consumers/custom hooks.
+pub const BridgeServer = bridge_mod.BridgeServer;
+pub const Bridge = BridgeServer;
+pub const PackageReader = package_mod.PackageReader;
+
+/// Installer helpers used by the default install/uninstall hooks.
+pub const installer = installer_mod;

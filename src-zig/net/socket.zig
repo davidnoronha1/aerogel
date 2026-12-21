@@ -38,7 +38,10 @@ pub const Socket = struct {
     pub fn read(self: Socket, io: Io, buf: []u8) !usize {
         if (buf.len == 0) return 0;
         var slice = [1][]u8{buf};
-        return self.stream.read(io, &slice) catch return error.ReadFailed;
+        return self.stream.read(io, &slice) catch |err| switch (err) {
+            error.ConnectionResetByPeer => return 0,
+            else => return error.ReadFailed,
+        };
     }
 
     pub fn readTimeout(self: Socket, io: Io, buf: []u8, timeout_ms: i32) !usize {
@@ -56,13 +59,14 @@ pub const Socket = struct {
             .data = &slice,
         } }, timeout) catch |err| switch (err) {
             error.Timeout => return error.Timeout,
-            error.Canceled => return error.Timeout,
+            error.Canceled => return error.Canceled,
             else => return error.ReadFailed,
         };
-        return res.net_read catch |err| switch (err) {
-            error.ConnectionResetByPeer => 0,
-            else => error.ReadFailed,
+        const read_result = res.net_read catch |err| switch (err) {
+            error.ConnectionResetByPeer => return 0,
+            else => return error.ReadFailed,
         };
+        return read_result.data_len;
     }
 
     pub fn readAll(self: Socket, io: Io, buf: []u8) !void {

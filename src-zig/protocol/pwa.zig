@@ -20,7 +20,7 @@ const platform = @import("../util/platform.zig");
 // `--enable-devtools-pwa-handler` + pipe or browser CDP session.
 //
 // Aerogel's file server already rewrites `manifest.json` start_url/scope
-// (`server/file_server.zig:298`) so the manifest is host-controlled;
+// (`server/http_server.zig`) so the manifest is host-controlled;
 // this module provides the CDP side to install that manifest as a PWA
 // instead of the current shortcut-wrap hack (`installer.zig:7`).
 
@@ -114,7 +114,7 @@ pub fn resolveManifestId(
     // Already absolute (has scheme)
     if (std.mem.indexOf(u8, raw, "://") != null) {
         // Rewrite legacy http://localhost:8080 placeholder that
-        // file_server.zig:307 already rewrites for served manifest.
+        // http_server.zig already rewrites it for the served manifest.
         if (std.mem.startsWith(u8, raw, "http://localhost:8080")) {
             return std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, raw["http://localhost:8080".len..] });
         }

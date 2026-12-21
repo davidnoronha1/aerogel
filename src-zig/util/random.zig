@@ -43,25 +43,13 @@ pub fn secureRandomU64() u64 {
 pub fn randomHex(comptime len: usize) [len * 2]u8 {
     var raw: [len]u8 = undefined;
     fillRandomBytes(&raw);
-    var hex: [len * 2]u8 = undefined;
-    const hex_digits = "0123456789abcdef";
-    for (raw, 0..) |b, idx| {
-        hex[idx * 2] = hex_digits[b >> 4];
-        hex[idx * 2 + 1] = hex_digits[b & 0x0f];
-    }
-    return hex;
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 pub fn secureRandomHex(comptime len: usize) [len * 2]u8 {
     var raw: [len]u8 = undefined;
     fillSecureRandomBytes(&raw);
-    var hex: [len * 2]u8 = undefined;
-    const hex_digits = "0123456789abcdef";
-    for (raw, 0..) |b, idx| {
-        hex[idx * 2] = hex_digits[b >> 4];
-        hex[idx * 2 + 1] = hex_digits[b & 0x0f];
-    }
-    return hex;
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 test "DefaultPrng random generation" {

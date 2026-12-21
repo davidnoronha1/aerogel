@@ -20,7 +20,7 @@ pub const ParsedUrl = struct {
 pub fn parseHttpUrl(url: []const u8) !ParsedUrl {
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
     const host = if (uri.host) |h| h.percent_encoded else return error.InvalidUrl;
-    const port = uri.port orelse if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "wss://")) @as(u16, 443) else 80;
+    const port = uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https") or std.ascii.eqlIgnoreCase(uri.scheme, "wss")) @as(u16, 443) else 80;
     const path = if (uri.path.percent_encoded.len > 0) uri.path.percent_encoded else "/";
     return .{
         .host = host,

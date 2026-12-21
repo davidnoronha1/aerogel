@@ -3,8 +3,6 @@ const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const ws_mod = @import("../net/websocket.zig");
 const WebSocket = ws_mod.WebSocket;
-const socket_mod = @import("../net/socket.zig");
-const Socket = socket_mod.Socket;
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const sync = @import("../util/sync.zig");
@@ -53,12 +51,12 @@ pub const FunctionManifest = struct {
     name: []const u8,
     inputType: []const u8,
     outputType: []const u8,
-    @"async": bool,
+    async: bool,
 };
 
 pub const FieldManifest = struct {
     name: []const u8,
-    @"type": u16,
+    type: u16,
     elem: u16,
     offset: u32,
     msg: ?[]const u8 = null,
@@ -164,6 +162,7 @@ pub const BridgeServer = struct {
         const hex_secret = random_mod.randomHex(16);
 
         const self = try allocator.create(BridgeServer);
+        errdefer allocator.destroy(self);
         self.* = BridgeServer{
             .allocator = allocator,
             .io = io,
@@ -389,7 +388,7 @@ pub const BridgeServer = struct {
                     .name = f.name,
                     .inputType = f.inputType,
                     .outputType = f.outputType,
-                    .@"async" = f.is_async,
+                    .async = f.is_async,
                 });
             }
 
@@ -398,7 +397,7 @@ pub const BridgeServer = struct {
                 for (m.fields) |f| {
                     try field_manifests.append(.{
                         .name = f.name,
-                        .@"type" = f.type,
+                        .type = f.type,
                         .elem = f.elem_type,
                         .offset = f.offset,
                         .msg = f.msg,
@@ -437,7 +436,10 @@ pub const BridgeServer = struct {
             .mime = mime_dupe,
             .owned = owned,
             .expires = time_mod.milliTimestamp() + 300_000,
-        }) catch return 0;
+        }) catch {
+            self.allocator.free(mime_dupe);
+            return 0;
+        };
 
         return id;
     }
@@ -537,10 +539,12 @@ pub const BridgeServer = struct {
         }
         self.connections_lock.lock();
         defer self.connections_lock.unlock();
+        var frame_buf: std.ArrayList(u8) = .empty;
+        defer frame_buf.deinit(self.allocator);
         for (to_send) |m| {
             const frame_len = 10 + m.topic.len + m.data.len;
-            const frame = self.allocator.alloc(u8, frame_len) catch continue;
-            defer self.allocator.free(frame);
+            frame_buf.resize(self.allocator, frame_len) catch continue;
+            const frame = frame_buf.items;
             std.mem.writeInt(u32, frame[0..4], 0, .little);
             std.mem.writeInt(u16, frame[4..6], StatusMessage, .little);
             std.mem.writeInt(u16, frame[6..8], 0, .little);
@@ -793,9 +797,9 @@ pub const BridgeServer = struct {
         try ws.send(.binary, frame);
     }
 
-    pub fn serveBlob(self: *BridgeServer, io: std.Io, sock: Socket, id_str: []const u8, headers: []const u8) !void {
+    pub fn serveBlob(self: *BridgeServer, res: anytype, id_str: []const u8, accept_gzip: bool) !void {
         const id = std.fmt.parseInt(u64, id_str, 10) catch {
-            try sock.writeAll(io, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+            try res.sendEmpty(404);
             return;
         };
 
@@ -804,7 +808,7 @@ pub const BridgeServer = struct {
         self.blobs_lock.unlock();
 
         const handle_kv = handle_opt orelse {
-            try sock.writeAll(io, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+            try res.sendEmpty(404);
             return;
         };
 
@@ -821,37 +825,20 @@ pub const BridgeServer = struct {
         else
             &[_]u8{};
 
-        const is_gzip_accepted = std.mem.indexOf(u8, headers, "gzip") != null;
         const is_compressible = compress_mod.isCompressibleMime(handle.mime) and handle.len > CompressionThreshold;
 
-        if (is_compressible and is_gzip_accepted) {
+        if (is_compressible and accept_gzip) {
             if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
                 defer self.allocator.free(gz);
-                var res_hdr: [512]u8 = undefined;
-                const hdr = try std.fmt.bufPrint(&res_hdr,
-                    "HTTP/1.1 200 OK\r\n" ++
-                        "Content-Type: {s}\r\n" ++
-                        "Content-Encoding: gzip\r\n" ++
-                        "Content-Length: {d}\r\n" ++
-                        "Connection: close\r\n\r\n",
-                    .{ handle.mime, gz.len },
-                );
-                try sock.writeAll(io, hdr);
-                try sock.writeAll(io, gz);
+                try res.sendWithHeaderSlice(200, gz, &.{
+                    .{ .name = "Content-Type", .value = handle.mime },
+                    .{ .name = "Content-Encoding", .value = "gzip" },
+                });
                 return;
             }
         }
 
-        var res_hdr: [512]u8 = undefined;
-        const hdr = try std.fmt.bufPrint(&res_hdr,
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: {s}\r\n" ++
-                "Content-Length: {d}\r\n" ++
-                "Connection: close\r\n\r\n",
-            .{ handle.mime, handle.len },
-        );
-        try sock.writeAll(io, hdr);
-        try sock.writeAll(io, data);
+        try res.send(200, handle.mime, data);
     }
 };
 

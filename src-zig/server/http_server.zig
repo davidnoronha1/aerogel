@@ -1,0 +1,1238 @@
+const std = @import("std");
+const bridge_mod = @import("../bridge/bridge.zig");
+const BridgeServer = bridge_mod.BridgeServer;
+const package_mod = @import("../package.zig");
+const PackageReader = package_mod.PackageReader;
+const mime = @import("../util/mime.zig");
+const socket_mod = @import("../net/socket.zig");
+const Socket = socket_mod.Socket;
+const Listener = socket_mod.Listener;
+const ws_mod = @import("../net/websocket.zig");
+const WebSocket = ws_mod.WebSocket;
+const log_mod = @import("../util/log.zig");
+const compress_mod = @import("../util/compress.zig");
+const sync = @import("../util/sync.zig");
+
+const arena_retain_limit: usize = 32 * 1024;
+
+pub const AssetSource = union(enum) {
+    disk: []const u8,
+    package: *PackageReader,
+};
+
+pub const MiddlewareHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void;
+pub const SimpleMiddlewareFn = *const fn (req: *Request, res: *Response, next: *const Next) anyerror!void;
+pub const RouteHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Response) anyerror!void;
+pub const PlainHandlerFn = *const fn (req: *Request, res: *Response) anyerror!void;
+
+pub const Request = struct {
+    server: *HTTPServer,
+    arena: std.mem.Allocator,
+    method: []const u8,
+    raw_url: []const u8,
+    path: []const u8,
+    query: []const u8,
+    headers: []const u8,
+    body: []const u8,
+    /// Underlying std.http.Server request for advanced use.
+    http: *std.http.Server.Request,
+
+    pub fn header(self: *const Request, name: []const u8) ?[]const u8 {
+        var it = std.http.HeaderIterator.init(self.headers);
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+
+    pub fn acceptsGzip(self: *const Request) bool {
+        const ae = self.header("Accept-Encoding") orelse return false;
+        return std.mem.indexOf(u8, ae, "gzip") != null;
+    }
+};
+
+pub const Response = struct {
+    server: *HTTPServer,
+    arena: std.mem.Allocator,
+    http: *std.http.Server.Request,
+    sock: Socket,
+    sent: bool = false,
+    socket_released: bool = false,
+
+    /// Send a response with already-parsed headers (no allocation).
+    pub fn sendWithHeaderSlice(self: *Response, status: u16, body: []const u8, extra_headers: []const std.http.Header) !void {
+        if (self.sent) return error.ResponseAlreadySent;
+        self.sent = true;
+        try self.http.respond(body, .{
+            .status = statusFromU16(status),
+            .keep_alive = false,
+            .extra_headers = extra_headers,
+        });
+    }
+
+    pub fn send(self: *Response, status: u16, content_type: []const u8, body: []const u8) !void {
+        const hdrs = [_]std.http.Header{.{ .name = "Content-Type", .value = content_type }};
+        try self.sendWithHeaderSlice(status, body, &hdrs);
+    }
+
+    pub fn sendWithHeaders(self: *Response, status: u16, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
+        if (extra_headers.len == 0) {
+            return self.send(status, content_type, body);
+        }
+        var stack_headers: [16]std.http.Header = undefined;
+        stack_headers[0] = .{ .name = "Content-Type", .value = content_type };
+        var stack_len: usize = 1;
+        var heap_headers: std.ArrayList(std.http.Header) = .empty;
+
+        var lines = std.mem.splitSequence(u8, extra_headers, "\r\n");
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (name.len == 0) return error.InvalidHeader;
+            const hdr = std.http.Header{ .name = name, .value = value };
+            if (heap_headers.items.len > 0) {
+                try heap_headers.append(self.arena, hdr);
+            } else if (stack_len < stack_headers.len) {
+                stack_headers[stack_len] = hdr;
+                stack_len += 1;
+            } else {
+                try heap_headers.ensureTotalCapacity(self.arena, stack_len + 4);
+                heap_headers.appendSliceAssumeCapacity(stack_headers[0..stack_len]);
+                heap_headers.appendAssumeCapacity(hdr);
+            }
+        }
+        const final_headers = if (heap_headers.items.len > 0) heap_headers.items else stack_headers[0..stack_len];
+        try self.sendWithHeaderSlice(status, body, final_headers);
+    }
+
+    pub fn sendEmpty(self: *Response, status: u16) !void {
+        try self.sendWithHeaderSlice(status, "", &.{});
+    }
+
+    pub fn text(self: *Response, body: []const u8) !void {
+        try self.send(200, "text/plain; charset=utf-8", body);
+    }
+
+    pub fn html(self: *Response, body: []const u8) !void {
+        try self.send(200, "text/html; charset=utf-8", body);
+    }
+
+    pub fn json(self: *Response, value: anytype) !void {
+        try self.jsonStatus(200, value);
+    }
+
+    pub fn jsonStatus(self: *Response, status: u16, value: anytype) !void {
+        var stack_buf: [1024]u8 = undefined;
+        const body = std.fmt.bufPrint(&stack_buf, "{f}", .{std.json.fmt(value, .{})}) catch |err| switch (err) {
+            error.NoSpaceLeft => try std.fmt.allocPrint(self.arena, "{f}", .{std.json.fmt(value, .{})}),
+        };
+        try self.send(status, "application/json", body);
+    }
+
+    pub fn notFound(self: *Response, body: []const u8) !void {
+        try self.send(404, "text/plain; charset=utf-8", body);
+    }
+
+    pub fn redirect(self: *Response, location: []const u8) !void {
+        const hdrs = [_]std.http.Header{.{ .name = "Location", .value = location }};
+        try self.sendWithHeaderSlice(302, "", &hdrs);
+    }
+};
+
+pub const Next = struct {
+    server: *HTTPServer,
+    index: usize,
+    req: *Request,
+    res: *Response,
+
+    pub fn run(self: *const Next) anyerror!void {
+        try self.server.dispatchFrom(self.index, self.req, self.res);
+    }
+};
+
+pub const Middleware = struct {
+    name: []const u8 = "",
+    ctx: ?*anyopaque = null,
+    handler: ?MiddlewareHandlerFn = null,
+    fn_handler: ?SimpleMiddlewareFn = null,
+    route_handler: ?RouteHandlerFn = null,
+    plain_handler: ?PlainHandlerFn = null,
+    method: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    owns_route: bool = false,
+};
+
+fn statusFromU16(status: u16) std.http.Status {
+    if (status > std.math.maxInt(u10)) return .internal_server_error;
+    return @fromBackingInt(@intCast(@as(u10, @intCast(status))));
+}
+
+fn decodeUrlPath(allocator: std.mem.Allocator, raw_path: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw_path, '%') == null) return raw_path;
+    const owned = try allocator.dupe(u8, raw_path);
+    return std.Uri.percentDecodeInPlace(owned);
+}
+
+fn resolveAbsPath(allocator: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
+    return if (std.fs.path.isAbsolute(path))
+        std.fs.path.resolve(allocator, &.{path})
+    else
+        std.fs.path.resolve(allocator, &.{ cwd_path, path });
+}
+
+fn isUnderRoot(abs_target: []const u8, root: []const u8) bool {
+    if (std.mem.eql(u8, abs_target, root)) return true;
+    if (!std.mem.startsWith(u8, abs_target, root)) return false;
+    if (root.len == 0 or root[root.len - 1] == '/' or root[root.len - 1] == '\\') return true;
+    return abs_target.len > root.len and (abs_target[root.len] == '/' or abs_target[root.len] == '\\');
+}
+
+const ShimSplit = struct {
+    prefix: []const u8,
+    suffix: []const u8,
+};
+
+fn splitForShim(html: []const u8) ShimSplit {
+    const insert_pos: usize = blk: {
+        if (std.mem.indexOf(u8, html, "<head>")) |idx| break :blk idx + "<head>".len;
+        if (std.mem.indexOf(u8, html, "<head ")) |idx| {
+            if (std.mem.indexOfPos(u8, html, idx, ">")) |end_idx| break :blk end_idx + 1;
+        }
+        if (std.mem.indexOf(u8, html, "<html>")) |idx| break :blk idx + "<html>".len;
+        break :blk 0;
+    };
+    return .{
+        .prefix = html[0..insert_pos],
+        .suffix = html[insert_pos..],
+    };
+}
+
+pub const HTTPServer = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    port: u16,
+    origin: []const u8,
+    assets: AssetSource,
+    bridge: ?*BridgeServer,
+    allowed_roots: std.array_list.Managed([]const u8),
+    listener: ?Listener = null,
+    running: bool = false,
+    tasks: std.Io.Group = .init,
+    middlewares: std.array_list.Managed(Middleware),
+    defaults_added: bool = false,
+    shim_js: ?[]u8 = null,
+    shim_js_gz: ?[]u8 = null,
+    arena_lock: sync.Mutex = .{},
+    cached_arena: ?std.heap.ArenaAllocator = null,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        port: u16,
+        origin: []const u8,
+        assets: AssetSource,
+        bridge: ?*BridgeServer,
+        working_dir: ?[]const u8,
+        allowed_paths: ?[]const []const u8,
+    ) !*HTTPServer {
+        const self = try allocator.create(HTTPServer);
+        errdefer allocator.destroy(self);
+
+        const cwd_path = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd_path);
+
+        const owned_assets: AssetSource = switch (assets) {
+            .disk => |d| .{ .disk = try resolveAbsPath(allocator, cwd_path, d) },
+            .package => |p| .{ .package = p },
+        };
+        errdefer switch (owned_assets) {
+            .disk => |d| allocator.free(d),
+            .package => {},
+        };
+
+        const owned_origin = try allocator.dupe(u8, origin);
+        errdefer allocator.free(owned_origin);
+
+        var allowed_roots = std.array_list.Managed([]const u8).init(allocator);
+        errdefer {
+            for (allowed_roots.items) |r| allocator.free(r);
+            allowed_roots.deinit();
+        }
+
+        if (working_dir) |wd| {
+            const abs_wd = try resolveAbsPath(allocator, cwd_path, wd);
+            errdefer allocator.free(abs_wd);
+            try allowed_roots.append(abs_wd);
+        }
+
+        switch (owned_assets) {
+            .disk => |abs_d| {
+                if (std.fs.path.dirname(abs_d)) |pdir| {
+                    const abs_p = try allocator.dupe(u8, pdir);
+                    errdefer allocator.free(abs_p);
+                    try allowed_roots.append(abs_p);
+                }
+            },
+            .package => {},
+        }
+
+        if (allowed_paths) |paths| {
+            for (paths) |p| {
+                const abs_p = try resolveAbsPath(allocator, cwd_path, p);
+                errdefer allocator.free(abs_p);
+                try allowed_roots.append(abs_p);
+            }
+        }
+
+        var middlewares = std.array_list.Managed(Middleware).init(allocator);
+        errdefer {
+            for (middlewares.items) |mw| {
+                if (mw.owns_route) {
+                    if (mw.path) |p| allocator.free(p);
+                    if (mw.method) |m| allocator.free(m);
+                }
+            }
+            middlewares.deinit();
+        }
+
+        const listener = try Listener.bindAndListenWithFallback(io, port);
+
+        self.* = HTTPServer{
+            .allocator = allocator,
+            .io = io,
+            .port = listener.port,
+            .origin = owned_origin,
+            .assets = owned_assets,
+            .bridge = bridge,
+            .allowed_roots = allowed_roots,
+            .listener = listener,
+            .running = true,
+            .tasks = .init,
+            .middlewares = middlewares,
+        };
+        log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
+        return self;
+    }
+
+    /// Update the server origin. Must be called before `run()` starts worker threads.
+    pub fn setOrigin(self: *HTTPServer, new_origin: []const u8) !void {
+        const duped = try self.allocator.dupe(u8, new_origin);
+        self.allocator.free(self.origin);
+        self.origin = duped;
+        self.clearShimCache();
+    }
+
+    fn clearShimCache(self: *HTTPServer) void {
+        if (self.shim_js) |s| {
+            self.allocator.free(s);
+            self.shim_js = null;
+        }
+        if (self.shim_js_gz) |gz| {
+            self.allocator.free(gz);
+            self.shim_js_gz = null;
+        }
+    }
+
+    fn prepareShimCache(self: *HTTPServer) !void {
+        if (self.bridge == null or self.shim_js != null) return;
+        var bridge_url_buf: [128]u8 = undefined;
+        const bridge_url = std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ self.port, bridge_mod.WsPath }) catch "";
+        const js_api = @import("../browser/js_api.zig");
+        const shim = try js_api.buildJSApiSource(self.allocator, bridge_url, self.origin, null);
+        self.shim_js = shim;
+        if (shim.len > 256) {
+            self.shim_js_gz = compress_mod.tryCompressGzip(self.allocator, shim);
+        }
+    }
+
+    pub fn isPathAllowed(self: *const HTTPServer, abs_target: []const u8) bool {
+        switch (self.assets) {
+            .disk => |abs_d| if (isUnderRoot(abs_target, abs_d)) return true,
+            .package => {},
+        }
+        for (self.allowed_roots.items) |root| {
+            if (isUnderRoot(abs_target, root)) return true;
+        }
+        return false;
+    }
+
+    pub fn deinit(self: *HTTPServer) void {
+        self.stop();
+        self.clearShimCache();
+        if (self.cached_arena) |*a| {
+            a.deinit();
+            self.cached_arena = null;
+        }
+        self.allocator.free(self.origin);
+        switch (self.assets) {
+            .disk => |d| self.allocator.free(d),
+            .package => {},
+        }
+        for (self.allowed_roots.items) |r| {
+            self.allocator.free(r);
+        }
+        self.allowed_roots.deinit();
+        for (self.middlewares.items) |mw| {
+            if (mw.owns_route) {
+                if (mw.path) |p| self.allocator.free(p);
+                if (mw.method) |m| self.allocator.free(m);
+            }
+        }
+        self.middlewares.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn start(self: *HTTPServer) !void {
+        if (self.running) return;
+        const listener = try Listener.bindAndListenWithFallback(self.io, self.port);
+        self.listener = listener;
+        self.port = listener.port;
+        self.running = true;
+        log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
+    }
+
+    pub fn stop(self: *HTTPServer) void {
+        if (!self.running) return;
+        self.running = false;
+        const port = self.port;
+        if (self.listener) |*l| {
+            l.close(self.io);
+            self.listener = null;
+        }
+        // Wake up accept() if blocked
+        if (Socket.connect(self.io, "127.0.0.1", port)) |sock| {
+            sock.close(self.io);
+        } else |_| {}
+
+        // Close any active bridge WebSocket connections so their worker loops terminate
+        if (self.bridge) |br| {
+            br.closeAllConnections();
+        }
+
+        // Cancel and await all concurrent tasks in the group
+        self.tasks.cancel(self.io);
+    }
+
+    // ---------------------------------------------------------------------
+    // Middleware API (Express-style)
+    // ---------------------------------------------------------------------
+
+    /// Append a context-aware middleware. Call `next.run()` to continue.
+    pub fn use(self: *HTTPServer, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
+        try self.middlewares.append(.{
+            .ctx = ctx,
+            .handler = handler,
+        });
+    }
+
+    /// Append a middleware that needs no captured context.
+    pub fn useSimple(self: *HTTPServer, handler: SimpleMiddlewareFn) !void {
+        try self.middlewares.append(.{
+            .name = "middleware",
+            .fn_handler = handler,
+        });
+    }
+
+    pub fn useNamed(self: *HTTPServer, name: []const u8, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
+        try self.middlewares.append(.{
+            .name = name,
+            .ctx = ctx,
+            .handler = handler,
+        });
+    }
+
+    fn addRouteEntry(
+        self: *HTTPServer,
+        method: []const u8,
+        path: []const u8,
+        ctx: ?*anyopaque,
+        plain_handler: ?PlainHandlerFn,
+        route_handler: ?RouteHandlerFn,
+    ) !void {
+        const method_copy = try self.allocator.dupe(u8, method);
+        errdefer self.allocator.free(method_copy);
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        try self.middlewares.append(.{
+            .name = "route",
+            .ctx = ctx,
+            .method = method_copy,
+            .path = path_copy,
+            .owns_route = true,
+            .plain_handler = plain_handler,
+            .route_handler = route_handler,
+        });
+    }
+
+    pub fn addRoute(self: *HTTPServer, method: []const u8, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRouteEntry(method, path, null, handler, null);
+    }
+
+    pub fn addRouteWithCtx(self: *HTTPServer, method: []const u8, path: []const u8, ctx: ?*anyopaque, handler: RouteHandlerFn) !void {
+        try self.addRouteEntry(method, path, ctx, null, handler);
+    }
+
+    pub fn get(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRoute("GET", path, handler);
+    }
+
+    pub fn post(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRoute("POST", path, handler);
+    }
+
+    pub fn put(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRoute("PUT", path, handler);
+    }
+
+    pub fn patch(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRoute("PATCH", path, handler);
+    }
+
+    pub fn del(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+        try self.addRoute("DELETE", path, handler);
+    }
+
+    /// Add the default tail middleware: ws_handler followed by the static file
+    /// server. Called automatically by `run()` if not already added.
+    pub fn addDefaultMiddleware(self: *HTTPServer) !void {
+        if (self.defaults_added) return;
+        try self.middlewares.append(.{
+            .name = "ws_handler",
+            .ctx = self,
+            .handler = wsMiddleware,
+        });
+        try self.middlewares.append(.{
+            .name = "file_server",
+            .ctx = self,
+            .handler = staticMiddleware,
+        });
+        self.defaults_added = true;
+    }
+
+    pub fn dispatchFrom(self: *HTTPServer, index: usize, req: *Request, res: *Response) anyerror!void {
+        if (res.sent or index >= self.middlewares.items.len) return;
+        const mw = self.middlewares.items[index];
+        if (mw.path) |route_path| {
+            if (!std.ascii.eqlIgnoreCase(req.method, mw.method orelse "GET") or !std.mem.eql(u8, req.path, route_path)) {
+                var next = Next{ .server = self, .index = index + 1, .req = req, .res = res };
+                try next.run();
+                return;
+            }
+            if (mw.plain_handler) |handler| {
+                try handler(req, res);
+                return;
+            }
+            if (mw.route_handler) |handler| {
+                try handler(mw.ctx, req, res);
+                return;
+            }
+            return;
+        }
+        var next = Next{ .server = self, .index = index + 1, .req = req, .res = res };
+        if (mw.handler) |handler| {
+            try handler(mw.ctx, req, res, &next);
+        } else if (mw.fn_handler) |handler| {
+            try handler(req, res, &next);
+        } else {
+            try next.run();
+        }
+    }
+
+    pub fn run(self: *HTTPServer) !void {
+        try self.addDefaultMiddleware();
+        self.prepareShimCache() catch |err| {
+            log_mod.logger.warn("Failed to prebuild JS shim cache: {any}", .{err});
+        };
+        while (self.running) {
+            const listener = if (self.listener) |*l| l else break;
+            const sock = listener.accept(self.io) catch |err| {
+                if (!self.running) break;
+                log_mod.logger.warn("accept error: {any}", .{err});
+                continue;
+            };
+
+            if (!self.running) {
+                sock.close(self.io);
+                break;
+            }
+
+            self.tasks.concurrent(self.io, handleConnectionWorker, .{ self, sock }) catch {
+                self.handleConnection(sock) catch {};
+                continue;
+            };
+        }
+    }
+
+    fn handleConnectionWorker(self: *HTTPServer, sock: Socket) void {
+        if (!self.running) {
+            sock.close(self.io);
+            return;
+        }
+        self.handleConnection(sock) catch {};
+    }
+
+    fn acquireRequestArena(self: *HTTPServer) std.heap.ArenaAllocator {
+        self.arena_lock.lock();
+        defer self.arena_lock.unlock();
+        if (self.cached_arena) |arena| {
+            self.cached_arena = null;
+            return arena;
+        }
+        return std.heap.ArenaAllocator.init(self.allocator);
+    }
+
+    fn releaseRequestArena(self: *HTTPServer, arena: *std.heap.ArenaAllocator) void {
+        if (arena.queryCapacity() == 0) return;
+        _ = arena.reset(.{ .retain_with_limit = arena_retain_limit });
+        self.arena_lock.lock();
+        const stored = if (self.cached_arena == null) blk: {
+            self.cached_arena = arena.*;
+            break :blk true;
+        } else false;
+        self.arena_lock.unlock();
+        if (!stored) arena.deinit();
+    }
+
+    fn handleConnection(self: *HTTPServer, sock: Socket) !void {
+        var close_socket = true;
+        defer {
+            if (close_socket) sock.close(self.io);
+        }
+
+        var read_buf: [16 * 1024]u8 = undefined;
+        var write_buf: [16 * 1024]u8 = undefined;
+        var sock_reader = sock.stream.reader(self.io, &read_buf);
+        var sock_writer = sock.stream.writer(self.io, &write_buf);
+        var http_server = std.http.Server.init(&sock_reader.interface, &sock_writer.interface);
+
+        var http_req = http_server.receiveHead() catch |err| {
+            const reply = switch (err) {
+                error.HttpHeadersOversize => "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                error.HttpConnectionClosing, error.HttpRequestTruncated => return,
+                else => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            sock.writeAll(self.io, reply) catch {};
+            return;
+        };
+
+        var req_arena_state = self.acquireRequestArena();
+        defer self.releaseRequestArena(&req_arena_state);
+        const req_arena = req_arena_state.allocator();
+
+        const raw_url = http_req.head.target;
+        const method = @tagName(http_req.head.method);
+        log_mod.logger.debug("[HTTP] {s} {s}", .{ method, raw_url });
+
+        const max_body_len: usize = 8 * 1024 * 1024;
+        if (http_req.head.content_length) |len| {
+            if (len > @as(u64, max_body_len)) {
+                http_req.respond("", .{
+                    .status = .payload_too_large,
+                    .keep_alive = false,
+                }) catch {};
+                return;
+            }
+        }
+
+        const has_body = http_req.head.transfer_encoding != .none or (http_req.head.content_length orelse 0) > 0;
+        // Copy head_buffer only when reading a body (which may overwrite read_buf).
+        const headers = if (has_body and http_req.head.method != .HEAD)
+            try req_arena.dupe(u8, http_req.head_buffer)
+        else
+            http_req.head_buffer;
+
+        var body: []const u8 = "";
+        var owned_body: ?[]u8 = null;
+        defer if (owned_body) |b| self.allocator.free(b);
+
+        if (has_body and http_req.head.method != .HEAD) {
+            var body_transfer_buf: [4096]u8 = undefined;
+            const body_reader = http_req.readerExpectContinue(&body_transfer_buf) catch |err| switch (err) {
+                error.HttpExpectationFailed => {
+                    http_req.respond("", .{
+                        .status = .expectation_failed,
+                        .keep_alive = false,
+                    }) catch {};
+                    return;
+                },
+                error.WriteFailed => return error.WriteFailed,
+            };
+            const body_data = body_reader.allocRemaining(self.allocator, .limited(max_body_len)) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    http_req.respond("", .{
+                        .status = .payload_too_large,
+                        .keep_alive = false,
+                    }) catch {};
+                    return;
+                },
+                error.ReadFailed => return error.ReadFailed,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            owned_body = body_data;
+            body = body_data;
+        }
+
+        const path_end = std.mem.indexOfScalar(u8, raw_url, '?') orelse raw_url.len;
+        const raw_path = raw_url[0..path_end];
+        const query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "";
+        const decoded_path = try decodeUrlPath(req_arena, raw_path);
+
+        var req = Request{
+            .server = self,
+            .arena = req_arena,
+            .method = method,
+            .raw_url = raw_url,
+            .path = decoded_path,
+            .query = query,
+            .headers = headers,
+            .body = body,
+            .http = &http_req,
+        };
+        var res = Response{
+            .server = self,
+            .arena = req_arena,
+            .http = &http_req,
+            .sock = sock,
+        };
+
+        self.dispatchFrom(0, &req, &res) catch |err| {
+            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
+            if (!res.sent) {
+                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
+            }
+        };
+        if (!res.sent) {
+            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
+        }
+        if (res.socket_released) {
+            close_socket = false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Default middleware: bridge WS / blob / shim routes
+    // ---------------------------------------------------------------------
+
+    fn wsMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
+        const self: *HTTPServer = @ptrCast(@alignCast(ctx.?));
+        const br = self.bridge orelse return next.run();
+
+        const is_ws = std.mem.eql(u8, req.path, bridge_mod.WsPath);
+        const is_blob = std.mem.startsWith(u8, req.path, bridge_mod.BlobPathPrefix);
+        const is_shim = std.mem.eql(u8, req.path, "/_aerogel/aerogel.js") or std.mem.eql(u8, req.path, "/_aerogel/shim.js");
+        if (!is_ws and !is_blob and !is_shim) return next.run();
+
+        if (!std.mem.eql(u8, req.method, "GET")) {
+            log_mod.logger.debug("[HTTP] 405 Method Not Allowed: {s} {s}", .{ req.method, req.raw_url });
+            try res.send(405, "text/plain; charset=utf-8", "Method Not Allowed");
+            return;
+        }
+
+        if (is_ws) {
+            const sec_key = switch (res.http.upgradeRequested()) {
+                .websocket => |key_opt| key_opt orelse {
+                    log_mod.logger.debug("[HTTP] 400 Bad Request: Missing Sec-WebSocket-Key on {s}", .{req.raw_url});
+                    try res.send(400, "text/plain; charset=utf-8", "Bad Request");
+                    return;
+                },
+                else => {
+                    log_mod.logger.debug("[HTTP] 400 Bad Request: Invalid WebSocket upgrade on {s}", .{req.raw_url});
+                    try res.send(400, "text/plain; charset=utf-8", "Bad Request");
+                    return;
+                },
+            };
+            const origin_val = req.header("Origin");
+
+            if (br.permissions.strictOrigin) {
+                if (origin_val == null) {
+                    log_mod.logger.warn("Rejected bridge connection: missing Origin header", .{});
+                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                    return;
+                }
+                const orig = origin_val.?;
+                var match = false;
+                if (std.ascii.eqlIgnoreCase(orig, br.origin)) {
+                    match = true;
+                } else if (std.mem.startsWith(u8, br.origin, "http://localhost:") and std.mem.startsWith(u8, orig, "http://127.0.0.1:")) {
+                    if (std.mem.eql(u8, br.origin["http://localhost:".len..], orig["http://127.0.0.1:".len..])) {
+                        match = true;
+                    }
+                } else if (std.mem.startsWith(u8, br.origin, "http://127.0.0.1:") and std.mem.startsWith(u8, orig, "http://localhost:")) {
+                    if (std.mem.eql(u8, br.origin["http://127.0.0.1:".len..], orig["http://localhost:".len..])) {
+                        match = true;
+                    }
+                }
+                if (!match) {
+                    log_mod.logger.warn("Rejected bridge connection from disallowed origin '{s}' (expected '{s}')", .{ orig, br.origin });
+                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                    return;
+                }
+            } else if (origin_val) |orig| {
+                if (!std.mem.eql(u8, orig, "null") and !std.ascii.eqlIgnoreCase(orig, br.origin)) {
+                    log_mod.logger.warn("Rejected bridge connection from origin {s}", .{orig});
+                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                    return;
+                }
+            }
+
+            log_mod.logger.debug("[HTTP] 101 Switching Protocols: WebSocket connected on {s}", .{req.raw_url});
+            var std_ws = try res.http.respondWebSocket(.{ .key = sec_key });
+            try std_ws.flush();
+            res.sent = true;
+            res.socket_released = true;
+
+            const leftover = std_ws.input.buffered();
+            var ws = WebSocket.fromUpgraded(self.io, res.sock, leftover);
+            defer ws.close();
+            try br.handleWebSocketConnection(&ws);
+            return;
+        }
+
+        if (is_blob) {
+            const id_str = req.path[bridge_mod.BlobPathPrefix.len..];
+            log_mod.logger.debug("[HTTP] 200 OK: Blob {s}", .{req.raw_url});
+            try br.serveBlob(res, id_str, req.acceptsGzip());
+            return;
+        }
+
+        if (is_shim) {
+            const accept_gzip = req.acceptsGzip();
+            if (self.shim_js) |cached| {
+                if (accept_gzip) {
+                    if (self.shim_js_gz) |gz| {
+                        log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim gzip ({d} bytes)", .{ req.raw_url, gz.len });
+                        try self.sendWithSecurityHeaders(res, "application/javascript", gz, "gzip");
+                        return;
+                    }
+                }
+                log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim ({d} bytes)", .{ req.raw_url, cached.len });
+                try self.sendWithSecurityHeaders(res, "application/javascript", cached, null);
+                return;
+            }
+            var bridge_url_buf: [128]u8 = undefined;
+            const bridge_url = std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ self.port, bridge_mod.WsPath }) catch "";
+            const js_api = @import("../browser/js_api.zig");
+            const shim = try js_api.buildJSApiSource(req.arena, bridge_url, self.origin, null);
+            log_mod.logger.debug("[HTTP] 200 OK: {s} -> generated bridge shim ({d} bytes)", .{ req.raw_url, shim.len });
+            try self.sendBuffer(res, "application/javascript", shim, accept_gzip, false);
+            return;
+        }
+
+        return next.run();
+    }
+
+    // ---------------------------------------------------------------------
+    // Default middleware: static file server
+    // ---------------------------------------------------------------------
+
+    fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
+        const self: *HTTPServer = @ptrCast(@alignCast(ctx.?));
+        return self.handleStatic(req, res, next);
+    }
+
+    fn tryServeDiskFile(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, rel_path: []const u8, accept_gzip: bool, is_head: bool, label: []const u8) !bool {
+        var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
+        defer file.close(self.io);
+        const st = file.stat(self.io) catch return false;
+        const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
+        log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s}{s} ({s}, {d} bytes)", .{ req.raw_url, label, abs_path, content_type, st.size });
+        try self.streamFile(res, content_type, &file, st.size, accept_gzip, is_head);
+        return true;
+    }
+
+    fn handleStatic(self: *HTTPServer, req: *Request, res: *Response, next: *const Next) anyerror!void {
+        const is_get = std.mem.eql(u8, req.method, "GET");
+        const is_head = std.mem.eql(u8, req.method, "HEAD");
+        if (!is_get and !is_head) {
+            return next.run();
+        }
+
+        const accept_gzip = req.acceptsGzip();
+
+        var rel_path: []const u8 = req.path;
+        if (std.mem.startsWith(u8, rel_path, "/")) {
+            rel_path = rel_path[1..];
+        }
+        if (rel_path.len == 0 or std.mem.eql(u8, rel_path, "/")) {
+            rel_path = "index.html";
+        }
+
+        const is_html = std.mem.endsWith(u8, rel_path, ".html") or std.mem.endsWith(u8, rel_path, ".htm");
+
+        // Reject path traversal attempts
+        if (std.mem.indexOf(u8, rel_path, "..") != null) {
+            log_mod.logger.warn("[HTTP] 403 Forbidden: path traversal attempt: {s}", .{req.raw_url});
+            try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+            return;
+        }
+
+        switch (self.assets) {
+            .package => |pkg| {
+                if (pkg.find(rel_path)) |entry| {
+                    const data = entry.content;
+                    const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
+                    if (is_html or std.mem.eql(u8, content_type, "text/html")) {
+                        try self.sendHtml(res, req.raw_url, "embedded", data, accept_gzip, is_head);
+                    } else {
+                        log_mod.logger.debug("[HTTP] 200 OK: {s} -> embedded:{s} ({s}, {d} bytes)", .{ req.raw_url, rel_path, content_type, data.len });
+                        try self.sendBuffer(res, content_type, data, accept_gzip, is_head);
+                    }
+                    return;
+                }
+            },
+            .disk => |base_dir| {
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base_dir, rel_path }) catch return;
+                const abs_full = std.fs.path.resolve(req.arena, &.{full_path}) catch return;
+
+                if (!self.isPathAllowed(abs_full)) {
+                    log_mod.logger.warn("[HTTP] 403 Forbidden: access control denied read outside allowed roots: {s}", .{abs_full});
+                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                    return;
+                }
+
+                // Rewrite manifest.json localhost origin (small JSON file)
+                if (std.mem.endsWith(u8, rel_path, "manifest.json")) {
+                    const data_opt = std.Io.Dir.cwd().readFileAlloc(self.io, abs_full, req.arena, .limited(64 * 1024)) catch null;
+                    if (data_opt) |data| {
+                        const needle = "http://localhost:8080";
+                        const out = if (std.mem.indexOf(u8, data, needle) != null)
+                            try std.mem.replaceOwned(u8, req.arena, data, needle, self.origin)
+                        else
+                            data;
+                        log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (application/manifest+json, {d} bytes)", .{ req.raw_url, abs_full, out.len });
+                        try self.sendBuffer(res, "application/manifest+json", out, accept_gzip, is_head);
+                        return;
+                    }
+                }
+
+                // If HTML file, read and inject shim
+                if (is_html) {
+                    const html_data_opt = std.Io.Dir.cwd().readFileAlloc(self.io, abs_full, self.allocator, .limited(10 * 1024 * 1024)) catch null;
+                    if (html_data_opt) |html_data| {
+                        defer self.allocator.free(html_data);
+                        try self.sendHtml(res, req.raw_url, abs_full, html_data, accept_gzip, is_head);
+                        return;
+                    }
+                }
+
+                // Stream file from disk
+                if (try self.tryServeDiskFile(req, res, abs_full, rel_path, accept_gzip, is_head, "")) {
+                    return;
+                }
+
+                // Check parent directory for shared assets (e.g. icon.svg, favicon.ico, icon.png at project root)
+                if (std.fs.path.dirname(base_dir)) |pdir| {
+                    if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pdir, rel_path })) |sp| {
+                        if (std.fs.path.resolve(req.arena, &.{sp})) |as_path| {
+                            if (self.isPathAllowed(as_path)) {
+                                if (try self.tryServeDiskFile(req, res, as_path, rel_path, accept_gzip, is_head, "shared:")) {
+                                    return;
+                                }
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+
+                // If not found, try index.html inside directory
+                const idx_path = std.fmt.bufPrint(&path_buf, "{s}/index.html", .{abs_full}) catch return;
+                if (std.fs.path.resolve(req.arena, &.{idx_path})) |ai_path| {
+                    if (self.isPathAllowed(ai_path)) {
+                        const idx_html_opt = std.Io.Dir.cwd().readFileAlloc(self.io, ai_path, self.allocator, .limited(10 * 1024 * 1024)) catch null;
+                        if (idx_html_opt) |idx_html| {
+                            defer self.allocator.free(idx_html);
+                            try self.sendHtml(res, req.raw_url, ai_path, idx_html, accept_gzip, is_head);
+                            return;
+                        }
+                    }
+                } else |_| {}
+
+                // Try to render a directory listing
+                {
+                    var list_dir = std.Io.Dir.cwd().openDir(self.io, abs_full, .{ .iterate = true }) catch null;
+                    if (list_dir) |*ld| {
+                        defer ld.close(self.io);
+                        var out_writer: std.Io.Writer.Allocating = .init(req.arena);
+                        try out_writer.writer.writeAll("<!DOCTYPE html><html><head><title>Index</title></head><body><ul>");
+                        var lit = ld.iterate();
+                        while (try lit.next(self.io)) |entry| {
+                            const slash: []const u8 = if (entry.kind == .directory) "/" else "";
+                            try out_writer.writer.print("<li><a href='{s}/{s}{s}'>{s}{s}</a></li>", .{ req.raw_url, entry.name, slash, entry.name, slash });
+                        }
+                        try out_writer.writer.writeAll("</ul></body></html>");
+                        const html_list = out_writer.written();
+                        log_mod.logger.debug("[HTTP] 200 OK: {s} -> directory listing ({d} bytes)", .{ req.raw_url, html_list.len });
+                        try self.sendBuffer(res, "text/html; charset=utf-8", html_list, accept_gzip, is_head);
+                        return;
+                    }
+                }
+            },
+        }
+
+        if (std.mem.eql(u8, req.path, "/favicon.ico")) {
+            try res.sendEmpty(204);
+            return;
+        }
+
+        log_mod.logger.debug("[HTTP] not found, passing to next middleware: {s}", .{req.raw_url});
+        try next.run();
+    }
+
+    fn formatShimTag(self: *HTTPServer, tag_buf: *[256]u8) ![]const u8 {
+        if (self.bridge) |br| {
+            return std.fmt.bufPrint(tag_buf, "<meta name=\"aerogel-bridge-token\" content=\"{s}\"><script src=\"/_aerogel/aerogel.js\"></script>", .{br.secret});
+        }
+        return "<script src=\"/_aerogel/aerogel.js\"></script>";
+    }
+
+    fn sendHtml(self: *HTTPServer, res: *Response, raw_url: []const u8, source_desc: []const u8, html: []const u8, accept_gzip: bool, is_head: bool) !void {
+        if (self.bridge == null) {
+            log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, html.len });
+            try self.sendBuffer(res, "text/html", html, accept_gzip, is_head);
+            return;
+        }
+
+        var tag_buf: [256]u8 = undefined;
+        const tag = try self.formatShimTag(&tag_buf);
+        const split = splitForShim(html);
+        const total_len = split.prefix.len + tag.len + split.suffix.len;
+        log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, total_len });
+
+        if (accept_gzip and !is_head and total_len > 256) {
+            const slices = [_][]const u8{ split.prefix, tag, split.suffix };
+            if (compress_mod.tryCompressGzipSlices(self.allocator, &slices)) |gz| {
+                defer self.allocator.free(gz);
+                try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
+                return;
+            }
+        }
+
+        if (res.sent) return error.ResponseAlreadySent;
+        res.sent = true;
+
+        var headers_buf: [5]std.http.Header = undefined;
+        const hdrs = self.buildContentHeaders(&headers_buf, "text/html", null);
+        var body_buf: [16 * 1024]u8 = undefined;
+        var empty_buf: [0]u8 = .{};
+        var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
+            .content_length = total_len,
+            .respond_options = .{
+                .keep_alive = false,
+                .extra_headers = hdrs,
+            },
+        });
+        if (is_head) {
+            var pattern = [_][]const u8{&.{0}};
+            try body.writer.writeSplatAll(&pattern, total_len);
+        } else {
+            try body.writer.writeAll(split.prefix);
+            try body.writer.writeAll(tag);
+            try body.writer.writeAll(split.suffix);
+        }
+        try body.end();
+    }
+
+    fn injectShim(self: *HTTPServer, html: []const u8) ![]u8 {
+        var tag_buf: [256]u8 = undefined;
+        const tag = try self.formatShimTag(&tag_buf);
+        const split = splitForShim(html);
+        return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
+    }
+
+    fn buildContentHeaders(self: *HTTPServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
+        var n: usize = 0;
+        headers[n] = .{ .name = "Content-Type", .value = content_type };
+        n += 1;
+        headers[n] = .{ .name = "X-Content-Type-Options", .value = "nosniff" };
+        n += 1;
+        headers[n] = .{ .name = "X-Frame-Options", .value = "SAMEORIGIN" };
+        n += 1;
+        if (self.bridge) |br| {
+            if (br.permissions.csp) |csp| {
+                headers[n] = .{ .name = "Content-Security-Policy", .value = csp };
+                n += 1;
+            }
+        }
+        if (encoding) |enc| {
+            headers[n] = .{ .name = "Content-Encoding", .value = enc };
+            n += 1;
+        }
+        return headers[0..n];
+    }
+
+    fn sendWithSecurityHeaders(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
+        var headers_buf: [5]std.http.Header = undefined;
+        const hdrs = self.buildContentHeaders(&headers_buf, content_type, encoding);
+        try res.sendWithHeaderSlice(200, data, hdrs);
+    }
+
+    fn sendBuffer(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, accept_gzip: bool, is_head: bool) !void {
+        if (res.sent) return error.ResponseAlreadySent;
+        const is_compressible = compress_mod.isCompressibleMime(content_type) and data.len > 256;
+
+        if (is_compressible and accept_gzip and !is_head) {
+            if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
+                defer self.allocator.free(gz);
+                try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
+                return;
+            }
+        }
+
+        try self.sendWithSecurityHeaders(res, content_type, data, null);
+    }
+
+    fn streamFile(self: *HTTPServer, res: *Response, content_type: []const u8, file: *std.Io.File, file_size: u64, accept_gzip: bool, is_head: bool) !void {
+        const is_compressible = compress_mod.isCompressibleMime(content_type) and file_size > 256;
+        if (is_compressible and accept_gzip and !is_head and file_size <= 4 * 1024 * 1024) {
+            const buf = self.allocator.alloc(u8, @intCast(file_size)) catch null;
+            if (buf) |data| {
+                defer self.allocator.free(data);
+                const n = file.readPositionalAll(self.io, data, 0) catch 0;
+                if (n == file_size) {
+                    try self.sendBuffer(res, content_type, data, accept_gzip, false);
+                    return;
+                }
+            }
+        }
+
+        if (res.sent) return error.ResponseAlreadySent;
+        res.sent = true;
+
+        var headers_buf: [5]std.http.Header = undefined;
+        const hdrs = self.buildContentHeaders(&headers_buf, content_type, null);
+        var body_buf: [16 * 1024]u8 = undefined;
+        var empty_buf: [0]u8 = .{};
+        var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
+            .content_length = file_size,
+            .respond_options = .{
+                .keep_alive = false,
+                .extra_headers = hdrs,
+            },
+        });
+
+        if (is_head) {
+            var pattern = [_][]const u8{&.{0}};
+            try body.writer.writeSplatAll(&pattern, @intCast(file_size));
+            try body.end();
+            return;
+        }
+
+        var chunk: [16 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < file_size) {
+            const to_read = @min(chunk.len, file_size - offset);
+            const n = try file.readPositionalAll(self.io, chunk[0..to_read], offset);
+            if (n == 0) break;
+            try body.writer.writeAll(chunk[0..n]);
+            offset += n;
+        }
+        if (offset != file_size) return error.UnexpectedEof;
+        try body.end();
+    }
+};
+
+test "decodeUrlPath" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const decoded = try decodeUrlPath(alloc, "/hello%20world/test%2Ejs");
+    try std.testing.expectEqualStrings("/hello world/test.js", decoded);
+
+    // Fast path returns the exact input slice without copying.
+    const plain = "/plain/path.js";
+    const borrowed = try decodeUrlPath(alloc, plain);
+    try std.testing.expectEqual(plain.ptr, borrowed.ptr);
+}
+
+test "http_server: isPathAllowed access control" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const allowed = [_][]const u8{"/tmp/custom_allowed"};
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, null, "demos/install_demo", &allowed);
+    defer fs.deinit();
+
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+
+    const valid_child = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "demos/install_demo", "hello", "index.html" });
+    defer alloc.free(valid_child);
+    try std.testing.expect(fs.isPathAllowed(valid_child));
+
+    const valid_shared = try std.fs.path.resolve(alloc, &[_][]const u8{ cwd, "demos/install_demo", "icon.svg" });
+    defer alloc.free(valid_shared);
+    try std.testing.expect(fs.isPathAllowed(valid_shared));
+
+    const valid_custom = try std.fs.path.resolve(alloc, &[_][]const u8{"/tmp/custom_allowed/extra.js"});
+    defer alloc.free(valid_custom);
+    try std.testing.expect(fs.isPathAllowed(valid_custom));
+
+    // Forbidden paths outside working_dir and allowed paths
+    try std.testing.expect(!fs.isPathAllowed("/etc/passwd"));
+    try std.testing.expect(!fs.isPathAllowed("/tmp/secret.txt"));
+}
+
+test "http_server: injectShim with meta token" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var bridge = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
+    defer bridge.deinit();
+
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, bridge, null, null);
+    defer fs.deinit();
+
+    const sample_html = "<!DOCTYPE html><html><head><title>Test</title></head><body><h1>Hello</h1></body></html>";
+    const injected = try fs.injectShim(sample_html);
+    defer alloc.free(injected);
+
+    try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
+}
+
+test "http_server: default middleware includes ws_handler and file_server" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null, null);
+    defer fs.deinit();
+
+    try fs.addDefaultMiddleware();
+    try std.testing.expectEqual(@as(usize, 2), fs.middlewares.items.len);
+    try std.testing.expectEqualStrings("ws_handler", fs.middlewares.items[0].name);
+    try std.testing.expectEqualStrings("file_server", fs.middlewares.items[1].name);
+}
+
+test "http_server: cached request arena reuses and caps retained memory" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null, null);
+    defer fs.deinit();
+
+    // Unused arenas are not cached.
+    var empty = fs.acquireRequestArena();
+    fs.releaseRequestArena(&empty);
+    try std.testing.expect(fs.cached_arena == null);
+
+    // Oversized allocation is shrunk on release and the warm arena is reused.
+    var a1 = fs.acquireRequestArena();
+    _ = try a1.allocator().alloc(u8, arena_retain_limit * 2);
+    fs.releaseRequestArena(&a1);
+    try std.testing.expect(fs.cached_arena != null);
+
+    // Concurrent request gets its own temporary arena and frees it on release.
+    var a2 = fs.acquireRequestArena();
+    try std.testing.expect(fs.cached_arena == null);
+    try std.testing.expect(a2.queryCapacity() > 0);
+    try std.testing.expect(a2.queryCapacity() <= arena_retain_limit);
+
+    var a3 = fs.acquireRequestArena();
+    _ = try a3.allocator().alloc(u8, 128);
+    fs.releaseRequestArena(&a2);
+    fs.releaseRequestArena(&a3);
+    try std.testing.expect(fs.cached_arena != null);
+}

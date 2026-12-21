@@ -5,6 +5,17 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target_os = target.result.os.tag;
 
+    // Public library module: consumers use `dep.module("aerogel")`.
+    const aerogel_mod = b.addModule("aerogel", .{
+        .root_source_file = b.path("src-zig/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    aerogel_mod.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
+
     // 1. Production ReleaseSmall runtime (with libc) — stripped for smallest footprint
     const exe_prod = b.addExecutable(.{
         .name = "aerogel-prod",

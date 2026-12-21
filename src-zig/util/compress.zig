@@ -9,12 +9,14 @@ pub fn isCompressibleMime(mime: []const u8) bool {
         std.mem.indexOf(u8, mime, "wasm") != null;
 }
 
-pub fn compressGzipWithOptions(
+pub fn compressGzipSlices(
     allocator: std.mem.Allocator,
-    input: []const u8,
+    slices: []const []const u8,
     opts: std.compress.flate.Compress.Options,
 ) ![]u8 {
-    const init_cap = @max(@as(usize, 64 * 1024), input.len / 2);
+    var total_len: usize = 0;
+    for (slices) |s| total_len += s.len;
+    const init_cap = @min(@as(usize, 64 * 1024), @max(@as(usize, 1024), total_len / 2));
     var out_writer = try std.Io.Writer.Allocating.initCapacity(allocator, init_cap);
     defer out_writer.deinit();
 
@@ -26,10 +28,21 @@ pub fn compressGzipWithOptions(
         opts,
     );
 
-    try comp.writer.writeAll(input);
+    for (slices) |s| {
+        if (s.len > 0) try comp.writer.writeAll(s);
+    }
     try comp.finish();
 
     return try out_writer.toOwnedSlice();
+}
+
+pub fn compressGzipWithOptions(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    opts: std.compress.flate.Compress.Options,
+) ![]u8 {
+    const slices = [_][]const u8{input};
+    return compressGzipSlices(allocator, &slices, opts);
 }
 
 pub fn compressGzip(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -48,12 +61,19 @@ pub fn decompressGzip(allocator: std.mem.Allocator, compressed: []const u8) ![]u
     return try out_writer.toOwnedSlice();
 }
 
-pub fn tryCompressGzip(allocator: std.mem.Allocator, input: []const u8) ?[]u8 {
-    if (input.len < 64) return null;
-    const res = compressGzip(allocator, input) catch return null;
-    if (res.len >= input.len) {
+pub fn tryCompressGzipSlices(allocator: std.mem.Allocator, slices: []const []const u8) ?[]u8 {
+    var total_len: usize = 0;
+    for (slices) |s| total_len += s.len;
+    if (total_len < 64) return null;
+    const res = compressGzipSlices(allocator, slices, .best) catch return null;
+    if (res.len >= total_len) {
         allocator.free(res);
         return null;
     }
     return res;
+}
+
+pub fn tryCompressGzip(allocator: std.mem.Allocator, input: []const u8) ?[]u8 {
+    const slices = [_][]const u8{input};
+    return tryCompressGzipSlices(allocator, &slices);
 }

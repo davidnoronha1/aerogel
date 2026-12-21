@@ -198,14 +198,15 @@ pub const PackageReader = struct {
                     const rc = std.os.linux.memfd_create("aerogel_native", MFD_CLOEXEC);
                     const fd: i32 = @intCast(rc);
                     if (fd >= 0) {
+                        errdefer _ = std.os.linux.close(fd);
                         var pos: usize = 0;
                         while (pos < e.content.len) {
                             const written = std.os.linux.write(fd, e.content.ptr + pos, e.content.len - pos);
                             if (written <= 0) break;
                             pos += @intCast(written);
                         }
-                        self._memfd = fd;
                         const mem_path = try std.fmt.allocPrint(self.allocator, "/proc/self/fd/{d}", .{fd});
+                        self._memfd = fd;
                         self._temp_native_path = mem_path;
                         return mem_path;
                     }
@@ -228,12 +229,17 @@ pub const PackageReader = struct {
         const tmp_dir = getTempDir(environ);
         const random_mod = @import("util/random.zig");
         const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, random_mod.randomU64(), std.fs.path.extension(entry.name) });
+        errdefer self.allocator.free(out_path);
         var out = try std.Io.Dir.cwd().createFile(io, out_path, .{});
-        defer out.close(io);
+        errdefer {
+            out.close(io);
+            std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
+        }
         try out.writeStreamingAll(io, entry.content);
         if (builtin.os.tag != .windows) {
             out.setPermissions(io, .executable_file) catch {};
         }
+        out.close(io);
         return out_path;
     }
 };

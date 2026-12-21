@@ -24,8 +24,8 @@ flowchart TD
             CDP["CDP / Browser Supervisor"]
         end
 
-        subgraph FileServerThread ["HTTP File Server Thread"]
-            HTTPServer["Streaming HTTP File Server"]
+        subgraph HTTPServerThread ["HTTP Server Thread"]
+            HTTPServer["Streaming HTTP Server"]
             ShimInjector["HTML Token & Shim Injector"]
             BlobServer["Raw Binary Blob Endpoint"]
         end

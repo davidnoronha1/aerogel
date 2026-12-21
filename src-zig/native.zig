@@ -258,6 +258,7 @@ pub const NativeCapability = struct {
     }
 
     pub fn deinit(self: *NativeCapability) void {
+        self.dll.close();
         self.functions.deinit();
         self.async_functions.deinit();
         for (self.messages.items) |m| {

@@ -54,8 +54,8 @@ flowchart TD
             CDP["CDP / Browser Supervisor"]
         end
 
-        subgraph FileServerThread ["HTTP File Server Thread"]
-            HTTPServer["Streaming HTTP File Server"]
+        subgraph HTTPServerThread ["HTTP Server Thread"]
+            HTTPServer["Streaming HTTP Server"]
             ShimInjector["HTML Token & Shim Injector"]
             BlobServer["Raw Binary Blob Endpoint"]
         end
@@ -228,6 +228,7 @@ console.log(node.children[0].name);   // "src"
 Comprehensive guides and specifications:
 
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
+- **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware/routes to `HTTPServer`, and package/install custom host executables.
 - **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, `FIELDS` macro expansions, wire types, and export dispatchers.
 - **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
 
@@ -290,7 +291,9 @@ make -C diskspace package
 ```text
 aerogel/
 ├── src-zig/              # Aerogel host runtime & tool written in Zig
-│   ├── main.zig          # CLI entry point and microapp lifecycle runner
+│   ├── main.zig          # CLI entry point (delegates runtime to app.zig)
+│   ├── lib.zig           # Public library API (`@import("aerogel")`)
+│   ├── app.zig           # App lifecycle, package detection, middleware hooks, installer wiring
 │   ├── config.zig        # Configuration parser, variant merger, and permissions validator
 │   ├── package.zig       # Self-extracting archive reader and single-binary unpacker
 │   ├── tool.zig          # Unified CLI: package / inspect / unpack / types (TypeScript codegen)
