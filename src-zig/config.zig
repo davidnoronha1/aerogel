@@ -80,6 +80,10 @@ pub const Config = struct {
         return fromSlice(allocator, io, data, path, variant);
     }
 
+    /// Parse a config and apply layers in order: root object first, then the
+    /// requested variant on top (see `applyDisk`). Later layers win per field.
+    /// A variant comes from the inline `variants` map if present, otherwise from
+    /// a sidecar file named `<stem>.<variant><ext>` next to `file_path`.
     pub fn fromSlice(allocator: std.mem.Allocator, io_opt: ?std.Io, text: []const u8, file_path: ?[]const u8, variant: ?[]const u8) !Config {
         const parsed = try std.json.parseFromSlice(Disk, allocator, text, .{
             .allocate = .alloc_always,
@@ -129,6 +133,15 @@ pub const Config = struct {
         return c;
     }
 
+    /// Merge a `permissions` block from JSON into `p`, one leaf at a time.
+    ///
+    /// Each `if (x) |v|` only overwrites when the key was present in the JSON.
+    /// Missing keys keep whatever is already in `p`, so a variant that sets only
+    /// `permissions.csp` does not wipe out the root's `functions` list or sandbox.
+    ///
+    /// Caveat: `functions` is replaced wholesale, not unioned. Also, a `null`
+    /// `functions` means "allow every bridge function" (see
+    /// `PermissionsConfig.isFunctionAllowed`), so omitting the key is permissive.
     fn applyPermissionsDisk(p: *PermissionsConfig, pd: PermissionsDisk) void {
         if (pd.functions) |fns| p.functions = fns;
         if (pd.strictOrigin) |so| p.strictOrigin = so;
@@ -147,6 +160,28 @@ pub const Config = struct {
         }
     }
 
+    /// Overlay one parsed JSON layer (the root object, or a variant) onto `c`.
+    ///
+    /// Background: `Disk` is the on-disk shape. Every field is optional, so
+    /// "not in the file" is `null` and can be told apart from a real value.
+    /// `Config` is the runtime shape, with defaults for everything. This function
+    /// bridges them. It only copies fields that were actually present, so a null
+    /// `Disk` field never clobbers a value that is already set.
+    ///
+    /// The loop is `inline for` over `Disk`'s fields at comptime, so it generates
+    /// one copy per field. Adding a field to `Disk` with the same name in `Config`
+    /// is enough for it to be picked up. Only the special cases below need code.
+    ///
+    /// Special cases:
+    /// - `variants` is skipped. It is a map of nested layers, not a `Config` field.
+    /// - `autoRun`: an empty string means "explicitly off", stored as `null`. This
+    ///   is how a variant turns off a root-level `autoRun`, because a plain `null`
+    ///   would mean "not specified" and leave the root value in place.
+    /// - `permissions` is a nested struct, so it is merged field by field via
+    ///   `applyPermissionsDisk` instead of replaced wholesale.
+    ///
+    /// Lists such as `loadLibrary` and `allowedPaths` are replaced, not merged. A
+    /// variant that sets them overrides the root's list entirely.
     fn applyDisk(c: *Config, d: Disk) void {
         inline for (@typeInfo(Disk).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "variants")) continue;
@@ -497,5 +532,3 @@ test "config: load and verify all demo project permissions" {
         try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
     }
 }
-
-

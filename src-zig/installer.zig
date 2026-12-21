@@ -3,6 +3,7 @@ const config_mod = @import("config.zig");
 const Config = config_mod.Config;
 const platform = @import("util/platform.zig");
 const log_mod = @import("util/log.zig");
+const path_util = @import("util/path.zig");
 
 /// Create or verify an OS application shortcut for the microapp.
 pub fn installApp(
@@ -21,16 +22,10 @@ pub fn installApp(
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
 
-    const abs_working_dir = if (std.fs.path.isAbsolute(working_dir))
-        try std.fs.path.resolve(allocator, &[_][]const u8{working_dir})
-    else
-        try std.fs.path.resolve(allocator, &[_][]const u8{ cwd_path, working_dir });
+    const abs_working_dir = try std.fs.path.resolve(allocator, &.{ cwd_path, working_dir });
     defer allocator.free(abs_working_dir);
 
-    const abs_config_path = if (std.fs.path.isAbsolute(config_file_path))
-        try std.fs.path.resolve(allocator, &[_][]const u8{config_file_path})
-    else
-        try std.fs.path.resolve(allocator, &[_][]const u8{ cwd_path, config_file_path });
+    const abs_config_path = try std.fs.path.resolve(allocator, &.{ cwd_path, config_file_path });
     defer allocator.free(abs_config_path);
 
     const app_name = blk: {
@@ -65,18 +60,15 @@ pub fn installApp(
     const self_path = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(self_path);
 
-    const q_self = if (std.mem.indexOfScalar(u8, self_path, ' ') != null) try std.fmt.allocPrint(allocator, "\"{s}\"", .{self_path}) else try allocator.dupe(u8, self_path);
+    // The exec line is split on unquoted spaces, so every path needs quoting if it has one.
+    const q_self = try path_util.quoteIfSpaced(allocator, self_path);
     defer allocator.free(q_self);
-    const q_cfg = if (std.mem.indexOfScalar(u8, abs_config_path, ' ') != null) try std.fmt.allocPrint(allocator, "\"{s}\"", .{abs_config_path}) else try allocator.dupe(u8, abs_config_path);
+    const q_cfg = try path_util.quoteIfSpaced(allocator, abs_config_path);
     defer allocator.free(q_cfg);
-    const q_wd = if (std.mem.indexOfScalar(u8, abs_working_dir, ' ') != null) try std.fmt.allocPrint(allocator, "\"{s}\"", .{abs_working_dir}) else try allocator.dupe(u8, abs_working_dir);
+    const q_wd = try path_util.quoteIfSpaced(allocator, abs_working_dir);
     defer allocator.free(q_wd);
 
-    const exec_cmd = try std.fmt.allocPrint(allocator, "{s} --config {s} --workingDir {s}", .{
-        q_self,
-        q_cfg,
-        q_wd,
-    });
+    const exec_cmd = try std.fmt.allocPrint(allocator, "{s} --config {s} --workingDir {s}", .{ q_self, q_cfg, q_wd });
     defer allocator.free(exec_cmd);
 
     // Look for icon in app directory or working directory
@@ -177,4 +169,3 @@ test "installer: installApp, isInstalled, and uninstallApp" {
     try uninstallApp(alloc, io, &env_map, &cfg);
     try std.testing.expect(!isInstalled(alloc, io, &env_map, &cfg));
 }
-

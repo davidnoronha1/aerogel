@@ -5,6 +5,7 @@ const platform = @import("util/platform.zig");
 const native_mod = @import("native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("bridge/bridge.zig");
+const bridge_mount = @import("bridge/http_mount.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
@@ -14,24 +15,10 @@ const PackageReader = package_mod.PackageReader;
 const installer_mod = @import("installer.zig");
 const socket_mod = @import("net/socket.zig");
 const time_mod = @import("util/time.zig");
+const path_util = @import("util/path.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 
 pub const Config = config_mod.Config;
-
-/// Resolve `config_path` relative to `working_dir` unless it is absolute or
-/// already accessible from the current directory. Returns `config_path`
-/// unchanged when no join is needed.
-pub fn resolveConfigPath(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    working_dir: ?[]const u8,
-    config_path: []const u8,
-) ![]const u8 {
-    const wd = working_dir orelse return config_path;
-    if (std.fs.path.isAbsolute(config_path)) return config_path;
-    if (std.Io.Dir.cwd().access(io, config_path, .{})) |_| return config_path else |_| {}
-    return std.fs.path.join(allocator, &.{ wd, config_path });
-}
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -122,7 +109,7 @@ pub const App = struct {
         // 2. Otherwise load an explicit config file or use in-code config.
         if (!have_embedded_config) {
             if (options.config_path) |cfg_path| {
-                const resolved = try resolveConfigPath(scratch, io, self.working_dir, cfg_path);
+                const resolved = try path_util.resolveConfigPath(scratch, io, self.working_dir, cfg_path);
                 self.config = try Config.fromFile(allocator, io, resolved, options.variant);
                 self.config_path = try allocator.dupe(u8, resolved);
                 // Keep filePath backed by owned memory (resolved may live in
@@ -250,7 +237,7 @@ pub const App = struct {
             self.bridge.?.setUninstallHandler(self, handleUninstallHook);
         }
 
-        // 7. HTTP server (static middleware + default ws_handler).
+        // 7. HTTP server (bridge mount + static file server middleware).
         var preferred_port = self.config.port;
         if (!self.config.fileServer) {
             preferred_port = socket_mod.findFreePort(io);
@@ -276,10 +263,14 @@ pub const App = struct {
             preferred_port,
             self.origin.?,
             asset_src,
-            self.bridge,
             self.working_dir,
             self.config.allowedPaths,
         );
+        // All middleware is registered here, in config setup, so `start()` and
+        // `run()` never add any. Order matters: the bridge goes first so its
+        // WS/blob/shim routes win, then the static file server is the fallback.
+        if (self.bridge) |br| try bridge_mount.mount(allocator, self.server.?, br);
+        try self.server.?.addDefaultMiddleware();
         const actual_port = self.server.?.port;
         if (self.config.fileServer and actual_port != preferred_port) {
             log_mod.logger.warn("Port {d} was in use; switched HTTP server to port {d}", .{ preferred_port, actual_port });
@@ -393,7 +384,6 @@ pub const App = struct {
         self.startAutoRun();
 
         const srv = self.server orelse return error.NoServer;
-        try srv.addDefaultMiddleware();
         self.server_future = try self.io.concurrent(runServerThread, .{srv});
         errdefer {
             srv.stop();

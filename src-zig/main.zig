@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config_mod = @import("config.zig");
 const app_mod = @import("app.zig");
+const path_util = @import("util/path.zig");
 const log_mod = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
 
@@ -139,7 +140,7 @@ pub fn main(init: std.process.Init) !void {
             return error.MissingConfig;
         };
 
-        const resolved_config_path = try app_mod.resolveConfigPath(arena, init.io, working_dir, cp);
+        const resolved_config_path = try path_util.resolveConfigPath(arena, init.io, working_dir, cp);
         const cfg_text = try std.Io.Dir.cwd().readFileAlloc(init.io, resolved_config_path, arena, .limited(4 * 1024 * 1024));
         var cfg = try config_mod.Config.fromSlice(allocator, null, cfg_text, resolved_config_path, variant);
         defer cfg.deinit();
@@ -227,6 +228,8 @@ test {
     _ = @import("util/ignore.zig");
     _ = @import("util/random.zig");
     _ = @import("util/platform.zig");
+    _ = @import("util/path.zig");
+    _ = @import("bridge/http_mount.zig");
     _ = @import("package.zig");
     _ = @import("net/socket.zig");
     _ = @import("net/raw_http.zig");

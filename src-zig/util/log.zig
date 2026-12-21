@@ -57,19 +57,6 @@ pub const Logger = struct {
     pub fn crit(_: Logger, comptime fmt: []const u8, args: anytype) void {
         logStyled("CRIT", .{ .color = .red, .bold = true }, fmt, args);
     }
-
-    pub fn LogDebug(self: Logger, comptime fmt: []const u8, args: anytype) void {
-        self.debug(fmt, args);
-    }
-    pub fn LogInformation(self: Logger, comptime fmt: []const u8, args: anytype) void {
-        self.info(fmt, args);
-    }
-    pub fn LogWarning(self: Logger, comptime fmt: []const u8, args: anytype) void {
-        self.warn(fmt, args);
-    }
-    pub fn LogError(self: Logger, comptime fmt: []const u8, args: anytype) void {
-        self.err(fmt, args);
-    }
 };
 
 pub const logger = Logger{};

@@ -1,14 +1,10 @@
 const std = @import("std");
-const bridge_mod = @import("../bridge/bridge.zig");
-const BridgeServer = bridge_mod.BridgeServer;
 const package_mod = @import("../package.zig");
 const PackageReader = package_mod.PackageReader;
 const mime = @import("../util/mime.zig");
 const socket_mod = @import("../net/socket.zig");
 const Socket = socket_mod.Socket;
 const Listener = socket_mod.Listener;
-const ws_mod = @import("../net/websocket.zig");
-const WebSocket = ws_mod.WebSocket;
 const log_mod = @import("../util/log.zig");
 const compress_mod = @import("../util/compress.zig");
 const sync = @import("../util/sync.zig");
@@ -162,6 +158,13 @@ pub const Middleware = struct {
     method: ?[]const u8 = null,
     path: ?[]const u8 = null,
     owns_route: bool = false,
+    /// Called from `HTTPServer.stop()`, after the listener is closed and before
+    /// in-flight tasks are cancelled. Use it to release connections the
+    /// middleware holds open (e.g. WebSockets) so their workers can finish.
+    on_stop: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Called from `HTTPServer.deinit()`, after `stop()`. The middleware owns
+    /// `ctx` and frees it here.
+    on_deinit: ?*const fn (ctx: ?*anyopaque) void = null,
 };
 
 fn statusFromU16(status: u16) std.http.Status {
@@ -173,13 +176,6 @@ fn decodeUrlPath(allocator: std.mem.Allocator, raw_path: []const u8) ![]const u8
     if (std.mem.indexOfScalar(u8, raw_path, '%') == null) return raw_path;
     const owned = try allocator.dupe(u8, raw_path);
     return std.Uri.percentDecodeInPlace(owned);
-}
-
-fn resolveAbsPath(allocator: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
-    return if (std.fs.path.isAbsolute(path))
-        std.fs.path.resolve(allocator, &.{path})
-    else
-        std.fs.path.resolve(allocator, &.{ cwd_path, path });
 }
 
 fn isUnderRoot(abs_target: []const u8, root: []const u8) bool {
@@ -215,15 +211,16 @@ pub const HTTPServer = struct {
     port: u16,
     origin: []const u8,
     assets: AssetSource,
-    bridge: ?*BridgeServer,
     allowed_roots: std.array_list.Managed([]const u8),
     listener: ?Listener = null,
     running: bool = false,
     tasks: std.Io.Group = .init,
     middlewares: std.array_list.Managed(Middleware),
     defaults_added: bool = false,
-    shim_js: ?[]u8 = null,
-    shim_js_gz: ?[]u8 = null,
+    /// Markup inserted right after `<head>` of every served HTML page. Owned.
+    html_injection: ?[]u8 = null,
+    /// Content-Security-Policy applied to every response. Owned.
+    csp: ?[]u8 = null,
     arena_lock: sync.Mutex = .{},
     cached_arena: ?std.heap.ArenaAllocator = null,
 
@@ -233,7 +230,6 @@ pub const HTTPServer = struct {
         port: u16,
         origin: []const u8,
         assets: AssetSource,
-        bridge: ?*BridgeServer,
         working_dir: ?[]const u8,
         allowed_paths: ?[]const []const u8,
     ) !*HTTPServer {
@@ -244,7 +240,7 @@ pub const HTTPServer = struct {
         defer allocator.free(cwd_path);
 
         const owned_assets: AssetSource = switch (assets) {
-            .disk => |d| .{ .disk = try resolveAbsPath(allocator, cwd_path, d) },
+            .disk => |d| .{ .disk = try std.fs.path.resolve(allocator, &.{ cwd_path, d }) },
             .package => |p| .{ .package = p },
         };
         errdefer switch (owned_assets) {
@@ -262,7 +258,7 @@ pub const HTTPServer = struct {
         }
 
         if (working_dir) |wd| {
-            const abs_wd = try resolveAbsPath(allocator, cwd_path, wd);
+            const abs_wd = try std.fs.path.resolve(allocator, &.{ cwd_path, wd });
             errdefer allocator.free(abs_wd);
             try allowed_roots.append(abs_wd);
         }
@@ -280,7 +276,7 @@ pub const HTTPServer = struct {
 
         if (allowed_paths) |paths| {
             for (paths) |p| {
-                const abs_p = try resolveAbsPath(allocator, cwd_path, p);
+                const abs_p = try std.fs.path.resolve(allocator, &.{ cwd_path, p });
                 errdefer allocator.free(abs_p);
                 try allowed_roots.append(abs_p);
             }
@@ -305,7 +301,6 @@ pub const HTTPServer = struct {
             .port = listener.port,
             .origin = owned_origin,
             .assets = owned_assets,
-            .bridge = bridge,
             .allowed_roots = allowed_roots,
             .listener = listener,
             .running = true,
@@ -321,30 +316,22 @@ pub const HTTPServer = struct {
         const duped = try self.allocator.dupe(u8, new_origin);
         self.allocator.free(self.origin);
         self.origin = duped;
-        self.clearShimCache();
     }
 
-    fn clearShimCache(self: *HTTPServer) void {
-        if (self.shim_js) |s| {
-            self.allocator.free(s);
-            self.shim_js = null;
-        }
-        if (self.shim_js_gz) |gz| {
-            self.allocator.free(gz);
-            self.shim_js_gz = null;
-        }
+    /// Set (or clear, with `null`) the markup injected right after `<head>` in
+    /// every served HTML page. The string is copied.
+    pub fn setHtmlInjection(self: *HTTPServer, markup: ?[]const u8) !void {
+        const copy = if (markup) |m| try self.allocator.dupe(u8, m) else null;
+        if (self.html_injection) |old| self.allocator.free(old);
+        self.html_injection = copy;
     }
 
-    fn prepareShimCache(self: *HTTPServer) !void {
-        if (self.bridge == null or self.shim_js != null) return;
-        var bridge_url_buf: [128]u8 = undefined;
-        const bridge_url = std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ self.port, bridge_mod.WsPath }) catch "";
-        const js_api = @import("../browser/js_api.zig");
-        const shim = try js_api.buildJSApiSource(self.allocator, bridge_url, self.origin, null);
-        self.shim_js = shim;
-        if (shim.len > 256) {
-            self.shim_js_gz = compress_mod.tryCompressGzip(self.allocator, shim);
-        }
+    /// Set (or clear, with `null`) the Content-Security-Policy sent with every
+    /// response. The string is copied.
+    pub fn setCsp(self: *HTTPServer, csp: ?[]const u8) !void {
+        const copy = if (csp) |c| try self.allocator.dupe(u8, c) else null;
+        if (self.csp) |old| self.allocator.free(old);
+        self.csp = copy;
     }
 
     pub fn isPathAllowed(self: *const HTTPServer, abs_target: []const u8) bool {
@@ -360,7 +347,11 @@ pub const HTTPServer = struct {
 
     pub fn deinit(self: *HTTPServer) void {
         self.stop();
-        self.clearShimCache();
+        for (self.middlewares.items) |mw| {
+            if (mw.on_deinit) |f| f(mw.ctx);
+        }
+        if (self.html_injection) |h| self.allocator.free(h);
+        if (self.csp) |c| self.allocator.free(c);
         if (self.cached_arena) |*a| {
             a.deinit();
             self.cached_arena = null;
@@ -406,9 +397,10 @@ pub const HTTPServer = struct {
             sock.close(self.io);
         } else |_| {}
 
-        // Close any active bridge WebSocket connections so their worker loops terminate
-        if (self.bridge) |br| {
-            br.closeAllConnections();
+        // Let middleware release anything it holds open (e.g. WebSockets) so
+        // their worker loops terminate.
+        for (self.middlewares.items) |mw| {
+            if (mw.on_stop) |f| f(mw.ctx);
         }
 
         // Cancel and await all concurrent tasks in the group
@@ -425,6 +417,11 @@ pub const HTTPServer = struct {
             .ctx = ctx,
             .handler = handler,
         });
+    }
+
+    /// Append a fully specified middleware, including `on_stop`/`on_deinit` hooks.
+    pub fn add(self: *HTTPServer, mw: Middleware) !void {
+        try self.middlewares.append(mw);
     }
 
     /// Append a middleware that needs no captured context.
@@ -494,23 +491,6 @@ pub const HTTPServer = struct {
         try self.addRoute("DELETE", path, handler);
     }
 
-    /// Add the default tail middleware: ws_handler followed by the static file
-    /// server. Called automatically by `run()` if not already added.
-    pub fn addDefaultMiddleware(self: *HTTPServer) !void {
-        if (self.defaults_added) return;
-        try self.middlewares.append(.{
-            .name = "ws_handler",
-            .ctx = self,
-            .handler = wsMiddleware,
-        });
-        try self.middlewares.append(.{
-            .name = "file_server",
-            .ctx = self,
-            .handler = staticMiddleware,
-        });
-        self.defaults_added = true;
-    }
-
     pub fn dispatchFrom(self: *HTTPServer, index: usize, req: *Request, res: *Response) anyerror!void {
         if (res.sent or index >= self.middlewares.items.len) return;
         const mw = self.middlewares.items[index];
@@ -540,11 +520,20 @@ pub const HTTPServer = struct {
         }
     }
 
+    /// Append the built-in static file server (`file_server`) as the tail of
+    /// the middleware list. Idempotent. Called once from `App.init`, during
+    /// config setup, after any other middleware (e.g. the bridge mount).
+    pub fn addDefaultMiddleware(self: *HTTPServer) !void {
+        if (self.defaults_added) return;
+        try self.middlewares.append(.{
+            .name = "file_server",
+            .ctx = self,
+            .handler = staticMiddleware,
+        });
+        self.defaults_added = true;
+    }
+
     pub fn run(self: *HTTPServer) !void {
-        try self.addDefaultMiddleware();
-        self.prepareShimCache() catch |err| {
-            log_mod.logger.warn("Failed to prebuild JS shim cache: {any}", .{err});
-        };
         while (self.running) {
             const listener = if (self.listener) |*l| l else break;
             const sock = listener.accept(self.io) catch |err| {
@@ -712,121 +701,10 @@ pub const HTTPServer = struct {
     }
 
     // ---------------------------------------------------------------------
-    // Default middleware: bridge WS / blob / shim routes
-    // ---------------------------------------------------------------------
-
-    fn wsMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
-        const self: *HTTPServer = @ptrCast(@alignCast(ctx.?));
-        const br = self.bridge orelse return next.run();
-
-        const is_ws = std.mem.eql(u8, req.path, bridge_mod.WsPath);
-        const is_blob = std.mem.startsWith(u8, req.path, bridge_mod.BlobPathPrefix);
-        const is_shim = std.mem.eql(u8, req.path, "/_aerogel/aerogel.js") or std.mem.eql(u8, req.path, "/_aerogel/shim.js");
-        if (!is_ws and !is_blob and !is_shim) return next.run();
-
-        if (!std.mem.eql(u8, req.method, "GET")) {
-            log_mod.logger.debug("[HTTP] 405 Method Not Allowed: {s} {s}", .{ req.method, req.raw_url });
-            try res.send(405, "text/plain; charset=utf-8", "Method Not Allowed");
-            return;
-        }
-
-        if (is_ws) {
-            const sec_key = switch (res.http.upgradeRequested()) {
-                .websocket => |key_opt| key_opt orelse {
-                    log_mod.logger.debug("[HTTP] 400 Bad Request: Missing Sec-WebSocket-Key on {s}", .{req.raw_url});
-                    try res.send(400, "text/plain; charset=utf-8", "Bad Request");
-                    return;
-                },
-                else => {
-                    log_mod.logger.debug("[HTTP] 400 Bad Request: Invalid WebSocket upgrade on {s}", .{req.raw_url});
-                    try res.send(400, "text/plain; charset=utf-8", "Bad Request");
-                    return;
-                },
-            };
-            const origin_val = req.header("Origin");
-
-            if (br.permissions.strictOrigin) {
-                if (origin_val == null) {
-                    log_mod.logger.warn("Rejected bridge connection: missing Origin header", .{});
-                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
-                    return;
-                }
-                const orig = origin_val.?;
-                var match = false;
-                if (std.ascii.eqlIgnoreCase(orig, br.origin)) {
-                    match = true;
-                } else if (std.mem.startsWith(u8, br.origin, "http://localhost:") and std.mem.startsWith(u8, orig, "http://127.0.0.1:")) {
-                    if (std.mem.eql(u8, br.origin["http://localhost:".len..], orig["http://127.0.0.1:".len..])) {
-                        match = true;
-                    }
-                } else if (std.mem.startsWith(u8, br.origin, "http://127.0.0.1:") and std.mem.startsWith(u8, orig, "http://localhost:")) {
-                    if (std.mem.eql(u8, br.origin["http://127.0.0.1:".len..], orig["http://localhost:".len..])) {
-                        match = true;
-                    }
-                }
-                if (!match) {
-                    log_mod.logger.warn("Rejected bridge connection from disallowed origin '{s}' (expected '{s}')", .{ orig, br.origin });
-                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
-                    return;
-                }
-            } else if (origin_val) |orig| {
-                if (!std.mem.eql(u8, orig, "null") and !std.ascii.eqlIgnoreCase(orig, br.origin)) {
-                    log_mod.logger.warn("Rejected bridge connection from origin {s}", .{orig});
-                    try res.send(403, "text/plain; charset=utf-8", "Forbidden");
-                    return;
-                }
-            }
-
-            log_mod.logger.debug("[HTTP] 101 Switching Protocols: WebSocket connected on {s}", .{req.raw_url});
-            var std_ws = try res.http.respondWebSocket(.{ .key = sec_key });
-            try std_ws.flush();
-            res.sent = true;
-            res.socket_released = true;
-
-            const leftover = std_ws.input.buffered();
-            var ws = WebSocket.fromUpgraded(self.io, res.sock, leftover);
-            defer ws.close();
-            try br.handleWebSocketConnection(&ws);
-            return;
-        }
-
-        if (is_blob) {
-            const id_str = req.path[bridge_mod.BlobPathPrefix.len..];
-            log_mod.logger.debug("[HTTP] 200 OK: Blob {s}", .{req.raw_url});
-            try br.serveBlob(res, id_str, req.acceptsGzip());
-            return;
-        }
-
-        if (is_shim) {
-            const accept_gzip = req.acceptsGzip();
-            if (self.shim_js) |cached| {
-                if (accept_gzip) {
-                    if (self.shim_js_gz) |gz| {
-                        log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim gzip ({d} bytes)", .{ req.raw_url, gz.len });
-                        try self.sendWithSecurityHeaders(res, "application/javascript", gz, "gzip");
-                        return;
-                    }
-                }
-                log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim ({d} bytes)", .{ req.raw_url, cached.len });
-                try self.sendWithSecurityHeaders(res, "application/javascript", cached, null);
-                return;
-            }
-            var bridge_url_buf: [128]u8 = undefined;
-            const bridge_url = std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ self.port, bridge_mod.WsPath }) catch "";
-            const js_api = @import("../browser/js_api.zig");
-            const shim = try js_api.buildJSApiSource(req.arena, bridge_url, self.origin, null);
-            log_mod.logger.debug("[HTTP] 200 OK: {s} -> generated bridge shim ({d} bytes)", .{ req.raw_url, shim.len });
-            try self.sendBuffer(res, "application/javascript", shim, accept_gzip, false);
-            return;
-        }
-
-        return next.run();
-    }
-
-    // ---------------------------------------------------------------------
     // Default middleware: static file server
     // ---------------------------------------------------------------------
 
+    /// File-server middleware: serves static assets from the configured source.
     fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
         const self: *HTTPServer = @ptrCast(@alignCast(ctx.?));
         return self.handleStatic(req, res, next);
@@ -980,22 +858,13 @@ pub const HTTPServer = struct {
         try next.run();
     }
 
-    fn formatShimTag(self: *HTTPServer, tag_buf: *[256]u8) ![]const u8 {
-        if (self.bridge) |br| {
-            return std.fmt.bufPrint(tag_buf, "<meta name=\"aerogel-bridge-token\" content=\"{s}\"><script src=\"/_aerogel/aerogel.js\"></script>", .{br.secret});
-        }
-        return "<script src=\"/_aerogel/aerogel.js\"></script>";
-    }
-
     fn sendHtml(self: *HTTPServer, res: *Response, raw_url: []const u8, source_desc: []const u8, html: []const u8, accept_gzip: bool, is_head: bool) !void {
-        if (self.bridge == null) {
+        const tag = self.html_injection orelse {
             log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, html.len });
             try self.sendBuffer(res, "text/html", html, accept_gzip, is_head);
             return;
-        }
+        };
 
-        var tag_buf: [256]u8 = undefined;
-        const tag = try self.formatShimTag(&tag_buf);
         const split = splitForShim(html);
         const total_len = split.prefix.len + tag.len + split.suffix.len;
         log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, total_len });
@@ -1034,9 +903,8 @@ pub const HTTPServer = struct {
         try body.end();
     }
 
-    fn injectShim(self: *HTTPServer, html: []const u8) ![]u8 {
-        var tag_buf: [256]u8 = undefined;
-        const tag = try self.formatShimTag(&tag_buf);
+    pub fn injectShim(self: *HTTPServer, html: []const u8) ![]u8 {
+        const tag = self.html_injection orelse return self.allocator.dupe(u8, html);
         const split = splitForShim(html);
         return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
     }
@@ -1049,11 +917,9 @@ pub const HTTPServer = struct {
         n += 1;
         headers[n] = .{ .name = "X-Frame-Options", .value = "SAMEORIGIN" };
         n += 1;
-        if (self.bridge) |br| {
-            if (br.permissions.csp) |csp| {
-                headers[n] = .{ .name = "Content-Security-Policy", .value = csp };
-                n += 1;
-            }
+        if (self.csp) |csp| {
+            headers[n] = .{ .name = "Content-Security-Policy", .value = csp };
+            n += 1;
         }
         if (encoding) |enc| {
             headers[n] = .{ .name = "Content-Encoding", .value = enc };
@@ -1062,7 +928,7 @@ pub const HTTPServer = struct {
         return headers[0..n];
     }
 
-    fn sendWithSecurityHeaders(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
+    pub fn sendWithSecurityHeaders(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
         var headers_buf: [5]std.http.Header = undefined;
         const hdrs = self.buildContentHeaders(&headers_buf, content_type, encoding);
         try res.sendWithHeaderSlice(200, data, hdrs);
@@ -1152,7 +1018,7 @@ test "http_server: isPathAllowed access control" {
     const io = std.testing.io;
 
     const allowed = [_][]const u8{"/tmp/custom_allowed"};
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, null, "demos/install_demo", &allowed);
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, "demos/install_demo", &allowed);
     defer fs.deinit();
 
     const cwd = try std.process.currentPathAlloc(io, alloc);
@@ -1175,42 +1041,45 @@ test "http_server: isPathAllowed access control" {
     try std.testing.expect(!fs.isPathAllowed("/tmp/secret.txt"));
 }
 
-test "http_server: injectShim with meta token" {
+test "http_server: injectShim inserts the configured markup after <head>" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var bridge = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
-    defer bridge.deinit();
-
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, bridge, null, null);
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
     const sample_html = "<!DOCTYPE html><html><head><title>Test</title></head><body><h1>Hello</h1></body></html>";
+
+    // No injection configured: HTML is returned unchanged.
+    const plain = try fs.injectShim(sample_html);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(sample_html, plain);
+
+    try fs.setHtmlInjection("<script src=\"/x.js\"></script>");
     const injected = try fs.injectShim(sample_html);
     defer alloc.free(injected);
-
-    try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, injected, "<head><script src=\"/x.js\"></script><title>") != null);
 }
 
-test "http_server: default middleware includes ws_handler and file_server" {
+test "http_server: default middleware is the file server only" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null, null);
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
+    try std.testing.expectEqual(@as(usize, 0), fs.middlewares.items.len);
     try fs.addDefaultMiddleware();
-    try std.testing.expectEqual(@as(usize, 2), fs.middlewares.items.len);
-    try std.testing.expectEqualStrings("ws_handler", fs.middlewares.items[0].name);
-    try std.testing.expectEqualStrings("file_server", fs.middlewares.items[1].name);
+    try fs.addDefaultMiddleware(); // idempotent
+    try std.testing.expectEqual(@as(usize, 1), fs.middlewares.items.len);
+    try std.testing.expectEqualStrings("file_server", fs.middlewares.items[0].name);
 }
 
 test "http_server: cached request arena reuses and caps retained memory" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null, null);
+    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
     // Unused arenas are not cached.

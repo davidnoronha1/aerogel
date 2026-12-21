@@ -26,9 +26,13 @@
 //! }
 //! ```
 //!
-//! Middleware runs in registration order. `HTTPServer.addDefaultMiddleware()`
-//! appends the built-in `ws_handler` and static `file_server` handlers last,
-//! so custom middleware and route shortcuts added after `App.init` run first.
+//! Middleware runs in registration order. `App.init` registers everything
+//! during config setup: the bridge (`bridge/http_mount.zig`, only when a bridge
+//! exists) first, then the static `file_server` via
+//! `HTTPServer.addDefaultMiddleware()`. Middleware added after `App.init` runs
+//! after them, so it only sees requests they pass through. `App` creates the
+//! server inside `init`, so there is currently no way to insert middleware
+//! ahead of the built-ins through the `App` API.
 
 const app_mod = @import("app.zig");
 const config_mod = @import("config.zig");

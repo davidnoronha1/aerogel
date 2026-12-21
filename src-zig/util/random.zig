@@ -22,11 +22,6 @@ pub fn fillRandomBytes(buf: []u8) void {
     global_prng.?.random().bytes(buf);
 }
 
-/// Cryptographically secure random bytes (only for high-entropy security/crypto requirements)
-pub fn fillSecureRandomBytes(buf: []u8) void {
-    fillRandomBytes(buf);
-}
-
 pub fn randomU64() u64 {
     prng_mutex.lock();
     defer prng_mutex.unlock();
@@ -36,7 +31,7 @@ pub fn randomU64() u64 {
 
 pub fn secureRandomU64() u64 {
     var val: u64 = undefined;
-    fillSecureRandomBytes(std.mem.asBytes(&val));
+    fillRandomBytes(std.mem.asBytes(&val));
     return val;
 }
 
@@ -48,7 +43,7 @@ pub fn randomHex(comptime len: usize) [len * 2]u8 {
 
 pub fn secureRandomHex(comptime len: usize) [len * 2]u8 {
     var raw: [len]u8 = undefined;
-    fillSecureRandomBytes(&raw);
+    fillRandomBytes(&raw);
     return std.fmt.bytesToHex(raw, .lower);
 }
 
@@ -63,7 +58,7 @@ test "DefaultPrng random generation" {
 
 test "Secure random generation" {
     var buf: [16]u8 = undefined;
-    fillSecureRandomBytes(&buf);
+    fillRandomBytes(&buf);
     const val = secureRandomU64();
     _ = val;
     const hex = secureRandomHex(8);
