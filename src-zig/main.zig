@@ -545,7 +545,6 @@ test {
     _ = @import("daemon/window_url.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/daemon.zig");
-    _ = @import("daemon/http_parse.zig");
     _ = @import("daemon/http_conn.zig");
     _ = @import("daemon/worker.zig");
     _ = @import("utils.zig");
