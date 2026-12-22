@@ -6,6 +6,7 @@
 //! installed app runs: the app works from its service worker cache alone.
 
 const std = @import("std");
+const browser_flags = @import("browser/flags.zig");
 const pwa = @import("protocol/pwa.zig");
 const cdp = @import("protocol/cdp.zig");
 const platform = @import("platform/platform.zig");
@@ -61,7 +62,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
         return installApp(allocator, io, environ, browser, udir_arg, url, manifest_id, origin, profile);
     }
 
-    const argv = [_][]const u8{ browser, "--headless=new", "--remote-debugging-pipe", "--enable-devtools-pwa-handler", udir_arg, "--no-first-run", "--no-default-browser-check", "about:blank" };
+    const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{"about:blank"};
     var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
     defer {
         spawned.kill();
@@ -88,7 +89,7 @@ fn installApp(
     origin: []const u8,
     profile: []const u8,
 ) !void {
-    const argv = [_][]const u8{ browser, "--headless=new", "--remote-debugging-pipe", "--enable-devtools-pwa-handler", udir_arg, "--no-first-run", "--no-default-browser-check", "--disable-features=OutdatedBuildDetector", url };
+    const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{url};
     var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
     defer {
         spawned.kill();

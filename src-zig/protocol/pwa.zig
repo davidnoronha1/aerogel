@@ -1,4 +1,5 @@
 const std = @import("std");
+const browser_flags = @import("../browser/flags.zig");
 const cdp = @import("cdp.zig");
 const CdpSession = cdp.CdpSession;
 const log_mod = @import("../util/log.zig");
@@ -311,17 +312,7 @@ pub fn performHeadlessInstall(
     const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{profile_dir});
     defer allocator.free(udir_arg);
 
-    const argv = [_][]const u8{
-        browser_path,
-        "--headless=new",
-        "--remote-debugging-pipe",
-        "--enable-devtools-pwa-handler",
-        udir_arg,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-features=OutdatedBuildDetector",
-        url,
-    };
+    const argv = [_][]const u8{ browser_path, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{url};
 
     var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
     defer {

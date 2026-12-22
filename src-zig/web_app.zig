@@ -16,6 +16,7 @@
 //! The default profile is `<aerogel data dir>/webapps`, the same profile `install-pwa` uses.
 
 const std = @import("std");
+const browser_flags = @import("browser/flags.zig");
 const server_mod = @import("server/http_server.zig");
 const pwa = @import("protocol/pwa.zig");
 const pwa_install = @import("pwa_install.zig");
@@ -72,7 +73,7 @@ fn serveWindow(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, wanted
     const log_path = try std.fmt.allocPrint(allocator, "{s}/aerogel-app.log", .{profile});
     const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{profile});
     const app_arg = try std.fmt.allocPrint(allocator, "--app={s}", .{url});
-    const argv = [_][]const u8{ browser, udir_arg, "--no-first-run", "--no-default-browser-check", "--new-window", app_arg };
+    const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.quiet ++ [_][]const u8{ "--new-window", app_arg };
     try platform.process.spawnDetached(allocator, browser, &argv, log_path);
 
     // Chromium keeps SingletonLock (a link to "<host>-<pid>") while a browser runs on the profile.

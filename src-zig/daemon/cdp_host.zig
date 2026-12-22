@@ -9,6 +9,7 @@
 //!     arrives, dispatching any interleaved events without dropping them.
 
 const std = @import("std");
+const browser_flags = @import("../browser/flags.zig");
 const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
@@ -108,15 +109,11 @@ pub const CdpHost = struct {
             browser_path,
             "--remote-debugging-pipe",
             udir_arg,
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-features=OutdatedBuildDetector",
-            "--enable-features=WindowControlsOverlay",
-            "--enable-devtools-pwa-handler",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--no-startup-window",
         });
+        try browser_argv.appendSlice(a, &browser_flags.app_windows);
         if (browser_args) |extra| {
             try browser_argv.appendSlice(a, extra);
         }
