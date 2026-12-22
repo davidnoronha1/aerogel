@@ -1,5 +1,5 @@
 const std = @import("std");
-const platform = @import("../util/platform.zig");
+const platform = @import("../platform/platform.zig");
 const socket_mod = @import("../net/socket.zig");
 const js_api = @import("js_api.zig");
 const cdp = @import("../protocol/cdp.zig");
@@ -25,7 +25,7 @@ pub fn launchWithDebugging(
     io: std.Io,
     environ: *const std.process.Environ.Map,
     options: LaunchOptions,
-    browser_pid: ?*std.c.pid_t,
+    browser_pid: ?*platform.process.Pid,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -155,7 +155,7 @@ pub fn launchWithDebugging(
 
         log_mod.logger.info("Browser active and attached.", .{});
         if (browser_pid) |bp| {
-            if (child.id) |id| bp.* = id;
+            if (child.id) |id| bp.* = platform.process.pidFromChild(id);
         }
     } else {
         log_mod.logger.info("Spawning Chromium with CDP pipes", .{});

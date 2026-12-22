@@ -3,7 +3,7 @@ const cdp = @import("cdp.zig");
 const CdpSession = cdp.CdpSession;
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
-const platform = @import("../util/platform.zig");
+const platform = @import("../platform/platform.zig");
 
 // ============================================================
 // PWA domain — Chrome DevTools Protocol (experimental)
@@ -569,20 +569,18 @@ test "pwa: UninstallParams json" {
 
 test "pwa: install over pipe session" {
     const alloc = std.testing.allocator;
-    var pipe1: [2]c_int = undefined;
-    if (std.c.pipe(&pipe1) != 0) return error.PipeFailed;
-    var pipe2: [2]c_int = undefined;
-    if (std.c.pipe(&pipe2) != 0) return error.PipeFailed;
+    const pipe1 = try platform.handle.pipe();
+    const pipe2 = try platform.handle.pipe();
 
     var sess = cdp.CdpSession.initPipe(alloc, pipe2[0], pipe1[1]);
     defer sess.close();
     defer {
-        _ = std.c.close(pipe1[0]);
-        _ = std.c.close(pipe2[1]);
+        platform.handle.close(pipe1[0]);
+        platform.handle.close(pipe2[1]);
     }
 
     const mock_resp = "{\"id\":1,\"result\":{}}\x00";
-    _ = std.c.write(pipe2[1], mock_resp.ptr, mock_resp.len);
+    try platform.handle.writeAll(pipe2[1], mock_resp);
 
     try install(&sess, "http://localhost:5190/", "http://localhost:5190/");
 }
@@ -590,9 +588,7 @@ test "pwa: install over pipe session" {
 test "pwa: live browser PWA domain over pipe" {
     const alloc = std.testing.allocator;
     const browser_path = "/opt/microsoft/msedge/msedge";
-    if (std.c.access(browser_path, 1) != 0) {
-        return;
-    }
+    std.Io.Dir.accessAbsolute(std.testing.io, browser_path, .{ .execute = true }) catch return;
 
     const argv = [_][]const u8{
         browser_path,
@@ -619,5 +615,3 @@ test "pwa: live browser PWA domain over pipe" {
     defer ver.deinit();
     try std.testing.expect(ver.value.id != null);
 }
-
-

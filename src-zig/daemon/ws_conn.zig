@@ -2,7 +2,7 @@
 //! single-threaded `poll()` event loop. Zero threads per connection.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const log_mod = @import("../util/log.zig");
@@ -12,13 +12,7 @@ pub const Opcode = WsStd.Opcode;
 
 const max_frame_payload: usize = 64 * 1024 * 1024;
 
-pub fn setNonBlocking(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .windows) return;
-    const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (flags < 0) return;
-    const O_NONBLOCK: c_int = 0o4000;
-    _ = std.c.fcntl(fd, std.c.F.SETFL, flags | O_NONBLOCK);
-}
+pub const setNonBlocking = platform.handle.setNonBlocking;
 
 /// Encode an unmasked server->client WebSocket frame header + payload into `out`.
 pub fn appendEncodedFrame(allocator: std.mem.Allocator, out: *std.ArrayList(u8), opcode: Opcode, payload: []const u8) !void {
@@ -58,7 +52,7 @@ pub fn appendEncodedFrame(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
 pub const WsConn = struct {
     allocator: std.mem.Allocator,
     id: u64,
-    fd: std.posix.fd_t,
+    fd: platform.Handle,
     bridge: *BridgeServer,
     authenticated: bool = false,
     closed: bool = false,
@@ -74,7 +68,7 @@ pub const WsConn = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         id: u64,
-        fd: std.posix.fd_t,
+        fd: platform.Handle,
         leftover: []const u8,
         bridge: *BridgeServer,
     ) !*WsConn {
@@ -112,14 +106,11 @@ pub const WsConn = struct {
     pub fn flushWritable(self: *WsConn) void {
         while (self.tx_pos < self.tx_buf.items.len) {
             const avail = self.tx_buf.items[self.tx_pos..];
-            const n = std.c.write(self.fd, avail.ptr, avail.len);
-            if (n < 0) {
-                const err = std.posix.errno(n);
-                if (err == .INTR) continue;
-                if (err == .AGAIN) return;
+            const n = platform.handle.write(self.fd, avail) catch |err| {
+                if (err == error.WouldBlock) return;
                 self.closed = true;
                 return;
-            }
+            };
             if (n == 0) {
                 self.closed = true;
                 return;
@@ -137,14 +128,11 @@ pub const WsConn = struct {
         if (self.closed) return;
         var temp: [8192]u8 = undefined;
         while (true) {
-            const n = std.c.read(self.fd, &temp, temp.len);
-            if (n < 0) {
-                const err = std.posix.errno(n);
-                if (err == .INTR) continue;
-                if (err == .AGAIN) break;
+            const n = platform.handle.read(self.fd, &temp) catch |err| {
+                if (err == error.WouldBlock) break;
                 self.closed = true;
                 return;
-            }
+            };
             if (n == 0) {
                 self.closed = true;
                 return;
@@ -313,9 +301,9 @@ pub const WsConn = struct {
         if (self.authenticated) {
             self.bridge.removeEventLoopConn(self.id);
         }
-        if (self.fd >= 0) {
-            _ = std.c.close(self.fd);
-            self.fd = -1;
+        if (platform.handle.isValid(self.fd)) {
+            platform.handle.close(self.fd);
+            self.fd = platform.invalid_handle;
         }
         self.rx_buf.deinit(self.allocator);
         self.frag_buf.deinit(self.allocator);

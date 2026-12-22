@@ -1,5 +1,5 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const platform = @import("platform/platform.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
@@ -248,28 +248,7 @@ pub const Config = struct {
     /// to avoid dumping and recreating a full browser profile (50+ MB) every time an app launches.
     pub fn browserDataDir(self: *const Config, allocator: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
         _ = self;
-        if (environ.get("XDG_DATA_HOME")) |xdg| {
-            return try std.fs.path.join(allocator, &[_][]const u8{ xdg, "aerogel", "browser" });
-        }
-        if (builtin.os.tag == .windows) {
-            if (environ.get("LOCALAPPDATA")) |local| {
-                return try std.fs.path.join(allocator, &[_][]const u8{ local, "aerogel", "browser" });
-            }
-            if (environ.get("APPDATA")) |appdata| {
-                return try std.fs.path.join(allocator, &[_][]const u8{ appdata, "aerogel", "browser" });
-            }
-            if (environ.get("USERPROFILE")) |home| {
-                return try std.fs.path.join(allocator, &[_][]const u8{ home, "AppData", "Local", "aerogel", "browser" });
-            }
-            const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse "C:\\Temp";
-            return try std.fs.path.join(allocator, &[_][]const u8{ tmp, "aerogel", "browser" });
-        }
-        if (builtin.os.tag == .macos) {
-            const home = environ.get("HOME") orelse "/tmp";
-            return try std.fs.path.join(allocator, &[_][]const u8{ home, "Library", "Application Support", "aerogel", "browser" });
-        }
-        const home = environ.get("HOME") orelse "/tmp";
-        return try std.fs.path.join(allocator, &[_][]const u8{ home, ".local", "share", "aerogel", "browser" });
+        return platform.process.userDataDir(allocator, environ, &.{ "aerogel", "browser" });
     }
 
     /// Optional helper: write current config back to JSON (typed, no Value)

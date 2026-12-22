@@ -1,5 +1,5 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const platform = @import("platform/platform.zig");
 const compress_mod = @import("util/compress.zig");
 
 // Tar + Gzip package — solid archive compressed with gzip/deflate.
@@ -8,18 +8,6 @@ const compress_mod = @import("util/compress.zig");
 // All allocations via passed allocator, all FS via Io, all env via Environ.Map.
 
 pub const MAGIC_TRAILER = "AEROGEL\x00";
-
-fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
-    if (builtin.os.tag == .windows) {
-        if (environ.get("TEMP")) |v| return v;
-        if (environ.get("TMP")) |v| return v;
-        if (environ.get("LOCALAPPDATA")) |v| return v;
-        return "C:\\Temp";
-    }
-    if (environ.get("TMPDIR")) |v| return v;
-    if (environ.get("XDG_RUNTIME_DIR")) |v| return v;
-    return "/tmp";
-}
 
 pub fn getPayload(bytes: []const u8) ![]const u8 {
     // 1. Raw Gzip magic check (\x1f\x8b)
@@ -93,7 +81,8 @@ pub const PackageReader = struct {
     tar_data: []u8,
     entries: []Entry,
     _temp_native_path: ?[]const u8 = null,
-    _memfd: ?i32 = null,
+    /// In-memory native module image (Linux memfd), when the OS supports it.
+    _mem_image: ?platform.dynlib.MemoryImage = null,
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !PackageReader {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(500 * 1024 * 1024));
@@ -146,14 +135,13 @@ pub const PackageReader = struct {
         }
         self.allocator.free(self.entries);
         self.allocator.free(self.tar_data);
-        if (self._memfd) |fd| {
-            if (builtin.os.tag == .linux) {
-                _ = std.os.linux.close(fd);
-            }
-            self._memfd = null;
-        }
-        if (self._temp_native_path) |p| {
-            if (!std.mem.startsWith(u8, p, "/proc/self/fd/")) {
+        if (self._mem_image) |*img| {
+            // `_temp_native_path` aliases the image's path; the image owns it.
+            img.deinit(self.allocator);
+            self._mem_image = null;
+            self._temp_native_path = null;
+        } else if (self._temp_native_path) |p| {
+            {
                 if (self.io) |io| {
                     if (std.fs.path.isAbsolute(p)) {
                         std.Io.Dir.deleteFileAbsolute(io, p) catch {};
@@ -192,24 +180,11 @@ pub const PackageReader = struct {
     ) ![]const u8 {
         for (self.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "native/") and !std.mem.endsWith(u8, e.name, "/") and e.content.len > 0) {
-                // On Linux, use in-memory anonymous memfd to avoid touching disk
-                if (builtin.os.tag == .linux) {
-                    const MFD_CLOEXEC: u32 = 0x0001;
-                    const rc = std.os.linux.memfd_create("aerogel_native", MFD_CLOEXEC);
-                    const fd: i32 = @intCast(rc);
-                    if (fd >= 0) {
-                        errdefer _ = std.os.linux.close(fd);
-                        var pos: usize = 0;
-                        while (pos < e.content.len) {
-                            const written = std.os.linux.write(fd, e.content.ptr + pos, e.content.len - pos);
-                            if (written <= 0) break;
-                            pos += @intCast(written);
-                        }
-                        const mem_path = try std.fmt.allocPrint(self.allocator, "/proc/self/fd/{d}", .{fd});
-                        self._memfd = fd;
-                        self._temp_native_path = mem_path;
-                        return mem_path;
-                    }
+                // Where the OS supports it (Linux memfd), load from memory to avoid touching disk.
+                if (try platform.dynlib.MemoryImage.create(self.allocator, "aerogel_native", e.content)) |img| {
+                    self._mem_image = img;
+                    self._temp_native_path = img.path;
+                    return img.path;
                 }
 
                 const path = try self.extractToTemp(e, io, environ);
@@ -226,7 +201,7 @@ pub const PackageReader = struct {
         io: std.Io,
         environ: *const std.process.Environ.Map,
     ) ![]const u8 {
-        const tmp_dir = getTempDir(environ);
+        const tmp_dir = platform.process.getTempDir(environ);
         const random_mod = @import("util/random.zig");
         const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, random_mod.randomU64(), std.fs.path.extension(entry.name) });
         errdefer self.allocator.free(out_path);
@@ -236,9 +211,7 @@ pub const PackageReader = struct {
             std.Io.Dir.cwd().deleteFile(io, out_path) catch {};
         }
         try out.writeStreamingAll(io, entry.content);
-        if (builtin.os.tag != .windows) {
-            out.setPermissions(io, .executable_file) catch {};
-        }
+        platform.fs.setExecutable(io, out);
         out.close(io);
         return out_path;
     }

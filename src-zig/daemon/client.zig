@@ -16,7 +16,7 @@
 //! the daemon cannot start.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const platform = @import("../platform/platform.zig");
 const protocol = @import("protocol.zig");
 const socket_util = @import("socket_util.zig");
 const app_mod = @import("../app.zig");
@@ -192,9 +192,9 @@ fn configDisablesDaemon(allocator: std.mem.Allocator, io: std.Io, config_path: ?
 }
 
 fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8) !std.json.Parsed(protocol.ClientResponse) {
-    const fd = try socket_util.connectUnix(socket_path);
-    defer _ = std.c.close(fd);
-    if (!socket_util.verifyPeerUid(fd)) return error.DaemonPeerUidMismatch;
+    const fd = try socket_util.connectControl(socket_path);
+    defer platform.handle.close(fd);
+    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
     try protocol.writeAllFd(fd, req_line);
     const line_opt = try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES);
     const line = line_opt orelse return error.ConnectionClosed;
@@ -241,7 +241,7 @@ fn resolveExecutablePath(a: std.mem.Allocator, io: std.Io, environ: *const std.p
         return std.fs.path.resolve(a, &.{name}) catch null;
     }
     const path_env = environ.get("PATH") orelse return null;
-    var it = std.mem.splitScalar(u8, path_env, ':');
+    var it = std.mem.splitScalar(u8, path_env, platform.process.path_list_separator);
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
         const candidate = std.fs.path.join(a, &.{ dir, name }) catch continue;
@@ -259,8 +259,6 @@ fn spawnDaemonDetached(
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
 ) !void {
-    if (builtin.os.tag == .windows) return error.UnsupportedOs;
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -307,43 +305,8 @@ fn spawnDaemonDetached(
             null) orelse
         return error.DaemonBinaryNotFound;
 
-    const log_z = try a.dupeSentinel(u8, paths.log, 0);
-    const bin_z = try a.dupeSentinel(u8, resolved_bin, 0);
-    const c_argv = try a.allocSentinel(?[*:0]const u8, argv.items.len, null);
-    for (argv.items, 0..) |arg, i| {
-        const z = try a.dupeSentinel(u8, arg, 0);
-        c_argv[i] = z.ptr;
-    }
-
-    const pid = std.c.fork();
-    if (pid < 0) return error.ForkFailed;
-
-    if (pid == 0) {
-        // Detach into new session so closing the launcher terminal never kills the daemon.
-        _ = std.c.setsid();
-
-        const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (devnull >= 0) {
-            _ = std.c.dup2(devnull, 0);
-            if (devnull > 2) _ = std.c.close(devnull);
-        }
-
-        const log_fd = std.c.open(
-            log_z.ptr,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true },
-            @as(std.c.mode_t, 0o600),
-        );
-        if (log_fd >= 0) {
-            _ = std.c.dup2(log_fd, 1);
-            _ = std.c.dup2(log_fd, 2);
-            if (log_fd > 2) _ = std.c.close(log_fd);
-        }
-
-        _ = std.c.execve(bin_z.ptr, c_argv.ptr, std.c.environ);
-        std.c.exit(127);
-    }
-    // Wait briefly? No, daemon runs independently. Avoid zombie if we don't care,
-    // or double-fork? For CLI launchers that exit immediately, PID 1 adopts it.
+    // Detached: new session, stdin from the null device, output to the log.
+    try platform.process.spawnDetached(a, resolved_bin, argv.items, paths.log);
 }
 
 fn ensureDaemonRunning(
@@ -360,8 +323,8 @@ fn ensureDaemonRunning(
     } else |_| {}
 
     try socket_util.ensurePrivateDir(allocator, io, paths.dir);
-    const lock_fd = try socket_util.acquireLock(allocator, paths.lock);
-    defer socket_util.releaseLock(lock_fd);
+    var lock = try platform.ipc.InstanceLock.acquire(allocator, paths.lock);
+    defer lock.release();
 
     // Re-check under lock in case another launcher spawned the daemon while we waited.
     if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
@@ -502,13 +465,13 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     );
     defer allocator.free(req_line);
 
-    const fd = socket_util.connectUnix(paths.socket) catch |err| {
+    const fd = socket_util.connectControl(paths.socket) catch |err| {
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Could not connect to aerogel daemon ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
     };
-    defer _ = std.c.close(fd);
-    if (!socket_util.verifyPeerUid(fd)) return error.DaemonPeerUidMismatch;
+    defer platform.handle.close(fd);
+    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
 
     protocol.writeAllFd(fd, req_line) catch |err| {
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;

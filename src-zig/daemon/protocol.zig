@@ -10,6 +10,7 @@
 //!   `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{"K":"V"},"instanceKey":"..."}`
 
 const std = @import("std");
+const platform = @import("../platform/platform.zig");
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
@@ -268,18 +269,14 @@ pub fn collectEnvSubset(
     return entries.toOwnedSlice(allocator);
 }
 
-/// Read a single `\n`-terminated line from a POSIX fd up to `max_bytes`.
-pub fn readLineFd(allocator: std.mem.Allocator, fd: std.posix.fd_t, max_bytes: usize) !?[]u8 {
+/// Read a single `\n`-terminated line from a handle up to `max_bytes`.
+pub fn readLineFd(allocator: std.mem.Allocator, fd: platform.Handle, max_bytes: usize) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     var chunk: [1]u8 = undefined;
     while (buf.items.len < max_bytes) {
-        const n = std.c.read(fd, &chunk, 1);
-        if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            return error.ReadFailed;
-        }
+        const n = platform.handle.read(fd, &chunk) catch return error.ReadFailed;
         if (n == 0) {
             if (buf.items.len == 0) {
                 buf.deinit(allocator);
@@ -296,18 +293,9 @@ pub fn readLineFd(allocator: std.mem.Allocator, fd: std.posix.fd_t, max_bytes: u
     return try buf.toOwnedSlice(allocator);
 }
 
-/// Write all bytes to a POSIX fd, retrying on EINTR.
-pub fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
-        if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            return error.WriteFailed;
-        }
-        if (n == 0) return error.WriteFailed;
-        off += @intCast(n);
-    }
+/// Write all bytes to a handle (retrying on EINTR).
+pub fn writeAllFd(fd: platform.Handle, bytes: []const u8) !void {
+    platform.handle.writeAll(fd, bytes) catch return error.WriteFailed;
 }
 
 test "protocol: parse ping/list/shutdown" {

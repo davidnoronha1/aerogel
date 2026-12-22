@@ -14,8 +14,8 @@
 //! verified prefix via `copy_file_range(2)`.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
+const platform = @import("../platform/platform.zig");
+const pfs = platform.fs;
 const mime = @import("../util/mime.zig");
 const sync = @import("../util/sync.zig");
 const log_mod = @import("../util/log.zig");
@@ -24,13 +24,10 @@ pub const FilePathPrefix = "/_aerogel/file/";
 pub const TokenLen: usize = 32;
 pub const Token = [TokenLen]u8;
 pub const ChunkSize: usize = 256 * 1024;
-const PATH_MAX: usize = 4096;
+const PATH_MAX: usize = pfs.max_path_bytes;
 
 pub const AG_FILE_READ: c_int = 1;
 pub const AG_FILE_WRITE: c_int = 2;
-
-extern "c" fn realpath(path: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
-extern "c" fn getpid() c_int;
 
 pub const GrantFlags = struct {
     read: bool = true,
@@ -217,58 +214,36 @@ pub fn isValidToken(token: []const u8) bool {
 }
 
 fn generateCsprngToken(io: std.Io) !Token {
+    _ = io;
     var raw: [16]u8 = undefined;
-    if (builtin.os.tag == .linux) {
-        var filled: usize = 0;
-        while (filled < raw.len) {
-            const rc = linux.getrandom(raw[filled..].ptr, raw.len - filled, 0);
-            const e = linux.errno(rc);
-            if (e == .INTR) continue;
-            if (e != .SUCCESS) return error.RandomFailed;
-            filled += rc;
-        }
-    } else {
-        io.random(&raw);
-    }
+    platform.random.fill(&raw) catch return error.RandomFailed;
     return std.fmt.bytesToHex(raw, .lower);
 }
 
-fn statFd(fd: linux.fd_t) !struct { id: FileIdentity, mode: u32, is_reg: bool } {
-    var st: linux.Statx = undefined;
-    const mask = linux.STATX{ .TYPE = true, .MODE = true, .SIZE = true, .MTIME = true, .INO = true };
-    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st);
-    if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
-    const mode: u32 = @intCast(st.mode);
-    const dev: u64 = (@as(u64, st.dev_major) << 32) | st.dev_minor;
+const StatResult = struct { id: FileIdentity, mode: u32, is_reg: bool };
+
+fn statFd(fd: pfs.Fd) !StatResult {
+    const st = pfs.fstat(fd) catch return error.StatFailed;
     return .{
         .id = .{
-            .dev = dev,
-            .ino = st.ino,
-            .size = st.size,
-            .mtime_sec = st.mtime.sec,
-            .mtime_nsec = st.mtime.nsec,
+            .dev = st.id.dev,
+            .ino = st.id.ino,
+            .size = st.id.size,
+            .mtime_sec = st.id.mtime_sec,
+            .mtime_nsec = st.id.mtime_nsec,
         },
-        .mode = mode & 0o7777,
-        .is_reg = linux.S.ISREG(mode),
+        .mode = st.mode,
+        .is_reg = st.kind == .file,
     };
 }
 
-fn openNoFollowRead(path_z: [*:0]const u8) !linux.fd_t {
-    const rc = linux.openat(linux.AT.FDCWD, path_z, .{
-        .ACCMODE = .RDONLY,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0);
-    const e = linux.errno(rc);
-    if (e != .SUCCESS) {
-        return switch (e) {
-            .NOENT => error.FileNotFound,
-            .LOOP => error.SymlinkRefused,
-            .ACCES, .PERM => error.AccessDenied,
-            else => error.OpenFailed,
-        };
-    }
-    return @intCast(rc);
+fn openNoFollowRead(path_z: [*:0]const u8) !pfs.Fd {
+    return pfs.openReadNoFollow(path_z) catch |err| switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        error.SymlinkRefused => error.SymlinkRefused,
+        error.AccessDenied => error.AccessDenied,
+        else => error.OpenFailed,
+    };
 }
 
 pub const LaunchFileProbe = struct {
@@ -291,82 +266,39 @@ pub fn probeLaunchPath(allocator: std.mem.Allocator, path: []const u8) !LaunchFi
     in_buf[path.len] = 0;
     const in_z: [*:0]const u8 = @ptrCast(&in_buf);
 
-    var real_buf: [PATH_MAX]u8 = undefined;
-    const real_ptr = realpath(in_z, &real_buf) orelse return error.FileNotFound;
-    const real_slice = std.mem.span(real_ptr);
+    var real_buf: pfs.PathBuf = undefined;
+    const real_slice = pfs.canonicalize(in_z, &real_buf) catch return error.FileNotFound;
 
-    const fd = try openNoFollowRead(real_ptr);
-    defer _ = linux.close(fd);
+    const fd = try openNoFollowRead(real_slice.ptr);
+    defer pfs.close(fd);
     const st = try statFd(fd);
     if (!st.is_reg) return error.NotRegularFile;
 
-    const can_write = linux.errno(linux.faccessat(linux.AT.FDCWD, real_ptr, linux.W_OK, 0)) == .SUCCESS;
+    const can_write = pfs.isWritable(real_slice.ptr);
     return .{
         .path = try allocator.dupe(u8, real_slice),
         .can_write = can_write,
     };
 }
 
-fn preadAll(fd: linux.fd_t, buf: []u8, offset: u64) !usize {
-    var total: usize = 0;
-    while (total < buf.len) {
-        const off_i64: linux.off_t = @intCast(offset + total);
-        const rc = linux.pread(fd, buf[total..].ptr, buf.len - total, off_i64);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS) return error.ReadFailed;
-        if (rc == 0) break;
-        total += rc;
-    }
-    return total;
+fn preadAll(fd: pfs.Fd, buf: []u8, offset: u64) !usize {
+    return pfs.preadAll(fd, buf, offset) catch error.ReadFailed;
 }
 
-fn writeAllFd(fd: linux.fd_t, buf: []const u8) !void {
-    var off: usize = 0;
-    while (off < buf.len) {
-        const rc = linux.write(fd, buf[off..].ptr, buf.len - off);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS) return error.WriteFailed;
-        off += rc;
-    }
+fn writeAllFd(fd: pfs.Fd, buf: []const u8) !void {
+    return pfs.writeAll(fd, buf) catch error.WriteFailed;
 }
 
-fn copyPrefixToFd(src_fd: linux.fd_t, dst_fd: linux.fd_t, count: u64, scratch: []u8) !void {
-    var in_off: linux.off_t = 0;
-    var remaining: u64 = count;
-    var use_fallback = false;
-
-    while (remaining > 0 and !use_fallback) {
-        const step: usize = @intCast(@min(remaining, @as(u64, 64 * 1024 * 1024)));
-        const rc = linux.copy_file_range(src_fd, &in_off, dst_fd, null, step, 0);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS) {
-            if (e == .XDEV or e == .INVAL or e == .NOSYS or e == .OPNOTSUPP) {
-                use_fallback = true;
-                break;
-            }
-            return error.CopyFailed;
-        }
-        if (rc == 0) return error.UnexpectedEof;
-        remaining -= rc;
-    }
-
-    if (use_fallback) {
-        var offset: u64 = @intCast(in_off);
-        while (remaining > 0) {
-            const to_read: usize = @intCast(@min(remaining, scratch.len));
-            const n = try preadAll(src_fd, scratch[0..to_read], offset);
-            if (n == 0) return error.UnexpectedEof;
-            try writeAllFd(dst_fd, scratch[0..n]);
-            offset += n;
-            remaining -= n;
-        }
-    }
+fn copyPrefixToFd(src_fd: pfs.Fd, dst_fd: pfs.Fd, count: u64, scratch: []u8) !void {
+    return pfs.copyRange(src_fd, 0, dst_fd, count, scratch) catch |err| switch (err) {
+        error.UnexpectedEof => error.UnexpectedEof,
+        error.ReadFailed => error.ReadFailed,
+        error.WriteFailed => error.WriteFailed,
+        else => error.CopyFailed,
+    };
 }
 
-fn hashPrefixSha256(fd: linux.fd_t, length: u64, scratch: []u8) ![64]u8 {
+fn hashPrefixSha256(fd: pfs.Fd, length: u64, scratch: []u8) ![64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var offset: u64 = 0;
     while (offset < length) {
@@ -382,16 +314,7 @@ fn hashPrefixSha256(fd: linux.fd_t, length: u64, scratch: []u8) ![64]u8 {
 }
 
 fn fsyncDir(dir_z: [*:0]const u8) void {
-    const rc = linux.openat(linux.AT.FDCWD, dir_z, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .CLOEXEC = true,
-    }, 0);
-    if (linux.errno(rc) == .SUCCESS) {
-        const dfd: linux.fd_t = @intCast(rc);
-        _ = linux.fsync(dfd);
-        _ = linux.close(dfd);
-    }
+    pfs.syncDir(dir_z);
 }
 
 fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
@@ -471,12 +394,11 @@ pub const FileGrants = struct {
         in_buf[path.len] = 0;
         const in_z: [*:0]const u8 = @ptrCast(&in_buf);
 
-        var real_buf: [PATH_MAX]u8 = undefined;
-        const real_ptr = realpath(in_z, &real_buf) orelse return error.FileNotFound;
-        const real_slice = std.mem.span(real_ptr);
+        var real_buf: pfs.PathBuf = undefined;
+        const real_slice = pfs.canonicalize(in_z, &real_buf) catch return error.FileNotFound;
 
-        const fd = try openNoFollowRead(real_ptr);
-        defer _ = linux.close(fd);
+        const fd = try openNoFollowRead(real_slice.ptr);
+        defer pfs.close(fd);
         const st = try statFd(fd);
         if (!st.is_reg) return error.NotRegularFile;
 
@@ -742,7 +664,7 @@ pub const FileGrants = struct {
                 else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
             };
         };
-        defer _ = linux.close(fd);
+        defer pfs.close(fd);
 
         const st = statFd(fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
@@ -933,7 +855,7 @@ pub const FileGrants = struct {
                 else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
             };
         };
-        defer _ = linux.close(orig_fd);
+        defer pfs.close(orig_fd);
 
         const st = statFd(orig_fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
@@ -985,9 +907,9 @@ pub const FileGrants = struct {
 
         // Create temp file in same directory so rename(2) is atomic.
         var tmp_buf: [PATH_MAX]u8 = undefined;
-        var tmp_fd: linux.fd_t = -1;
+        var tmp_fd: pfs.Fd = platform.invalid_handle;
         var tmp_path_z: [:0]const u8 = "";
-        const pid = getpid();
+        const pid = platform.process.currentPid();
         const sep: []const u8 = if (std.mem.eql(u8, snap.dir_path, "/")) "" else "/";
         var attempt: usize = 0;
         while (attempt < 16) : (attempt += 1) {
@@ -1005,38 +927,31 @@ pub const FileGrants = struct {
                 return;
             };
             tmp_path_z = candidate[0 .. candidate.len - 1 :0];
-            const rc = linux.openat(linux.AT.FDCWD, tmp_path_z.ptr, .{
-                .ACCMODE = .WRONLY,
-                .CREAT = true,
-                .EXCL = true,
-                .NOFOLLOW = true,
-                .CLOEXEC = true,
-            }, st.mode);
-            const e = linux.errno(rc);
-            if (e == .SUCCESS) {
-                tmp_fd = @intCast(rc);
+            if (pfs.createExclusive(tmp_path_z.ptr, st.mode)) |fd| {
+                tmp_fd = fd;
                 break;
-            }
-            if (e != .EXIST) {
-                try res.send(500, "text/plain; charset=utf-8", "Failed to create temp file");
-                return;
+            } else |err| {
+                if (err != error.PathAlreadyExists) {
+                    try res.send(500, "text/plain; charset=utf-8", "Failed to create temp file");
+                    return;
+                }
             }
         }
-        if (tmp_fd < 0) {
+        if (!platform.handle.isValid(tmp_fd)) {
             try res.send(500, "text/plain; charset=utf-8", "Failed to allocate temp file");
             return;
         }
 
         var renamed = false;
         defer {
-            if (!renamed) _ = linux.unlink(tmp_path_z.ptr);
+            if (!renamed) pfs.unlink(tmp_path_z.ptr);
         }
         var tmp_open = true;
         defer {
-            if (tmp_open) _ = linux.close(tmp_fd);
+            if (tmp_open) pfs.close(tmp_fd);
         }
 
-        _ = linux.fchmod(tmp_fd, st.mode);
+        pfs.fchmod(tmp_fd, st.mode) catch {};
 
         if (append_base_len) |base_len| {
             try copyPrefixToFd(orig_fd, tmp_fd, base_len, scratch);
@@ -1060,23 +975,23 @@ pub const FileGrants = struct {
             }
         }
 
-        if (linux.errno(linux.fsync(tmp_fd)) != .SUCCESS) {
+        pfs.syncFile(tmp_fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "fsync failed");
             return;
-        }
+        };
 
         const new_st = statFd(tmp_fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "fstat failed");
             return;
         };
 
-        _ = linux.close(tmp_fd);
+        pfs.close(tmp_fd);
         tmp_open = false;
 
-        if (linux.errno(linux.rename(tmp_path_z.ptr, snap.path.ptr)) != .SUCCESS) {
+        pfs.atomicReplace(tmp_path_z.ptr, snap.path.ptr) catch {
             try res.send(500, "text/plain; charset=utf-8", "rename failed");
             return;
-        }
+        };
         renamed = true;
         fsyncDir(snap.dir_path.ptr);
 
@@ -1214,8 +1129,8 @@ test "files: grant registry issues CSPRNG hex tokens, rejects symlinks, and revo
     try tmp.dir.writeFile(io, .{ .sub_path = "other.pdf", .data = "secret" });
     const file_z = try alloc.dupeSentinel(u8, file_abs, 0);
     defer alloc.free(file_z);
-    _ = linux.unlink(file_z.ptr);
-    _ = linux.symlink(link_target.ptr, file_z.ptr);
+    pfs.unlink(file_z.ptr);
+    try pfs.symlink(link_target.ptr, file_z.ptr);
     try std.testing.expectError(error.SymlinkRefused, openNoFollowRead(file_z.ptr));
 }
 
@@ -1290,7 +1205,7 @@ test "files: probeLaunchPath resolves and validates client-readable files" {
     defer alloc.free(target_z);
     const link_z = try alloc.dupeSentinel(u8, link_abs, 0);
     defer alloc.free(link_z);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_z.ptr, link_z.ptr)));
+    try pfs.symlink(target_z.ptr, link_z.ptr);
     const link_probe = try probeLaunchPath(alloc, link_abs);
     defer alloc.free(link_probe.path);
     try std.testing.expectEqualStrings(probe.path, link_probe.path);
@@ -1312,7 +1227,7 @@ test "files: prefix sha256 verification and copyPrefixToFd" {
     defer alloc.free(dst_path);
 
     const sfd = try openNoFollowRead(src_path.ptr);
-    defer _ = linux.close(sfd);
+    defer pfs.close(sfd);
     const scratch = try alloc.alloc(u8, 4096);
     defer alloc.free(scratch);
 
@@ -1322,17 +1237,10 @@ test "files: prefix sha256 verification and copyPrefixToFd" {
     const exp_hex = std.fmt.bytesToHex(expected, .lower);
     try std.testing.expectEqualStrings(&exp_hex, &got_hex);
 
-    const dfd_rc = linux.openat(linux.AT.FDCWD, dst_path.ptr, .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .EXCL = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(dfd_rc));
-    const dfd: linux.fd_t = @intCast(dfd_rc);
+    const dfd = try pfs.createExclusive(dst_path.ptr, 0o644);
     try copyPrefixToFd(sfd, dfd, 16, scratch);
     try writeAllFd(dfd, "NEW");
-    _ = linux.close(dfd);
+    pfs.close(dfd);
 
     const out = try tmp.dir.readFileAlloc(io, "dst.bin", alloc, .limited(1024));
     defer alloc.free(out);

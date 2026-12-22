@@ -9,8 +9,7 @@
 //!     arrives, dispatching any interleaved events without dropping them.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const platform = @import("../util/platform.zig");
+const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const pwa = @import("../protocol/pwa.zig");
@@ -36,22 +35,14 @@ const RawEnvelope = struct {
     params: ?std.json.Value = null,
 };
 
-fn setNonBlocking(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .windows) return;
-    const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
-    if (flags < 0) return;
-    const O_NONBLOCK: c_int = 0o4000;
-    _ = std.c.fcntl(fd, std.c.F.SETFL, flags | O_NONBLOCK);
-}
-
 pub const CdpHost = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     events: EventHandler,
 
-    pid: std.c.pid_t = 0,
-    read_fd: std.posix.fd_t = -1,
-    write_fd: std.posix.fd_t = -1,
+    pid: platform.process.Pid = platform.process.no_pid,
+    read_fd: platform.Handle = platform.invalid_handle,
+    write_fd: platform.Handle = platform.invalid_handle,
     alive: bool = false,
     shutting_down: bool = false,
 
@@ -67,11 +58,11 @@ pub const CdpHost = struct {
     }
 
     pub fn isAlive(self: *const CdpHost) bool {
-        return self.alive and self.read_fd >= 0;
+        return self.alive and platform.handle.isValid(self.read_fd);
     }
 
-    pub fn readFd(self: *const CdpHost) ?std.posix.fd_t {
-        if (!self.alive or self.read_fd < 0) return null;
+    pub fn readFd(self: *const CdpHost) ?platform.Handle {
+        if (!self.alive or !platform.handle.isValid(self.read_fd)) return null;
         return self.read_fd;
     }
 
@@ -117,7 +108,7 @@ pub const CdpHost = struct {
         self.pid = spawned.pid;
         self.read_fd = spawned.read_fd;
         self.write_fd = spawned.write_fd;
-        setNonBlocking(self.read_fd);
+        platform.handle.setNonBlocking(self.read_fd);
         self.shutting_down = false;
         self.alive = true;
         self.read_buf.clearRetainingCapacity();
@@ -137,19 +128,18 @@ pub const CdpHost = struct {
         log_mod.logger.info("Daemon Chromium ready (pid={d})", .{self.pid});
     }
 
+    fn closePipes(self: *CdpHost) void {
+        platform.handle.close(self.read_fd);
+        self.read_fd = platform.invalid_handle;
+        platform.handle.close(self.write_fd);
+        self.write_fd = platform.invalid_handle;
+    }
+
     fn cleanupDead(self: *CdpHost) void {
-        if (self.read_fd >= 0) {
-            _ = std.c.close(self.read_fd);
-            self.read_fd = -1;
-        }
-        if (self.write_fd >= 0) {
-            _ = std.c.close(self.write_fd);
-            self.write_fd = -1;
-        }
-        if (self.pid > 0) {
-            var st: c_int = 0;
-            _ = std.c.waitpid(self.pid, &st, 0);
-            self.pid = 0;
+        self.closePipes();
+        if (self.pid != platform.process.no_pid) {
+            platform.process.waitExit(self.pid);
+            self.pid = platform.process.no_pid;
         }
         self.read_buf.clearRetainingCapacity();
     }
@@ -157,14 +147,7 @@ pub const CdpHost = struct {
     fn markDisconnected(self: *CdpHost) void {
         if (!self.alive) return;
         self.alive = false;
-        if (self.read_fd >= 0) {
-            _ = std.c.close(self.read_fd);
-            self.read_fd = -1;
-        }
-        if (self.write_fd >= 0) {
-            _ = std.c.close(self.write_fd);
-            self.write_fd = -1;
-        }
+        self.closePipes();
         if (!self.shutting_down) {
             log_mod.logger.warn("Daemon Chromium CDP pipe closed unexpectedly (browser crashed or exited)", .{});
             self.events.on_browser_disconnected(self.events.ctx);
@@ -173,18 +156,15 @@ pub const CdpHost = struct {
 
     /// Read all currently available bytes from the CDP pipe and dispatch events.
     pub fn pumpReadable(self: *CdpHost) void {
-        if (!self.alive or self.read_fd < 0) return;
+        if (!self.alive or !platform.handle.isValid(self.read_fd)) return;
 
         var temp: [8192]u8 = undefined;
         while (true) {
-            const n = std.c.read(self.read_fd, &temp, temp.len);
-            if (n < 0) {
-                const err = std.posix.errno(n);
-                if (err == .INTR) continue;
-                if (err == .AGAIN) break;
+            const n = platform.handle.read(self.read_fd, &temp) catch |err| {
+                if (err == error.WouldBlock) break;
                 self.markDisconnected();
                 return;
-            }
+            };
             if (n == 0) {
                 self.markDisconnected();
                 return;
@@ -266,7 +246,7 @@ pub const CdpHost = struct {
         session_id: ?[]const u8,
         params_json: ?[]const u8,
     ) !u32 {
-        if (!self.alive or self.write_fd < 0 or self.read_fd < 0) return error.BrowserNotRunning;
+        if (!self.alive or !platform.handle.isValid(self.write_fd) or !platform.handle.isValid(self.read_fd)) return error.BrowserNotRunning;
 
         const id = self.next_id;
         self.next_id +%= 1;
@@ -285,12 +265,10 @@ pub const CdpHost = struct {
 
         var off: usize = 0;
         while (off < req_buf.items.len) {
-            const n = std.c.write(self.write_fd, req_buf.items[off..].ptr, req_buf.items.len - off);
-            if (n < 0) {
-                if (std.posix.errno(n) == .INTR) continue;
+            const n = platform.handle.write(self.write_fd, req_buf.items[off..]) catch {
                 self.markDisconnected();
                 return error.ConnectionClosed;
-            }
+            };
             if (n == 0) {
                 self.markDisconnected();
                 return error.ConnectionClosed;
@@ -339,30 +317,22 @@ pub const CdpHost = struct {
 
             const now = time_mod.milliTimestamp();
             if (now >= deadline) return error.Timeout;
-            const wait_ms: c_int = @intCast(@min(@as(i64, 1000), deadline - now));
+            const wait_ms: i32 = @intCast(@min(@as(i64, 1000), deadline - now));
 
-            var pfd = [_]std.c.pollfd{.{
-                .fd = self.read_fd,
-                .events = std.c.POLL.IN,
-                .revents = 0,
-            }};
-            const prc = std.c.poll(&pfd, 1, wait_ms);
-            if (prc < 0) {
-                if (std.posix.errno(prc) == .INTR) continue;
+            var pfd = [_]platform.event.PollFd{platform.event.pollFd(self.read_fd, platform.event.POLL.IN)};
+            const prc = platform.event.poll(&pfd, wait_ms) catch |err| {
+                if (err == error.Interrupted) continue;
                 self.markDisconnected();
                 return error.ConnectionClosed;
-            }
+            };
             if (prc == 0) continue;
 
             while (true) {
-                const n = std.c.read(self.read_fd, &temp, temp.len);
-                if (n < 0) {
-                    const err = std.posix.errno(n);
-                    if (err == .INTR) continue;
-                    if (err == .AGAIN) break;
+                const n = platform.handle.read(self.read_fd, &temp) catch |err| {
+                    if (err == error.WouldBlock) break;
                     self.markDisconnected();
                     return error.ConnectionClosed;
-                }
+                };
                 if (n == 0) {
                     self.markDisconnected();
                     return error.ConnectionClosed;
@@ -559,22 +529,22 @@ pub const CdpHost = struct {
                 self.allocator.free(r);
             } else |_| {}
         }
-        if (self.pid > 0) {
-            var st: c_int = 0;
+        if (self.pid != platform.process.no_pid) {
+            const proc = platform.process;
             var waited: usize = 0;
             while (waited < 30) : (waited += 1) {
-                if (std.c.waitpid(self.pid, &st, 1) != 0) break; // WNOHANG
+                if (proc.hasExited(self.pid)) break;
                 time_mod.sleepMs(50);
             }
-            if (std.c.waitpid(self.pid, &st, 1) == 0) {
-                _ = std.c.kill(self.pid, @enumFromInt(15));
+            if (!proc.hasExited(self.pid)) {
+                proc.terminate(self.pid);
                 waited = 0;
                 while (waited < 20) : (waited += 1) {
-                    if (std.c.waitpid(self.pid, &st, 1) != 0) break;
+                    if (proc.hasExited(self.pid)) break;
                     time_mod.sleepMs(50);
                 }
-                if (std.c.waitpid(self.pid, &st, 1) == 0) {
-                    _ = std.c.kill(self.pid, @enumFromInt(9));
+                if (!proc.hasExited(self.pid)) {
+                    proc.forceKill(self.pid);
                 }
             }
         }

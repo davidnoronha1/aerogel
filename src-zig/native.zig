@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("platform/platform.zig");
 const builtin = @import("builtin");
 const log_mod = @import("util/log.zig");
 
@@ -91,7 +92,7 @@ pub const MessageDef = struct {
 };
 
 pub const NativeCapability = struct {
-    dll: std.DynLib,
+    dll: platform.dynlib.Library,
     allocator: std.mem.Allocator,
     functions: std.array_list.Managed(SyncFn),
     async_functions: std.array_list.Managed(AsyncFn),
@@ -111,7 +112,7 @@ pub const NativeCapability = struct {
             }
         }
 
-        var dll = try std.DynLib.open(path);
+        var dll = try platform.dynlib.Library.open(path);
         errdefer dll.close();
 
         var self = NativeCapability{
@@ -140,7 +141,7 @@ pub const NativeCapability = struct {
             const inTy = if (def.inputType) |t| std.mem.span(t) else "";
             const outTy = if (def.outputType) |t| std.mem.span(t) else "";
             const func_ptr = def.funcPtr orelse break;
-            const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(func_ptr);
+            const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(@alignCast(func_ptr));
             try self.functions.append(.{
                 .name = name,
                 .inputType = inTy,
@@ -161,7 +162,7 @@ pub const NativeCapability = struct {
             const inTy = if (def.inputType) |t| std.mem.span(t) else "";
             const outTy = if (def.outputType) |t| std.mem.span(t) else "";
             const func_ptr = def.funcPtr orelse break;
-            const func: *const fn ([*]const u8, u32, u32) callconv(.c) void = @ptrCast(func_ptr);
+            const func: *const fn ([*]const u8, u32, u32) callconv(.c) void = @ptrCast(@alignCast(func_ptr));
             try self.async_functions.append(.{
                 .name = name,
                 .inputType = inTy,

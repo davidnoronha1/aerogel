@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform/platform.zig");
 const ws_mod = @import("../net/websocket.zig");
 const raw_http = @import("../net/raw_http.zig");
 const WebSocket = ws_mod.WebSocket;
@@ -42,7 +43,7 @@ pub fn CdpResponse(comptime R: type) type {
 
 pub const TargetInfo = struct {
     targetId: []const u8 = "",
-    @"type": []const u8 = "",
+    type: []const u8 = "",
     url: []const u8 = "",
     title: []const u8 = "",
 };
@@ -75,8 +76,8 @@ pub const EmptyResult = struct {};
 
 pub const Transport = union(enum) {
     pipe: struct {
-        read_fd: std.posix.fd_t,
-        write_fd: std.posix.fd_t,
+        read_fd: platform.Handle,
+        write_fd: platform.Handle,
         read_buf: std.array_list.Managed(u8),
     },
     websocket: WebSocket,
@@ -103,7 +104,7 @@ pub const CdpSession = struct {
         };
     }
 
-    pub fn initPipe(allocator: std.mem.Allocator, read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) CdpSession {
+    pub fn initPipe(allocator: std.mem.Allocator, read_fd: platform.Handle, write_fd: platform.Handle) CdpSession {
         return CdpSession{
             .allocator = allocator,
             .transport = .{
@@ -171,9 +172,9 @@ pub const CdpSession = struct {
 
                 var written: usize = 0;
                 while (written < req_with_null.len) {
-                    const n = std.c.write(p.write_fd, req_with_null[written..].ptr, req_with_null.len - written);
-                    if (n <= 0) return error.ConnectionClosed;
-                    written += @intCast(n);
+                    const n = platform.handle.write(p.write_fd, req_with_null[written..]) catch return error.ConnectionClosed;
+                    if (n == 0) return error.ConnectionClosed;
+                    written += n;
                 }
 
                 // Read until null byte, matching id
@@ -207,9 +208,9 @@ pub const CdpSession = struct {
                     }
 
                     // Need more data from pipe
-                    const n = std.c.read(p.read_fd, &temp_buf, temp_buf.len);
-                    if (n <= 0) return error.ConnectionClosed;
-                    try p.read_buf.appendSlice(temp_buf[0..@intCast(n)]);
+                    const n = platform.handle.read(p.read_fd, &temp_buf) catch return error.ConnectionClosed;
+                    if (n == 0) return error.ConnectionClosed;
+                    try p.read_buf.appendSlice(temp_buf[0..n]);
                 }
             },
         }
@@ -219,8 +220,8 @@ pub const CdpSession = struct {
         switch (self.transport) {
             .websocket => |*ws| ws.close(),
             .pipe => |*p| {
-                _ = std.c.close(p.read_fd);
-                _ = std.c.close(p.write_fd);
+                platform.handle.close(p.read_fd);
+                platform.handle.close(p.write_fd);
                 p.read_buf.deinit();
             },
         }
@@ -296,7 +297,7 @@ pub fn setupChromeRemoteDebugging(
 
         if (targets_resp.value.result) |res| {
             for (res.targetInfos) |item| {
-                if (std.mem.eql(u8, item.@"type", "page")) {
+                if (std.mem.eql(u8, item.type, "page")) {
                     target_id_opt = try allocator.dupe(u8, item.targetId);
                     break;
                 }
@@ -357,8 +358,8 @@ pub fn closeTarget(session: *CdpSession, target_id: []const u8) !void {
 
 pub fn setupChromePipeDebugging(
     allocator: std.mem.Allocator,
-    read_fd: std.posix.fd_t,
-    write_fd: std.posix.fd_t,
+    read_fd: platform.Handle,
+    write_fd: platform.Handle,
     js_shim_source: []const u8,
 ) !CdpSession {
     log_mod.logger.info("Setting up Chrome CDP remote debugging via pipe", .{});
@@ -377,7 +378,7 @@ pub fn setupChromePipeDebugging(
 
         if (targets_resp.value.result) |res| {
             for (res.targetInfos) |item| {
-                if (std.mem.eql(u8, item.@"type", "page") or std.mem.eql(u8, item.@"type", "app") or (!std.mem.eql(u8, item.@"type", "browser") and !std.mem.eql(u8, item.@"type", "service_worker"))) {
+                if (std.mem.eql(u8, item.type, "page") or std.mem.eql(u8, item.type, "app") or (!std.mem.eql(u8, item.type, "browser") and !std.mem.eql(u8, item.type, "service_worker"))) {
                     target_id_opt = try allocator.dupe(u8, item.targetId);
                     break;
                 }
@@ -431,24 +432,21 @@ pub fn setupChromePipeDebugging(
 
 test "cdp: pipe send and receive" {
     const alloc = std.testing.allocator;
-    var pipe1: [2]c_int = undefined;
-    if (std.c.pipe(&pipe1) != 0) return error.PipeFailed;
-    var pipe2: [2]c_int = undefined;
-    if (std.c.pipe(&pipe2) != 0) return error.PipeFailed;
+    const pipe1 = try platform.handle.pipe();
+    const pipe2 = try platform.handle.pipe();
 
     var sess = CdpSession.initPipe(alloc, pipe2[0], pipe1[1]);
     defer sess.close();
     defer {
-        _ = std.c.close(pipe1[0]);
-        _ = std.c.close(pipe2[1]);
+        platform.handle.close(pipe1[0]);
+        platform.handle.close(pipe2[1]);
     }
 
     // Write mock response to pipe2[1]
     const mock_resp = "{\"id\":1,\"result\":{}}\x00";
-    _ = std.c.write(pipe2[1], mock_resp.ptr, mock_resp.len);
+    try platform.handle.writeAll(pipe2[1], mock_resp);
 
     const resp = try sess.send(EmptyParams, EmptyResult, "PWA.install", null, .{});
     defer resp.deinit();
     try std.testing.expect(resp.value.id.? == 1);
 }
-

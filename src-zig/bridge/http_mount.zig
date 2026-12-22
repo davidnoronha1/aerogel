@@ -9,6 +9,7 @@
 //!   * `on_stop` / `on_deinit` so connections close and memory is released.
 
 const std = @import("std");
+const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const http = @import("../server/http_server.zig");
@@ -226,7 +227,7 @@ pub const BridgeMount = struct {
 pub const WsUpgradeCallback = *const fn (
     ctx: ?*anyopaque,
     bridge: *BridgeServer,
-    fd: std.posix.fd_t,
+    fd: platform.Handle,
     leftover: []const u8,
 ) void;
 
@@ -344,7 +345,7 @@ fn responseBody(resp: []const u8) []const u8 {
 test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, append, 1GiB sparse" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const linux = std.os.linux;
+    const pfs = platform.fs;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -358,7 +359,7 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
     defer alloc.free(file_abs);
     const file_z = try alloc.dupeSentinel(u8, file_abs, 0);
     defer alloc.free(file_z);
-    _ = linux.chmod(file_z.ptr, 0o640);
+    try pfs.chmod(file_z.ptr, 0o640);
 
     // 2. 1 GiB sparse file with a marker at 500 MiB.
     const sparse_abs = try std.fs.path.join(alloc, &.{ dir_abs, "huge.bin" });
@@ -523,10 +524,8 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
         etag2_owned = try alloc.dupe(u8, extractHeaderVal(r, "ETag").?);
 
-        var st: linux.Statx = undefined;
-        const mask = linux.STATX{ .MODE = true };
-        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, file_z.ptr, 0, mask, &st)));
-        try std.testing.expectEqual(@as(u16, 0o640), st.mode & 0o7777);
+        const st = try pfs.stat(file_z.ptr);
+        try std.testing.expectEqual(@as(u32, 0o640), st.mode);
     }
 
     // 409 append PUT with wrong SHA-256

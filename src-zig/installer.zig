@@ -1,7 +1,7 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
 const Config = config_mod.Config;
-const platform = @import("util/platform.zig");
+const platform = @import("platform/platform.zig");
 const log_mod = @import("util/log.zig");
 const path_util = @import("util/path.zig");
 

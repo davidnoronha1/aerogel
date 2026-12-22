@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const platform = @import("platform/platform.zig");
 const config_mod = @import("config.zig");
 const package_mod = @import("package.zig");
 const ignore_mod = @import("util/ignore.zig");
@@ -96,49 +97,8 @@ fn shouldDeflate(data: []const u8) bool {
     return true;
 }
 
-fn getTempDir(environ: ?*const std.process.Environ.Map) []const u8 {
-    if (environ) |env| {
-        if (builtin.os.tag == .windows) {
-            if (env.get("TEMP")) |v| return v;
-            if (env.get("TMP")) |v| return v;
-            if (env.get("LOCALAPPDATA")) |v| return v;
-            return "C:\\Temp";
-        }
-        if (env.get("TMPDIR")) |v| return v;
-        if (env.get("XDG_RUNTIME_DIR")) |v| return v;
-    }
-    return if (builtin.os.tag == .windows) "C:\\Temp" else "/tmp";
-}
-
 fn findUpx(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]const u8 {
-    const standard_paths = if (builtin.os.tag == .windows)
-        &[_][]const u8{ "C:\\Program Files\\upx\\upx.exe", "C:\\ProgramData\\chocolatey\\bin\\upx.exe", "C:\\Users\\Public\\upx.exe" }
-    else
-        &[_][]const u8{ "/usr/bin/upx", "/usr/local/bin/upx", "/bin/upx", "/snap/bin/upx", "/opt/homebrew/bin/upx" };
-
-    for (standard_paths) |p| {
-        if (std.Io.Dir.accessAbsolute(io, p, .{})) |_| {
-            return try allocator.dupe(u8, p);
-        } else |_| {}
-    }
-
-    if (environ) |env| {
-        if (env.get("PATH")) |path_env| {
-            const sep = if (builtin.os.tag == .windows) ';' else ':';
-            var it = std.mem.splitScalar(u8, path_env, sep);
-            while (it.next()) |dir| {
-                if (dir.len == 0) continue;
-                var buf: [std.fs.max_path_bytes]u8 = undefined;
-                const exe_name = if (builtin.os.tag == .windows) "upx.exe" else "upx";
-                const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, exe_name }) catch continue;
-                if (std.Io.Dir.accessAbsolute(io, full, .{})) |_| {
-                    return try allocator.dupe(u8, full);
-                } else |_| {}
-            }
-        }
-    }
-
-    return null;
+    return platform.process.findExecutable(allocator, io, environ, "upx");
 }
 
 fn tryUpxCompress(
@@ -156,16 +116,8 @@ fn tryUpxCompress(
 
     log_mod.logger.info("Found UPX at \x1b[36m{s}\x1b[0m — compressing host runtime...", .{upx_path});
 
-    // Check if /dev/shm exists for in-memory tmpfs execution to avoid disk temp files
-    var is_shm = false;
-    if (builtin.os.tag == .linux) {
-        if (std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{})) |*d| {
-            d.close(io);
-            is_shm = true;
-        } else |_| {}
-    }
-
-    const tmp_dir = if (is_shm) "/dev/shm" else getTempDir(environ_map);
+    // Prefer a RAM-backed temp dir (Linux /dev/shm) to avoid disk temp files.
+    const tmp_dir = platform.fs.memoryTempDir(io) orelse platform.process.tempDirOpt(environ_map);
     var tmp_dir_handle = std.Io.Dir.openDirAbsolute(io, tmp_dir, .{}) catch {
         return null;
     };
@@ -242,12 +194,15 @@ pub fn printBanner() void {
         \\  {s}[1mAerogel Tool{s}[0m v{s} {s}[90m•{s}[0m Built with {s}[38;5;214mZig {s}{s}[0m
         \\
     , .{
-        esc, esc,
-        esc, esc,
-        esc, esc,
-        esc, esc,
-        esc, esc,
-        esc, esc, AEROGEL_VERSION, esc, esc, esc, builtin.zig_version_string, esc,
+        esc,                        esc,
+        esc,                        esc,
+        esc,                        esc,
+        esc,                        esc,
+        esc,                        esc,
+        esc,                        esc,
+        AEROGEL_VERSION,            esc,
+        esc,                        esc,
+        builtin.zig_version_string, esc,
     });
 }
 
@@ -663,10 +618,8 @@ pub fn unpackPackage(allocator: std.mem.Allocator, io: std.Io, package_path: []c
         defer out_file.close(io);
         try out_file.writeStreamingAll(io, e.content);
 
-        if (builtin.os.tag != .windows) {
-            if ((e.mode & 0o111) != 0 or std.mem.startsWith(u8, e.name, "native/") or std.mem.endsWith(u8, e.name, ".so") or std.mem.endsWith(u8, e.name, ".dll")) {
-                out_file.setPermissions(io, .executable_file) catch {};
-            }
+        if ((e.mode & 0o111) != 0 or std.mem.startsWith(u8, e.name, "native/") or std.mem.endsWith(u8, e.name, ".so") or std.mem.endsWith(u8, e.name, ".dll")) {
+            platform.fs.setExecutable(io, out_file);
         }
 
         var buf_sz: [32]u8 = undefined;
@@ -826,9 +779,7 @@ pub fn createPackage(
     try out.writeStreamingAll(io, &len_buf);
     try out.writeStreamingAll(io, package_mod.MAGIC_TRAILER);
 
-    if (builtin.os.tag != .windows) {
-        out.setPermissions(io, .executable_file) catch {};
-    }
+    platform.fs.setExecutable(io, out);
 
     // Detailed Report with Unicode Box Drawing & File Type Colors
     std.debug.print("\n" ++ C_DIM ++ BOX_FULL_TOP ++ "\n" ++ C_RESET, .{});

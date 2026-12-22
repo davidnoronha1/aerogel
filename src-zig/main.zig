@@ -271,7 +271,7 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         defer resp.deinit();
 
         const out = try protocol.encodeLine(arena, resp.value);
-        try protocol.writeAllFd(1, out);
+        try std.Io.File.stdout().writeStreamingAll(init.io, out);
         if (!resp.value.ok) return error.DaemonCommandFailed;
         return;
     }
@@ -376,7 +376,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         .reused = res.reused,
         .files = out_files,
     });
-    try protocol.writeAllFd(1, line);
+    try std.Io.File.stdout().writeStreamingAll(init.io, line);
 }
 
 fn printUsage() void {
@@ -407,7 +407,7 @@ test {
     _ = @import("util/mime.zig");
     _ = @import("util/ignore.zig");
     _ = @import("util/random.zig");
-    _ = @import("util/platform.zig");
+    _ = @import("platform/platform.zig");
     _ = @import("util/path.zig");
     _ = @import("bridge/http_mount.zig");
     _ = @import("package.zig");

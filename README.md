@@ -305,7 +305,8 @@ aerogel/
 │   ├── browser/          # CDP / BiDi browser launcher and JS API shim generation
 │   ├── server/           # Embedded streaming HTTP file server with strict origin guards
 │   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
-│   └── security/         # Linux Landlock LSM per-thread sandboxing
+│   ├── security/         # Sandbox config (Landlock backend lives in platform/)
+│   └── platform/         # The only OS-specific code: fs, ipc, event, process, dynlib, sandbox… (docs/platform.md)
 ├── runtime/              # Zero-copy ABI headers and client-side bridge runtime
 │   ├── aerogel.h         # Flat memory arena allocator (C) and struct wire descriptors
 │   ├── aerogel.zig       # Pure-Zig SDK: arena, reflection, comptime exportLibrary

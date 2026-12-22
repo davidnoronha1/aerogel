@@ -4,7 +4,7 @@ Aerogel provides a generic, capability-based HTTP endpoint for streaming large l
 
 ## Design
 
-- **Grants** (`src-zig/files/grants.zig`): `FileGrants` maps random **128-bit CSPRNG** tokens (32 lowercase hex characters, generated via `getrandom(2)` on Linux / `std.Io.random` elsewhere) to:
+- **Grants** (`src-zig/files/grants.zig`): `FileGrants` maps random **128-bit CSPRNG** tokens (32 lowercase hex characters, generated via `platform.random`: `getrandom(2)` on Linux, `arc4random_buf` on macOS/BSD, `/dev/urandom` fallback) to:
   - one canonical absolute regular file path (`realpath`),
   - explicit rights (`read`, `write`),
   - the file's `(dev, ino, size, mtime_sec, mtime_nsec)` strong identity and POSIX mode,
@@ -70,6 +70,7 @@ All responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, 
 - **Range requests**: supports `bytes=a-b`, `bytes=a-`, `bytes=-n` → `206 Partial Content` + `Content-Range`; unsatisfiable → `416 Range Not Satisfiable`. For multi-range headers, Aerogel serves the **first satisfiable range**.
 - **Conditional requests**: honours `If-Range` (strong ETag only; mismatch falls back to `200 OK` full file) and `If-None-Match` (`304 Not Modified`).
 - **External change detection**: if the file's `(dev, ino, size, mtime)` changed since the grant or last save, returns `412 Precondition Failed` with the current `ETag` instead of mixing bytes from two versions.
+- **Platform calls**: every syscall here (`realpath`, `O_NOFOLLOW` opens, `statx`/`fstat` identity, `pread`, `fsync`/`F_FULLFSYNC`, `rename`, `copy_file_range`) goes through `platform.fs` (`src-zig/platform/fs.zig`, see `docs/platform.md`). On Windows those return `error.Unsupported`, so file grants are not available there yet.
 - **Bounded memory**: streams via `pread(2)` in 256 KiB chunks; `HEAD` writes exact `Content-Length` without reading file data.
 
 ### `PUT /_aerogel/file/<token>` (write grants only)

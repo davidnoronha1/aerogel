@@ -1,7 +1,7 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
 const log_mod = @import("util/log.zig");
-const platform = @import("util/platform.zig");
+const platform = @import("platform/platform.zig");
 const native_mod = @import("native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("bridge/bridge.zig");
@@ -62,7 +62,7 @@ pub const App = struct {
     auto_run_child: ?std.process.Child = null,
     install_target_config: ?*Config = null,
 
-    browser_pid: std.c.pid_t = 0,
+    browser_pid: platform.process.Pid = platform.process.no_pid,
     started: bool = false,
     sandbox_applied: bool = false,
 
@@ -429,7 +429,7 @@ pub const App = struct {
                 },
                 &self.browser_pid,
             );
-            if (self.browser_pid != 0) {
+            if (self.browser_pid != platform.process.no_pid) {
                 if (self.bridge) |b| b.browser_pid = self.browser_pid;
             }
         } else {

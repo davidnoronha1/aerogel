@@ -12,7 +12,7 @@ Implemented as the `aerogel daemon` subcommand on the existing `aerogel` binary 
 
 One long-lived `aerogel daemon` process owns:
 
-1. **One event-loop thread** (main thread): a single `poll()` loop multiplexes the Unix control socket, the HTTP listener, every bridge WebSocket (`src-zig/daemon/ws_conn.zig`), the Chromium CDP pipe (`src-zig/daemon/cdp_host.zig`), and an `eventfd` wakeup for native worker replies/pub-sub.
+1. **One event-loop thread** (main thread): a single `poll()` loop multiplexes the Unix control socket, the HTTP listener, every bridge WebSocket (`src-zig/daemon/ws_conn.zig`), the Chromium CDP pipe (`src-zig/daemon/cdp_host.zig`), and a wake signal for native worker replies/pub-sub (`platform.event.WakeSignal`: `eventfd` on Linux, a self-pipe on other POSIX systems). All OS calls the daemon makes go through `src-zig/platform/` (see `docs/platform.md`).
    - Zero `std.Io.Threaded` pool threads, zero CDP reader thread, zero thread per WebSocket connection.
    - Evaluated Zig 0.17.1's `std.Io.Uring` backend, which is not wired into `std.process.Init` by default and depends on kernel `io_uring` being enabled (often disabled in hardened containers); a small explicit `poll()` loop is simpler, portable across Linux kernels, and avoids fiber/runtime overhead.
    - Window opening (`PendingLaunch` state machine in `src-zig/daemon/daemon.zig`) uses non-blocking `cdp.sendAsync` callbacks so `Page.navigate` and `PWA.install` never deadlock the single event loop while Chromium fetches HTTP/WebSocket resources from the daemon.
@@ -25,7 +25,7 @@ One long-lived `aerogel daemon` process owns:
    - Native calls are serialized **per app**, not globally across apps.
    - `BridgeServer.installHostApi()` allocates one of 64 comptime-generated C callback trampoline slots so `publish_blob`, `send_message`, and `async_result` always route to the owning app's bridge — even from native pthreads.
    - Each app also owns its own `FileGrants` registry (`src-zig/files/grants.zig`), wired into the app's `BridgeServer` (serving `/_aerogel/file/<token>` from the app's sub-server) and the native `grant_file`/`revoke_file` callbacks. Registries are isolated per app and freed after the bridge/sub-server on unload.
-5. **Control Unix socket**: `$XDG_RUNTIME_DIR/aerogel/daemon.sock` (fallback `/tmp/aerogel-<uid>/daemon.sock`). `ensurePrivateDir` opens the dir with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies real directory + `euid` ownership via `statx(AT_EMPTY_PATH)`, and enforces mode `0700` via `fchmod` (failing on error). `daemon.sock` is bound with mode `0600`, `daemon.log` and `daemon.lock` are opened with `O_NOFOLLOW`, and both daemon and client verify peer UID via `SO_PEERCRED`.
+5. **Control Unix socket**: `$XDG_RUNTIME_DIR/aerogel/daemon.sock` (fallback `/tmp/aerogel-<uid>/daemon.sock`; `platform.ipc.defaultRuntimeDir`). `platform.fs.ensurePrivateDir` opens the dir with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies real directory + `euid` ownership via `statx(AT_EMPTY_PATH)` (`fstat` on other POSIX systems), and enforces mode `0700` via `fchmod` (failing on error). `daemon.sock` is bound with mode `0600` (`platform.ipc.listen`), `daemon.log` and `daemon.lock` are opened with `O_NOFOLLOW`, and both daemon and client verify the peer is the same user (`platform.ipc.peerIsSameUser`: `SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD). `src-zig/daemon/socket_util.zig` keeps only the runtime-path logic and thin aliases over these.
 
 ---
 
@@ -37,7 +37,7 @@ One long-lived `aerogel daemon` process owns:
 - Chromium resolves `*.localhost` to loopback (RFC 6761) without DNS or `/etc/hosts`, giving each app isolated `localStorage`, IndexedDB, cookies, permissions, and service workers.
 - **Host-header routing** requires the exact daemon port and a single `<slug>.localhost` label (rejects bare `localhost`, `127.0.0.1`, nested subdomains like `a.b.localhost`, and mismatched ports with `404`).
 - **Strict Origin validation** (`exact_origin = true`) rejects cross-app origins (`http://app-a.localhost:<port>` → `app-b`'s `/_aerogel/ws`) and loopback aliases (`http://127.0.0.1:<port>`) with `403`.
-- **Per-app CSPRNG bridge secrets**: each daemon app generates a fresh 128-bit secret from `getrandom(2)` / `/dev/urandom` (`socket_util.secureRandomHex16`). Presenting App A's secret on App B's WebSocket closes the socket immediately.
+- **Per-app CSPRNG bridge secrets**: each daemon app generates a fresh 128-bit secret from the OS CSPRNG (`platform.random`: `getrandom(2)` on Linux, `arc4random_buf` on macOS/BSD, `/dev/urandom` fallback; via `socket_util.secureRandomHex16`). Presenting App A's secret on App B's WebSocket closes the socket immediately.
 - **Blob isolation**: `/_aerogel/blob/<id>` is routed through the `Host` header to that app's `BridgeServer` only.
 - **File-grant isolation**: `/_aerogel/file/<token>` is served by the app's own sub-server using that app's `FileGrants` registry. A token minted for one app returns `404` (for `GET`, `HEAD`, `PUT`, and `OPTIONS`) when presented on another app's origin, even with a valid token and matching `Origin`.
 - **Environment forwarding**: launchers forward only an explicit allowlist (`LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `HOME`, `USER`, `TMPDIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_*`) plus any caller-specified `extra_env_keys`.
@@ -123,7 +123,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/aerogel/daemon.lock` (`flock`), re-checks the socket (avoiding races when two launchers start simultaneously), spawns `aerogel daemon` detached (`setsid`, stdout/stderr redirected to `daemon.log`), waits for `ping`, and sends `launch`.
+When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/aerogel/daemon.lock` (`platform.ipc.InstanceLock`, `flock`), re-checks the socket (avoiding races when two launchers start simultaneously), spawns `aerogel daemon` detached (`platform.process.spawnDetached`: `setsid`, stdout/stderr redirected to `daemon.log`), waits for `ping`, and sends `launch`.
 
 **Fallback to standalone** happens **only** if:
 - `AEROGEL_NO_DAEMON=1` (or `true`) is set,
@@ -153,7 +153,7 @@ Measured live with `/usr/bin/chromium` (`Chrome/159.0.8154.58`) and `niri msg --
 - **Identical `.so` path sharing**: `dlopen` deduplicates by path/inode, so two distinct apps should ship separate `.so` files (distinct `.so` files are isolated via `RTLD_LOCAL`).
 - **No port-per-app fallback implemented**: relies on Chromium's RFC 6761 `*.localhost` loopback resolution. (Confirmed working on `/usr/bin/chromium` on Linux.)
 - **`fileServer: false` (dev server) apps** are not yet proxied/bridged through the daemon; use `"daemon": false` or `AEROGEL_NO_DAEMON=1` for Vite dev workflows.
-- **Linux-only control socket / Landlock / `SO_PEERCRED`**: daemon Unix socket + `flock` + `setsid` autostart targets POSIX/Linux; Windows falls back to standalone.
+- **Platform coverage**: daemon mode runs on Linux and is built (not run) for macOS/FreeBSD through the generic POSIX backends (AF_UNIX + `getpeereid` + `flock` + self-pipe wake). Landlock is Linux-only; elsewhere the worker runs unsandboxed with a logged `[SECURITY WARNING]`. On Windows the IPC, event-loop and fd backends return `error.Unsupported`, so launchers fall back to standalone. See `docs/platform.md` for the porting plan.
 - **Single-app `onLaunch` delivery**: pushed via `bridge.enqueueMessage("launch", ...)` which broadcasts to all connected WebSocket clients of that app. For multi-window apps (`singleInstance: false`) reusing a specific `instanceKey` window, the page should check `args.instanceKey` (or `window["🦆"].launchArgs.instanceKey`) to filter.
 - **Native file grants are app-scoped, not window-scoped.** `ag_file_grant`/`ag_file_revoke` create grants in the app's registry under scope `0`; they stay valid until revoked by the module or the app unloads, regardless of which window called them. Only launcher-argument grants are automatically window-scoped and revoked on target close. Per-window native scoping would require passing a window identity through the native host API.
 - **HTTP requests are handled to completion on the event loop thread.** `acceptHttpConnections` calls `handleConnection` synchronously, so a slow client, a large static file, or a large file GET/PUT blocks every app's windows until it finishes. Normal page loads are small enough not to notice. Slow work needs to move off the loop (non-blocking writes driven by POLLOUT, or a small worker pool for file I/O).

@@ -11,7 +11,7 @@
 //!     each native module runs on its own isolated thread.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const platform = @import("../platform/platform.zig");
 const config_mod = @import("../config.zig");
 const Config = config_mod.Config;
 const native_mod = @import("../native.zig");
@@ -148,7 +148,7 @@ const LaunchStage = enum {
 
 const PendingLaunch = struct {
     allocator: std.mem.Allocator,
-    client_fd: std.posix.fd_t,
+    client_fd: platform.Handle,
     app_slug: []u8,
     app_id: []u8,
     origin: []u8,
@@ -167,9 +167,9 @@ const PendingLaunch = struct {
     deadline_ms: i64,
 
     fn closeClient(self: *PendingLaunch) void {
-        if (self.client_fd >= 0) {
-            _ = std.c.close(self.client_fd);
-            self.client_fd = -1;
+        if (platform.handle.isValid(self.client_fd)) {
+            platform.handle.close(self.client_fd);
+            self.client_fd = platform.invalid_handle;
         }
     }
 
@@ -353,49 +353,6 @@ fn dispatchByHost(
 
 var global_stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-fn handleSignal(_: std.c.SIG) callconv(.c) void {
-    global_stop_requested.store(true, .release);
-}
-
-fn installSignalHandlers() void {
-    if (builtin.os.tag == .windows) return;
-    var act = std.c.Sigaction{
-        .handler = .{ .handler = handleSignal },
-        .mask = std.mem.zeroes(std.c.sigset_t),
-        .flags = 0,
-    };
-    _ = std.c.sigemptyset(&act.mask);
-    _ = std.c.sigaction(.INT, &act, null);
-    _ = std.c.sigaction(.TERM, &act, null);
-}
-
-fn createWakeFd() !std.posix.fd_t {
-    if (builtin.os.tag == .linux) {
-        const EFD_CLOEXEC: u32 = 0o2000000;
-        const EFD_NONBLOCK: u32 = 0o4000;
-        const rc = std.os.linux.eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        const signed: isize = @bitCast(rc);
-        if (signed < 0) return error.EventFdFailed;
-        return @intCast(signed);
-    }
-    return error.UnsupportedOs;
-}
-
-fn signalWakeFd(fd: std.posix.fd_t) void {
-    if (fd < 0) return;
-    var one: u64 = 1;
-    _ = std.c.write(fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
-}
-
-fn drainWakeFd(fd: std.posix.fd_t) void {
-    if (fd < 0) return;
-    var val: u64 = 0;
-    while (true) {
-        const n = std.c.read(fd, std.mem.asBytes(&val).ptr, @sizeOf(u64));
-        if (n <= 0) break;
-    }
-}
-
 pub const Daemon = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -406,9 +363,11 @@ pub const Daemon = struct {
 
     http_server: *HTTPServer,
     http_port: u16,
-    http_listen_fd: std.posix.fd_t = -1,
-    control_fd: std.posix.fd_t = -1,
-    wake_fd: std.posix.fd_t = -1,
+    http_listen_fd: platform.Handle = platform.invalid_handle,
+    control_fd: platform.Handle = platform.invalid_handle,
+    /// Wakes the poll loop from native worker threads (eventfd on Linux,
+    /// self-pipe elsewhere; see platform/event.zig).
+    wake: platform.event.WakeSignal = .{},
 
     cdp: CdpHost,
 
@@ -438,22 +397,18 @@ pub const Daemon = struct {
 
         const profile_dir = blk: {
             if (options.profile_dir) |pd| break :blk try allocator.dupe(u8, pd);
-            if (process_init.environ_map.get("XDG_DATA_HOME")) |xdg| {
-                break :blk try std.fs.path.join(allocator, &.{ xdg, "aerogel", "daemon-browser" });
-            }
-            const home = process_init.environ_map.get("HOME") orelse "/tmp";
-            break :blk try std.fs.path.join(allocator, &.{ home, ".local", "share", "aerogel", "daemon-browser" });
+            break :blk try platform.process.userDataDir(allocator, process_init.environ_map, &.{ "aerogel", "daemon-browser" });
         };
         errdefer allocator.free(profile_dir);
 
-        const control_fd = try socket_util.listenUnix(allocator, paths.socket);
+        const control_fd = try socket_util.listenControl(allocator, paths.socket);
         errdefer {
-            _ = std.c.close(control_fd);
+            platform.handle.close(control_fd);
             socket_util.unlinkQuiet(allocator, paths.socket);
         }
 
-        const wake_fd = try createWakeFd();
-        errdefer _ = std.c.close(wake_fd);
+        var wake = try platform.event.WakeSignal.init();
+        errdefer wake.deinit();
 
         const http_server = try HTTPServer.init(
             allocator,
@@ -485,7 +440,7 @@ pub const Daemon = struct {
             .http_port = http_server.port,
             .http_listen_fd = http_listen_fd,
             .control_fd = control_fd,
-            .wake_fd = wake_fd,
+            .wake = wake,
             .cdp = undefined,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
@@ -513,20 +468,20 @@ pub const Daemon = struct {
 
     fn onWorkerNotify(ctx: ?*anyopaque) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
-        signalWakeFd(self.wake_fd);
+        self.wake.signal();
     }
 
     fn onWsUpgrade(
         ctx: ?*anyopaque,
         bridge: *BridgeServer,
-        fd: std.posix.fd_t,
+        fd: platform.Handle,
         leftover: []const u8,
     ) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
         const conn_id = self.next_conn_id;
         self.next_conn_id += 1;
         const conn = WsConn.init(self.allocator, conn_id, fd, leftover, bridge) catch {
-            _ = std.c.close(fd);
+            platform.handle.close(fd);
             return;
         };
         self.ws_conns.append(self.allocator, conn) catch {
@@ -541,14 +496,16 @@ pub const Daemon = struct {
 
     pub fn run(self: *Daemon) !void {
         global_stop_requested.store(false, .release);
-        installSignalHandlers();
+        platform.process.installStopHandler(&global_stop_requested);
 
         log_mod.logger.info(
             "Aerogel daemon listening (pid={d}, socket={s}, http=127.0.0.1:{d}, idleTimeoutMs={d}, mode=event-loop)",
-            .{ std.c.getpid(), self.paths.socket, self.http_port, self.options.idle_timeout_ms },
+            .{ platform.process.currentPid(), self.paths.socket, self.http_port, self.options.idle_timeout_ms },
         );
 
-        var pollfds: std.ArrayList(std.c.pollfd) = .empty;
+        const POLL = platform.event.POLL;
+        const pollFd = platform.event.pollFd;
+        var pollfds: std.ArrayList(platform.event.PollFd) = .empty;
         defer pollfds.deinit(self.allocator);
 
         while (!self.stop_requested and !global_stop_requested.load(.acquire)) {
@@ -565,39 +522,38 @@ pub const Daemon = struct {
 
             pollfds.clearRetainingCapacity();
             // Fixed slots: 0=control, 1=http, 2=wake, optional cdp_read_fd.
-            try pollfds.append(self.allocator, .{ .fd = self.control_fd, .events = std.c.POLL.IN, .revents = 0 });
-            try pollfds.append(self.allocator, .{ .fd = self.http_listen_fd, .events = std.c.POLL.IN, .revents = 0 });
-            try pollfds.append(self.allocator, .{ .fd = self.wake_fd, .events = std.c.POLL.IN, .revents = 0 });
+            try pollfds.append(self.allocator, pollFd(self.control_fd, POLL.IN));
+            try pollfds.append(self.allocator, pollFd(self.http_listen_fd, POLL.IN));
+            try pollfds.append(self.allocator, pollFd(self.wake.pollHandle(), POLL.IN));
 
             const cdp_idx: ?usize = if (self.cdp.readFd()) |cfd| blk: {
                 const idx = pollfds.items.len;
-                try pollfds.append(self.allocator, .{ .fd = cfd, .events = std.c.POLL.IN, .revents = 0 });
+                try pollfds.append(self.allocator, pollFd(cfd, POLL.IN));
                 break :blk idx;
             } else null;
 
             const ws_start = pollfds.items.len;
             for (self.ws_conns.items) |conn| {
-                var ev: i16 = std.c.POLL.IN;
-                if (conn.hasPendingWrite()) ev |= std.c.POLL.OUT;
-                try pollfds.append(self.allocator, .{ .fd = conn.fd, .events = ev, .revents = 0 });
+                var ev: i16 = POLL.IN;
+                if (conn.hasPendingWrite()) ev |= POLL.OUT;
+                try pollfds.append(self.allocator, pollFd(conn.fd, ev));
             }
 
-            const timeout_ms: c_int = blk: {
+            const timeout_ms: i32 = blk: {
                 if (self.pending_launches.items.len > 0) break :blk 50;
                 const rem = self.idle_timer.remainingMs(now) orelse break :blk 200;
                 break :blk @intCast(@min(@as(u64, 200), @max(@as(u64, 1), rem)));
             };
 
-            const prc = std.c.poll(pollfds.items.ptr, @intCast(pollfds.items.len), timeout_ms);
-            if (prc < 0) {
-                if (std.posix.errno(prc) == .INTR) continue;
+            const prc = platform.event.poll(pollfds.items, timeout_ms) catch |err| {
+                if (err == error.Interrupted) continue;
                 break;
-            }
+            };
             if (prc == 0) continue;
 
-            // 1. Wake fd (worker thread finished call or enqueued topic message).
-            if ((pollfds.items[2].revents & std.c.POLL.IN) != 0) {
-                drainWakeFd(self.wake_fd);
+            // 1. Wake signal (worker thread finished call or enqueued topic message).
+            if ((pollfds.items[2].revents & POLL.IN) != 0) {
+                self.wake.drain();
                 self.flushBridgeQueues();
             }
 
@@ -608,33 +564,32 @@ pub const Daemon = struct {
                 const rev = pollfds.items[ws_start + wi].revents;
                 if (rev == 0) continue;
                 const conn = self.ws_conns.items[wi];
-                if ((rev & (std.c.POLL.ERR | std.c.POLL.HUP | std.c.POLL.NVAL)) != 0) {
-                    if ((rev & std.c.POLL.IN) != 0) conn.onReadable();
+                if ((rev & (POLL.ERR | POLL.HUP | POLL.NVAL)) != 0) {
+                    if ((rev & POLL.IN) != 0) conn.onReadable();
                     conn.closed = true;
                     continue;
                 }
-                if ((rev & std.c.POLL.IN) != 0) conn.onReadable();
-                if ((rev & std.c.POLL.OUT) != 0) conn.flushWritable();
+                if ((rev & POLL.IN) != 0) conn.onReadable();
+                if ((rev & POLL.OUT) != 0) conn.flushWritable();
             }
 
             // 3. HTTP listener (accept all queued connections synchronously; zero threads spawned).
-            if ((pollfds.items[1].revents & std.c.POLL.IN) != 0) {
+            if ((pollfds.items[1].revents & POLL.IN) != 0) {
                 self.acceptHttpConnections();
             }
 
             // 4. CDP pipe (events & crash detection).
             if (cdp_idx) |cidx| {
                 const rev = pollfds.items[cidx].revents;
-                if ((rev & (std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR)) != 0) {
+                if ((rev & (POLL.IN | POLL.HUP | POLL.ERR)) != 0) {
                     self.cdp.pumpReadable();
                 }
             }
 
             // 5. Control Unix socket.
-            if ((pollfds.items[0].revents & std.c.POLL.IN) != 0) {
+            if ((pollfds.items[0].revents & POLL.IN) != 0) {
                 while (true) {
-                    const client_fd = std.c.accept(self.control_fd, null, null);
-                    if (client_fd < 0) break;
+                    const client_fd = platform.ipc.accept(self.control_fd) orelse break;
                     self.handleControlClient(client_fd);
                 }
             }
@@ -839,7 +794,7 @@ pub const Daemon = struct {
 
     fn failPendingLaunch(self: *Daemon, pl: *PendingLaunch, code: []const u8, msg: []const u8) void {
         self.revokePendingScope(pl);
-        if (pl.client_fd >= 0) {
+        if (platform.handle.isValid(pl.client_fd)) {
             self.writeError(pl.client_fd, code, msg);
         }
         pl.deinit();
@@ -1107,25 +1062,25 @@ pub const Daemon = struct {
             pl.deinit();
         }
         const tid = pl.target_id orelse {
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "window_open_failed", "MissingTargetId");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "MissingTargetId");
             return;
         };
         const sid = pl.session_id orelse {
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "window_open_failed", "MissingSessionId");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "MissingSessionId");
             return;
         };
         const app = self.apps_by_slug.get(pl.app_slug) orelse {
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "window_open_failed", "AppUnloaded");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "AppUnloaded");
             return;
         };
 
         const owned_tid = self.allocator.dupe(u8, tid) catch {
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
         const owned_sid = self.allocator.dupe(u8, sid) catch {
             self.allocator.free(owned_tid);
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
         const owned_ik: ?[]u8 = if (pl.instance_key) |k|
@@ -1136,7 +1091,7 @@ pub const Daemon = struct {
             self.allocator.free(owned_tid);
             self.allocator.free(owned_sid);
             if (owned_ik) |k| self.allocator.free(k);
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
         const map_slug = self.allocator.dupe(u8, app.slug) catch {
@@ -1144,7 +1099,7 @@ pub const Daemon = struct {
             self.allocator.free(owned_tid);
             self.allocator.free(owned_sid);
             if (owned_ik) |k| self.allocator.free(k);
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
 
@@ -1159,7 +1114,7 @@ pub const Daemon = struct {
             self.allocator.free(owned_tid);
             self.allocator.free(owned_sid);
             if (owned_ik) |k| self.allocator.free(k);
-            if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+            if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
         grants_transferred = true;
@@ -1170,7 +1125,7 @@ pub const Daemon = struct {
             app.slug, tid, pl.used_pwa, app.origin,
         });
 
-        if (pl.client_fd >= 0) {
+        if (platform.handle.isValid(pl.client_fd)) {
             self.writeJson(pl.client_fd, protocol.LaunchResponse{
                 .appId = pl.app_id,
                 .origin = pl.origin,
@@ -1200,13 +1155,13 @@ pub const Daemon = struct {
         }
     }
 
-    fn handleControlClient(self: *Daemon, fd: std.posix.fd_t) void {
+    fn handleControlClient(self: *Daemon, fd: platform.Handle) void {
         var owns_fd = true;
         defer if (owns_fd) {
-            _ = std.c.close(fd);
+            platform.handle.close(fd);
         };
 
-        if (!socket_util.verifyPeerUid(fd)) {
+        if (!socket_util.verifyPeer(fd)) {
             log_mod.logger.warn("[daemon] Rejected control connection from unauthorized peer UID", .{});
             self.writeError(fd, "unauthorized", "peer uid mismatch");
             return;
@@ -1238,23 +1193,23 @@ pub const Daemon = struct {
         }
     }
 
-    fn writeJson(self: *Daemon, fd: std.posix.fd_t, payload: anytype) void {
+    fn writeJson(self: *Daemon, fd: platform.Handle, payload: anytype) void {
         const out = protocol.encodeLine(self.allocator, payload) catch return;
         defer self.allocator.free(out);
         protocol.writeAllFd(fd, out) catch {};
     }
 
-    fn writeError(self: *Daemon, fd: std.posix.fd_t, code: []const u8, msg: []const u8) void {
+    fn writeError(self: *Daemon, fd: platform.Handle, code: []const u8, msg: []const u8) void {
         self.writeJson(fd, protocol.ErrorResponse{
             .code = code,
             .@"error" = msg,
         });
     }
 
-    fn handlePing(self: *Daemon, fd: std.posix.fd_t) void {
+    fn handlePing(self: *Daemon, fd: platform.Handle) void {
         const now = time_mod.milliTimestamp();
         self.writeJson(fd, protocol.PingResponse{
-            .pid = @intCast(std.c.getpid()),
+            .pid = @intCast(platform.process.currentPid()),
             .port = self.http_port,
             .browserAlive = self.cdp.isAlive(),
             .apps = self.apps_by_slug.count(),
@@ -1264,7 +1219,7 @@ pub const Daemon = struct {
         });
     }
 
-    fn handleList(self: *Daemon, fd: std.posix.fd_t) void {
+    fn handleList(self: *Daemon, fd: platform.Handle) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1464,7 +1419,7 @@ pub const Daemon = struct {
     }
 
     /// Returns `true` if ownership of `fd` was transferred to an async `PendingLaunch`.
-    fn handleLaunch(self: *Daemon, fd: std.posix.fd_t, req: *const protocol.Request) bool {
+    fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) bool {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1673,14 +1628,14 @@ pub const Daemon = struct {
         };
 
         const cdp_id = send_res catch |err| {
-            pl.client_fd = -1;
+            pl.client_fd = platform.invalid_handle;
             pl.deinit();
             self.writeError(fd, "window_open_failed", @errorName(err));
             return false;
         };
         pl.pending_cdp_id = cdp_id;
         self.pending_launches.append(self.allocator, pl) catch {
-            pl.client_fd = -1;
+            pl.client_fd = platform.invalid_handle;
             pl.deinit();
             self.writeError(fd, "oom", "OutOfMemory");
             return false;
@@ -1691,9 +1646,9 @@ pub const Daemon = struct {
 
     pub fn deinit(self: *Daemon) void {
         const allocator = self.allocator;
-        if (self.control_fd >= 0) {
-            _ = std.c.close(self.control_fd);
-            self.control_fd = -1;
+        if (platform.handle.isValid(self.control_fd)) {
+            platform.handle.close(self.control_fd);
+            self.control_fd = platform.invalid_handle;
         }
         socket_util.unlinkQuiet(allocator, self.paths.socket);
 
@@ -1728,10 +1683,7 @@ pub const Daemon = struct {
         self.target_to_slug.deinit();
 
         self.http_server.deinit();
-        if (self.wake_fd >= 0) {
-            _ = std.c.close(self.wake_fd);
-            self.wake_fd = -1;
-        }
+        self.wake.deinit();
         allocator.free(self.profile_dir);
         self.paths.deinit(allocator);
         allocator.destroy(self);
@@ -1942,9 +1894,7 @@ test "daemon: file grants are isolated across app origins" {
 
     // App A's own origin resolves its token.
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nOrigin: http://app-a.localhost:{d}\r\n\r\n",
-            .{ tok_a, h.port, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nOrigin: http://app-a.localhost:{d}\r\n\r\n", .{ tok_a, h.port, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
         try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", testResponseBody(r));
@@ -1952,42 +1902,32 @@ test "daemon: file grants are isolated across app origins" {
 
     // App B's origin presenting App A's valid token -> 404.
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nOrigin: http://app-b.localhost:{d}\r\n\r\n",
-            .{ tok_a, h.port, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nOrigin: http://app-b.localhost:{d}\r\n\r\n", .{ tok_a, h.port, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
 
     // Same for HEAD and PUT: never cross origins.
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\n\r\n",
-            .{ tok_a, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\n\r\n", .{ tok_a, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nX-Aerogel-Force: 1\r\nContent-Length: 0\r\n\r\n",
-            .{ tok_a, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nX-Aerogel-Force: 1\r\nContent-Length: 0\r\n\r\n", .{ tok_a, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
 
     // App A's token also splits by method/rights and ranges as expected.
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nRange: bytes=0-4\r\n\r\n",
-            .{ tok_a, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nRange: bytes=0-4\r\n\r\n", .{ tok_a, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 206 "));
         try std.testing.expectEqualStrings("HELLO", testResponseBody(r));
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ tok_b, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ tok_b, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
@@ -2017,9 +1957,7 @@ test "daemon: window close and app unload revoke file grants" {
     defer alloc.free(win_info.path);
 
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ win_info.token, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ win_info.token, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     }
@@ -2033,16 +1971,12 @@ test "daemon: window close and app unload revoke file grants" {
     };
     revokeWindowGrants(app_a, &entry);
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ win_info.token, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ win_info.token, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ app_tok, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ app_tok, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     }
@@ -2051,9 +1985,7 @@ test "daemon: window close and app unload revoke file grants" {
     // everything, including app-wide/native grants.
     app_a.files.revokeAll();
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ app_tok, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ app_tok, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
@@ -2128,9 +2060,7 @@ test "daemon: launch-argument files are granted and exposed in launchArgs" {
 
     // The token from launchArgs resolves on the app's origin.
     {
-        const r = try testHttpRequest(alloc, io, h.port,
-            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
-            .{ jf[0].token, h.port });
+        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ jf[0].token, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
         try std.testing.expectEqualStrings("%PDF-1.4 launch arg", testResponseBody(r));

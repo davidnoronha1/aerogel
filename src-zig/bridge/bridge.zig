@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform/platform.zig");
 const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const ws_mod = @import("../net/websocket.zig");
@@ -286,7 +287,7 @@ pub const BridgeServer = struct {
     origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
-    browser_pid: ?std.c.pid_t = null,
+    browser_pid: ?platform.process.Pid = null,
     /// Per-instance callback slot (isolates native callbacks across daemon apps).
     callback_slot: ?usize = null,
     /// Set by `stopWorker()` (used in daemon mode) to exit `waitForNativeCall()`.
@@ -636,12 +637,10 @@ pub const BridgeServer = struct {
                 if (self.managed_lifecycle) continue;
                 // Timeout — check if browser has exited
                 if (self.browser_pid) |pid| {
-                    var status: c_int = 0;
-                    const WNOHANG: c_int = 1;
-                    const result = std.c.waitpid(pid, &status, WNOHANG);
-                    log_mod.logger.info("waitpid({d}): result={d} status={d}", .{ pid, result, status });
-                    if (result != 0) {
-                        // Browser exited (result == pid) or error (result == -1)
+                    const exited = platform.process.hasExited(pid);
+                    log_mod.logger.info("browser pid {d}: exited={}", .{ pid, exited });
+                    if (exited) {
+                        // Browser exited (or is not our child any more).
                         log_mod.logger.info("Browser process exited, shutting down", .{});
                         self.native_work_lock.unlock(self.io);
                         return null;
