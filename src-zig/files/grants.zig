@@ -97,6 +97,11 @@ const GrantEntry = struct {
     can_write: bool,
     identity: FileIdentity,
     mode: u32,
+    /// Owner scope. `0` means the registry's default (app-wide) scope, used by
+    /// standalone mode and by native-module `grant_file` calls. Daemon mode
+    /// assigns a fresh non-zero scope per window so `revokeScope` can drop a
+    /// window's launcher grants when its target closes.
+    scope: u64 = 0,
 };
 
 const GrantSnapshot = struct {
@@ -266,6 +271,42 @@ fn openNoFollowRead(path_z: [*:0]const u8) !linux.fd_t {
     return @intCast(rc);
 }
 
+pub const LaunchFileProbe = struct {
+    /// Canonical absolute path (symlinks resolved), owned by the caller.
+    path: []u8,
+    /// Whether the probing process may also write the file.
+    can_write: bool,
+};
+
+/// Resolve and open `path` **as the calling process** (a launcher resolving a
+/// CLI argument against its own cwd/credentials) and confirm it is a readable
+/// regular file. The daemon re-resolves and re-opens the canonical path itself
+/// in `grantWithInfoScoped`, so this is a client-side pre-check, not a trust
+/// boundary.
+pub fn probeLaunchPath(allocator: std.mem.Allocator, path: []const u8) !LaunchFileProbe {
+    if (path.len == 0 or path.len >= PATH_MAX) return error.InvalidPath;
+
+    var in_buf: [PATH_MAX]u8 = undefined;
+    @memcpy(in_buf[0..path.len], path);
+    in_buf[path.len] = 0;
+    const in_z: [*:0]const u8 = @ptrCast(&in_buf);
+
+    var real_buf: [PATH_MAX]u8 = undefined;
+    const real_ptr = realpath(in_z, &real_buf) orelse return error.FileNotFound;
+    const real_slice = std.mem.span(real_ptr);
+
+    const fd = try openNoFollowRead(real_ptr);
+    defer _ = linux.close(fd);
+    const st = try statFd(fd);
+    if (!st.is_reg) return error.NotRegularFile;
+
+    const can_write = linux.errno(linux.faccessat(linux.AT.FDCWD, real_ptr, linux.W_OK, 0)) == .SUCCESS;
+    return .{
+        .path = try allocator.dupe(u8, real_slice),
+        .can_write = can_write,
+    };
+}
+
 fn preadAll(fd: linux.fd_t, buf: []u8, offset: u64) !usize {
     var total: usize = 0;
     while (total < buf.len) {
@@ -416,6 +457,12 @@ pub const FileGrants = struct {
     }
 
     pub fn grantWithInfo(self: *FileGrants, path: []const u8, flags: GrantFlags) !GrantInfo {
+        return self.grantWithInfoScoped(path, flags, 0);
+    }
+
+    /// Like `grantWithInfo`, but tags the grant with an owner scope. Revoke the
+    /// whole scope with `revokeScope` (daemon mode uses one scope per window).
+    pub fn grantWithInfoScoped(self: *FileGrants, path: []const u8, flags: GrantFlags, scope: u64) !GrantInfo {
         if (path.len == 0 or path.len >= PATH_MAX) return error.InvalidPath;
         if (!flags.read and !flags.write) return error.InvalidFlags;
 
@@ -458,6 +505,7 @@ pub const FileGrants = struct {
             .can_write = flags.write,
             .identity = st.id,
             .mode = st.mode,
+            .scope = scope,
         });
 
         return .{
@@ -479,6 +527,40 @@ pub const FileGrants = struct {
             return true;
         }
         return false;
+    }
+
+    /// Revoke every grant tagged with `scope`; returns how many were dropped.
+    /// Scopes are small (one window's launcher files), so the repeated scan is
+    /// cheaper than allocating a temporary key list under the registry lock.
+    pub fn revokeScope(self: *FileGrants, scope: u64) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var removed: usize = 0;
+        while (true) {
+            var found: ?[]const u8 = null;
+            var it = self.grants.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.scope == scope) {
+                    found = kv.key_ptr.*;
+                    break;
+                }
+            }
+            const key = found orelse break;
+            if (self.grants.fetchRemove(key)) |kv| {
+                self.allocator.free(kv.key);
+                self.allocator.free(kv.value.path);
+                self.allocator.free(kv.value.dir_path);
+                removed += 1;
+            } else break;
+        }
+        return removed;
+    }
+
+    /// Number of live grants (diagnostics/tests).
+    pub fn count(self: *FileGrants) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.grants.count();
     }
 
     pub fn revokeAll(self: *FileGrants) void {
@@ -1135,6 +1217,83 @@ test "files: grant registry issues CSPRNG hex tokens, rejects symlinks, and revo
     _ = linux.unlink(file_z.ptr);
     _ = linux.symlink(link_target.ptr, file_z.ptr);
     try std.testing.expectError(error.SymlinkRefused, openNoFollowRead(file_z.ptr));
+}
+
+test "files: scoped grants revoke per scope and revokeAll clears everything" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.pdf", .data = "scoped" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "a.pdf" });
+    defer alloc.free(file_abs);
+
+    const reg = try FileGrants.init(alloc, io);
+    defer reg.deinit();
+
+    const app_tok = try reg.grant(file_abs, .{ .read = true });
+    const win1 = try reg.grantWithInfoScoped(file_abs, .{ .read = true }, 7);
+    defer alloc.free(win1.path);
+    const win2 = try reg.grantWithInfoScoped(file_abs, .{ .read = true }, 8);
+    defer alloc.free(win2.path);
+    try std.testing.expectEqual(@as(usize, 3), reg.count());
+
+    try std.testing.expectEqual(@as(usize, 1), reg.revokeScope(7));
+    try std.testing.expect(reg.snapshot(&win1.token) == null);
+    {
+        var s = reg.snapshot(&win2.token) orelse return error.TestUnexpectedResult;
+        defer s.deinit(alloc);
+    }
+    {
+        var s = reg.snapshot(&app_tok) orelse return error.TestUnexpectedResult;
+        defer s.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 2), reg.count());
+
+    // Scope 0 is the app-wide/default scope; revoking it is explicit.
+    try std.testing.expectEqual(@as(usize, 0), reg.revokeScope(99));
+    reg.revokeAll();
+    try std.testing.expectEqual(@as(usize, 0), reg.count());
+}
+
+test "files: probeLaunchPath resolves and validates client-readable files" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.pdf", .data = "%PDF-1.4" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+
+    // Relative path (resolved against the process cwd via realpath).
+    const rel = try std.fs.path.join(alloc, &.{ dir_abs, "doc.pdf" });
+    defer alloc.free(rel);
+    const probe = try probeLaunchPath(alloc, rel);
+    defer alloc.free(probe.path);
+    try std.testing.expect(std.fs.path.isAbsolute(probe.path));
+    try std.testing.expect(std.mem.endsWith(u8, probe.path, "doc.pdf"));
+    try std.testing.expect(probe.can_write);
+
+    try std.testing.expectError(error.NotRegularFile, probeLaunchPath(alloc, dir_abs));
+    const missing = try std.fs.path.join(alloc, &.{ dir_abs, "missing.pdf" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, probeLaunchPath(alloc, missing));
+
+    // A symlink is resolved to its canonical target by realpath.
+    const link_abs = try std.fs.path.join(alloc, &.{ dir_abs, "link.pdf" });
+    defer alloc.free(link_abs);
+    const target_z = try alloc.dupeSentinel(u8, rel, 0);
+    defer alloc.free(target_z);
+    const link_z = try alloc.dupeSentinel(u8, link_abs, 0);
+    defer alloc.free(link_z);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_z.ptr, link_z.ptr)));
+    const link_probe = try probeLaunchPath(alloc, link_abs);
+    defer alloc.free(link_probe.path);
+    try std.testing.expectEqualStrings(probe.path, link_probe.path);
 }
 
 test "files: prefix sha256 verification and copyPrefixToFd" {

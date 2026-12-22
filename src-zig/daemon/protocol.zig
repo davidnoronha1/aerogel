@@ -26,6 +26,16 @@ pub const EnvEntry = struct {
     value: []const u8,
 };
 
+/// Wire representation of a launcher-resolved file argument. `path` is
+/// canonical and absolute (resolved and opened by the client against its own
+/// cwd/credentials); the daemon re-opens it and grants a `/_aerogel/file/<token>`
+/// capability before the window navigates.
+pub const LaunchFile = struct {
+    path: []const u8,
+    read: bool = true,
+    write: bool = false,
+};
+
 /// Wire representation of a control request. Parsed via `std.json`.
 pub const Request = struct {
     v: u32 = PROTOCOL_VERSION,
@@ -37,6 +47,10 @@ pub const Request = struct {
     cwd: ?[]const u8 = null,
     env: ?std.json.ArrayHashMap([]const u8) = null,
     instanceKey: ?[]const u8 = null,
+    /// Explicitly requested files the launcher resolved and verified. Optional;
+    /// omitted when empty (and when older clients send no explicit grants).
+    /// Bare `argv` entries are never promoted to grants by the client.
+    files: ?[]const LaunchFile = null,
 };
 
 pub const ParsedRequest = struct {
@@ -183,6 +197,7 @@ pub fn encodeLaunchRequest(
     cwd: ?[]const u8,
     env: []const EnvEntry,
     instance_key: ?[]const u8,
+    files: []const LaunchFile,
 ) ![]u8 {
     var env_map: std.json.ArrayHashMap([]const u8) = .{};
     defer env_map.deinit(allocator);
@@ -200,6 +215,7 @@ pub fn encodeLaunchRequest(
         .cwd = cwd,
         .env = if (env.len > 0) env_map else null,
         .instanceKey = instance_key,
+        .files = if (files.len > 0) files else null,
     };
     return encodeLine(allocator, req);
 }
@@ -313,10 +329,10 @@ test "protocol: parse ping/list/shutdown" {
     }
 }
 
-test "protocol: parse launch request with args and env" {
+test "protocol: parse launch request with args, env, and file grants" {
     const alloc = std.testing.allocator;
     const raw =
-        \\{"v":1,"cmd":"launch","configPath":"/apps/pdf/aerogel.cfg.json","argv":["/tmp/a.pdf"],"cwd":"/tmp","env":{"LANG":"en_US.UTF-8"},"instanceKey":"/tmp/a.pdf"}
+        \\{"v":1,"cmd":"launch","configPath":"/apps/pdf/aerogel.cfg.json","argv":["/tmp/a.pdf"],"cwd":"/tmp","env":{"LANG":"en_US.UTF-8"},"instanceKey":"/tmp/a.pdf","files":[{"path":"/tmp/a.pdf","read":true,"write":true}]}
     ;
     var r = try parseRequest(alloc, raw);
     defer r.deinit();
@@ -326,13 +342,19 @@ test "protocol: parse launch request with args and env" {
     try std.testing.expectEqualStrings("/tmp/a.pdf", r.value().argv.?[0]);
     try std.testing.expectEqualStrings("/tmp/a.pdf", r.value().instanceKey.?);
     try std.testing.expectEqualStrings("en_US.UTF-8", r.value().env.?.map.get("LANG").?);
+    const files = r.value().files.?;
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try std.testing.expectEqualStrings("/tmp/a.pdf", files[0].path);
+    try std.testing.expect(files[0].read);
+    try std.testing.expect(files[0].write);
 }
 
 test "protocol: encodeLaunchRequest round-trips cleanly" {
     const alloc = std.testing.allocator;
     const argv = [_][]const u8{ "file1.pdf", "--page=2" };
     const env = [_]EnvEntry{.{ .key = "DISPLAY", .value = ":0" }};
-    const line = try encodeLaunchRequest(alloc, "/x/aerogel.cfg.json", null, null, &argv, "/home/u", &env, null);
+    const files = [_]LaunchFile{.{ .path = "/home/u/file1.pdf", .read = true, .write = false }};
+    const line = try encodeLaunchRequest(alloc, "/x/aerogel.cfg.json", null, null, &argv, "/home/u", &env, null, &files);
     defer alloc.free(line);
 
     try std.testing.expect(line[line.len - 1] == '\n');
@@ -343,6 +365,8 @@ test "protocol: encodeLaunchRequest round-trips cleanly" {
     try std.testing.expectEqual(@as(usize, 2), parsed.value().argv.?.len);
     try std.testing.expectEqualStrings("--page=2", parsed.value().argv.?[1]);
     try std.testing.expectEqualStrings(":0", parsed.value().env.?.map.get("DISPLAY").?);
+    try std.testing.expectEqualStrings("/home/u/file1.pdf", parsed.value().files.?[0].path);
+    try std.testing.expect(!parsed.value().files.?[0].write);
 }
 
 test "protocol: rejects bad version, unknown command, missing launch target, empty, invalid json" {

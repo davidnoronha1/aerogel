@@ -19,11 +19,12 @@ One long-lived `aerogel daemon` process owns:
 2. **One Chromium instance** with an isolated profile (`$XDG_DATA_HOME/aerogel/daemon-browser` or `--profile-dir`), launched lazily on the first `launch` request with `--remote-debugging-pipe` and `--no-startup-window`.
 3. **One HTTP server** bound to `127.0.0.1:<port>` (ephemeral port by default, or `--port`) with a top-level `Host`-header router (`daemon_router`).
    - Each app gets an unbound `HTTPServer` (`HTTPServer.initUnbound`) mounted with `bridge_mount.mountWithOptions(..., .{ .exact_origin = true, .ws_upgrade_cb = ... })` and the standard static file server, reusing HTML shim injection, manifest rewriting, mtime-keyed gzip caching (4 MB bounded cap; flate window and ~224 KB `Compress` struct are heap-allocated off-stack), CSP headers, and `isPathAllowed`.
-4. **Per-app native modules & Landlock worker threads** (explicit 512 KB stack; `std_options.signal_stack_size = null` removes Zig's 256 KB `.tdata` TLS block per thread):
+4. **Per-app native modules, file grants & Landlock worker threads** (explicit 512 KB stack; `std_options.signal_stack_size = null` removes Zig's 256 KB `.tdata` TLS block per thread):
    - Loaded lazily via `dlopen` (`NativeCapability.load`) the first time an app is launched.
    - Each app with a native library gets **1** dedicated worker thread that applies Landlock (`PR_SET_NO_NEW_PRIVS` + `landlock_restrict_self`, resolving relative paths against the app's `working_dir`) before draining `bridge.native_work_queue`.
    - Native calls are serialized **per app**, not globally across apps.
    - `BridgeServer.installHostApi()` allocates one of 64 comptime-generated C callback trampoline slots so `publish_blob`, `send_message`, and `async_result` always route to the owning app's bridge — even from native pthreads.
+   - Each app also owns its own `FileGrants` registry (`src-zig/files/grants.zig`), wired into the app's `BridgeServer` (serving `/_aerogel/file/<token>` from the app's sub-server) and the native `grant_file`/`revoke_file` callbacks. Registries are isolated per app and freed after the bridge/sub-server on unload.
 5. **Control Unix socket**: `$XDG_RUNTIME_DIR/aerogel/daemon.sock` (fallback `/tmp/aerogel-<uid>/daemon.sock`). `ensurePrivateDir` opens the dir with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies real directory + `euid` ownership via `statx(AT_EMPTY_PATH)`, and enforces mode `0700` via `fchmod` (failing on error). `daemon.sock` is bound with mode `0600`, `daemon.log` and `daemon.lock` are opened with `O_NOFOLLOW`, and both daemon and client verify peer UID via `SO_PEERCRED`.
 
 ---
@@ -38,6 +39,7 @@ One long-lived `aerogel daemon` process owns:
 - **Strict Origin validation** (`exact_origin = true`) rejects cross-app origins (`http://app-a.localhost:<port>` → `app-b`'s `/_aerogel/ws`) and loopback aliases (`http://127.0.0.1:<port>`) with `403`.
 - **Per-app CSPRNG bridge secrets**: each daemon app generates a fresh 128-bit secret from `getrandom(2)` / `/dev/urandom` (`socket_util.secureRandomHex16`). Presenting App A's secret on App B's WebSocket closes the socket immediately.
 - **Blob isolation**: `/_aerogel/blob/<id>` is routed through the `Host` header to that app's `BridgeServer` only.
+- **File-grant isolation**: `/_aerogel/file/<token>` is served by the app's own sub-server using that app's `FileGrants` registry. A token minted for one app returns `404` (for `GET`, `HEAD`, `PUT`, and `OPTIONS`) when presented on another app's origin, even with a valid token and matching `Origin`.
 - **Environment forwarding**: launchers forward only an explicit allowlist (`LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `HOME`, `USER`, `TMPDIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_*`) plus any caller-specified `extra_env_keys`.
 
 ---
@@ -50,10 +52,12 @@ Newline-delimited JSON objects over the Unix domain socket (max 256 KB per messa
 |---|---|---|
 | `ping` | `{"v":1,"cmd":"ping"}` | `{"v":1,"ok":true,"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...}` |
 | `list` | `{"v":1,"cmd":"list"}` | `{"v":1,"ok":true,"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}]}` |
-| `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"..."}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false}` |
+| `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false}` |
 | `shutdown` | `{"v":1,"cmd":"shutdown"}` | `{"v":1,"ok":true}` |
 
 Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
+
+`files` is optional and contains **only explicitly requested** grants (older clients omit it; bare `argv` entries are never promoted implicitly). Each entry is resolved by the launcher against its own `cwd`/credentials (`realpath`, `O_NOFOLLOW`, regular-file/readability checks) and carries explicit `read`/`write` rights; a `read_write` request is downgraded to read-only if the launcher cannot write the file. The daemon re-stats/re-opens each path, rejects relative or non-regular paths, and grants tokens best-effort before the window opens; individual failures are logged and skipped so they never prevent the window from opening. See `docs/files.md` for the full daemon file-grant lifecycle and the optional config-level opt-in for positional arguments.
 
 ---
 
@@ -62,9 +66,13 @@ Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
 - **Standard apps**: `Target.createTarget({ url: "about:blank", newWindow: true })` → `Target.attachToTarget({ flatten: true })` → `Page.addScriptToEvaluateOnNewDocument` (injects bridge shim + initial `launchArgs` **before** any app JS runs, avoiding both races and extra reloads) → `Page.navigate`.
 - **PWA apps** (`"pwa": true`): installs the manifest into the shared daemon profile if needed via `PWA.install` + `PWA.changeAppUserSettings`, then opens via `PWA.launch` (standalone frame / Window Controls Overlay), attaching and reloading with the injected shim; falls back to `Target.createTarget` if `PWA.launch` fails.
 - **In-page API** (`window["🦆"]` / `window.aerogel`):
-  - `launchArgs` (read-only getter): `{ launchId, argv, cwd, env, reused, instanceKey? }` (or `null` in standalone mode).
+  - `launchArgs` (read-only getter): `{ launchId, argv, cwd, env, reused, instanceKey?, files? }` (or `null` in standalone mode). `files` is present only when explicit launcher file requests (or an app config opt-in) were successfully granted: each entry is `{ path, token, etag, size, mtimeMs, mode, read, write }`, and `<origin>/_aerogel/file/<token>` streams the granted file (see `docs/files.md`).
   - `onLaunch(cb)`: subscribes to subsequent launches pushed to a reused window; returns an unsubscribe function.
   - Subsequent launches are also broadcast as topic `"launch"` over the existing bridge pub/sub, so `onMessage("launch", cb)` receives the UTF-8 JSON bytes as well.
+- **Explicit launcher files**: bare `argv` entries are passed through unchanged and are **never** granted implicitly. Launchers opt in explicitly:
+  - CLI: `aerogel launch --config ... --file PATH --file-rw PATH -- <argv...>` (both repeatable; `--file` grants read, `--file-rw` requests read-write).
+  - Zig client API: `LaunchOptions.files: []const LaunchFileRequest` with `{ path, access: .read | .read_write }` (default empty). Paths resolve against the launcher's `cwd`/credentials in the launcher process (`realpath` + `O_NOFOLLOW` + regular-file checks); missing/invalid explicit files fail the launch. A `.read_write` request on a file the launcher cannot write is downgraded to read-only rather than failing, and `LaunchResult.files` reports `{ path, requested, granted }` for each resolved file (also included in CLI JSON output). The daemon re-stats/re-opens each path and grants it fresh tokens before injecting `launchArgs`.
+- **App-level positional opt-in** (`aerogel.cfg.json`): `"launch": { "grantArgFiles": "none" | "read" | "read_write" }`, default `"none"`. When enabled, the daemon grants readable regular positional (non-flag) `argv` entries resolved against the launch `cwd`, capped at the configured access level (`read` never grants write; `read_write` falls back to read-only if the daemon cannot write the file). This is additive to explicit requests and deduplicated against them; variants merge normally (a variant may override `grantArgFiles`).
 - **Window reuse**:
   - `"singleInstance": true` in `aerogel.cfg.json`: reuses the app's existing window, focuses it via `Target.activateTarget`, and pushes the new `launch` payload.
   - `instanceKey` on the `launch` request (e.g. a canonical file path for single-window-per-file tools like `md-pdf`): reuses the window matching that exact key and pushes the new `launch` payload.
@@ -73,8 +81,9 @@ Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
 
 ## 5. Lifecycle & Crash Recovery
 
-- **Tracking**: `Target.targetDestroyed` and `Target.detachedFromTarget` remove targets from the app and decrement `IdleTimer.active_windows`.
-- **Native module retention**: configured per app via `"unloadOnClose"` in `aerogel.cfg.json` (default `false` — keep warm until daemon exit, because `dlclose` is unsafe for some native libraries such as GStreamer). When `true`, the daemon drains in-flight HTTP refs, stops the worker thread, tears down the bridge/sub-server, and calls `dlclose` when the app's last window closes.
+- **Tracking**: `Target.targetDestroyed` and `Target.detachedFromTarget` remove targets from the app, revoke that window's launcher-granted file scope (`FileGrants.revokeScope`), and decrement `IdleTimer.active_windows`.
+- **File grant lifecycle**: grants are per-app and isolated by origin. Launcher-argument grants belong to a fresh non-zero scope owned by the requesting window; reusing a window for another launch revokes the old scope and installs the new one before injecting the payload. Removing a target revokes its window scope; every remaining grant (including app-wide grants created by native `grant_file` callbacks, which use scope `0`) is revoked when the app unloads or the daemon exits. A failed launch revokes its not-yet-transferred scope; a pending scope is transferred to the target entry only when the target is fully created.
+- **Native module retention**: configured per app via `"unloadOnClose"` in `aerogel.cfg.json` (default `false` — keep warm until daemon exit, because `dlclose` is unsafe for some native libraries such as GStreamer). When `true`, the daemon drains in-flight HTTP refs, stops the worker thread, tears down the bridge/sub-server, frees the app's `FileGrants` registry (dropping all its grants), and calls `dlclose` when the app's last window closes.
 - **Idle exit**: `--idle-timeout <ms>` (default `300000` = 5 min; `0` disables). When no windows are open for the full timeout, the daemon sends `Browser.close`, waits briefly (falling back to SIGTERM/SIGKILL), stops the HTTP server, unlinks `daemon.sock`, and exits `0`.
 - **Chromium crash recovery**: EOF on the CDP pipe marks `browserAlive = false`, clears tracked targets, unloads `unloadOnClose` apps, and restarts the idle clock. The next `launch` request respawns Chromium and re-attaches automatically.
 
@@ -94,7 +103,7 @@ aerogel daemon list [--socket <path>]
 aerogel daemon shutdown [--socket <path>]
 
 # Launch an app through the daemon (autostarts daemon if needed)
-aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--no-daemon] [-- <argv...>]
+aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
 ```
 
 ### Zig client API (`aerogel.client`)
@@ -146,5 +155,5 @@ Measured live with `/usr/bin/chromium` (`Chrome/159.0.8154.58`) and `niri msg --
 - **`fileServer: false` (dev server) apps** are not yet proxied/bridged through the daemon; use `"daemon": false` or `AEROGEL_NO_DAEMON=1` for Vite dev workflows.
 - **Linux-only control socket / Landlock / `SO_PEERCRED`**: daemon Unix socket + `flock` + `setsid` autostart targets POSIX/Linux; Windows falls back to standalone.
 - **Single-app `onLaunch` delivery**: pushed via `bridge.enqueueMessage("launch", ...)` which broadcasts to all connected WebSocket clients of that app. For multi-window apps (`singleInstance: false`) reusing a specific `instanceKey` window, the page should check `args.instanceKey` (or `window["🦆"].launchArgs.instanceKey`) to filter.
-- **File grants (`/_aerogel/file/<token>`, see docs/files.md) don't work in daemon mode yet.** Daemon-hosted apps get no `FileGrants` registry, so `ag_file_grant` returns -1. The native callbacks are already routed per app (each callback slot carries `grant_file`/`revoke_file`), so only the registry and launch-argument grants are missing.
-- **HTTP requests are handled to completion on the event loop thread.** `acceptHttpConnections` calls `handleConnection` synchronously, so a slow client, a large static file, or (once grants are wired in) a large file GET/PUT blocks every app's windows until it finishes. Normal page loads are small enough not to notice. Slow work needs to move off the loop (non-blocking writes driven by POLLOUT, or a small worker pool for file I/O).
+- **Native file grants are app-scoped, not window-scoped.** `ag_file_grant`/`ag_file_revoke` create grants in the app's registry under scope `0`; they stay valid until revoked by the module or the app unloads, regardless of which window called them. Only launcher-argument grants are automatically window-scoped and revoked on target close. Per-window native scoping would require passing a window identity through the native host API.
+- **HTTP requests are handled to completion on the event loop thread.** `acceptHttpConnections` calls `handleConnection` synchronously, so a slow client, a large static file, or a large file GET/PUT blocks every app's windows until it finishes. Normal page loads are small enough not to notice. Slow work needs to move off the loop (non-blocking writes driven by POLLOUT, or a small worker pool for file I/O).

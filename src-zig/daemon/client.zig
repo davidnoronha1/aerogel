@@ -20,14 +20,40 @@ const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const socket_util = @import("socket_util.zig");
 const app_mod = @import("../app.zig");
+const files_mod = @import("../files/grants.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
+
+/// Requested access level for an explicit launch-time file grant.
+pub const LaunchFileAccess = enum {
+    read,
+    read_write,
+};
+
+/// Explicit launcher file request. `path` may be relative and is resolved in
+/// the launcher process against its cwd/credentials. `read_write` is downgraded
+/// to `read` when the launcher cannot write the file.
+pub const LaunchFileRequest = struct {
+    path: []const u8,
+    access: LaunchFileAccess = .read,
+};
+
+/// Effective file grant reported back in `LaunchResult.files`.
+pub const LaunchFileResult = struct {
+    path: []u8,
+    requested: LaunchFileAccess,
+    granted: LaunchFileAccess,
+};
 
 pub const LaunchOptions = struct {
     config_path: ?[]const u8 = null,
     app_dir: ?[]const u8 = null,
     variant: ?[]const u8 = null,
     argv: []const []const u8 = &.{},
+    /// Explicit files to expose to the page via `launchArgs.files` and
+    /// `/_aerogel/file/<token>`. Bare `argv` entries are never granted
+    /// implicitly. Paths resolve against `cwd` in the launcher process.
+    files: []const LaunchFileRequest = &.{},
     cwd: ?[]const u8 = null,
     /// Additional environment variable names to forward beyond the default allowlist.
     extra_env_keys: []const []const u8 = &.{},
@@ -54,14 +80,105 @@ pub const LaunchResult = struct {
     url: []u8,
     target_id: []u8,
     reused: bool,
+    /// Explicit file requests resolved by the launcher, including any
+    /// `read_write` -> `read` downgrade when the launcher lacked write access.
+    files: []LaunchFileResult = &.{},
 
     pub fn deinit(self: *LaunchResult, allocator: std.mem.Allocator) void {
         allocator.free(self.app_id);
         allocator.free(self.origin);
         allocator.free(self.url);
         allocator.free(self.target_id);
+        for (self.files) |f| allocator.free(f.path);
+        if (self.files.len > 0) allocator.free(self.files);
+        self.files = &.{};
     }
 };
+
+const ResolvedLaunchFile = struct {
+    path: []u8,
+    requested: LaunchFileAccess,
+    granted: LaunchFileAccess,
+};
+
+/// Resolve explicit file requests against the launcher's cwd/credentials,
+/// deduplicating by canonical path (keeping the strongest requested access).
+/// Missing/unreadable/non-regular explicit files fail the launch; a `read_write`
+/// request on a file the launcher cannot write is downgraded to `read`.
+fn resolveLaunchFiles(
+    allocator: std.mem.Allocator,
+    requests: []const LaunchFileRequest,
+    cwd: []const u8,
+) ![]ResolvedLaunchFile {
+    var out: std.ArrayList(ResolvedLaunchFile) = .empty;
+    errdefer {
+        for (out.items) |f| allocator.free(f.path);
+        out.deinit(allocator);
+    }
+
+    for (requests) |req| {
+        const candidate = try std.fs.path.resolve(allocator, &.{ cwd, req.path });
+        defer allocator.free(candidate);
+        const probe = try files_mod.probeLaunchPath(allocator, candidate);
+
+        var duplicate = false;
+        for (out.items) |*existing| {
+            if (std.mem.eql(u8, existing.path, probe.path)) {
+                duplicate = true;
+                if (req.access == .read_write and existing.requested == .read) {
+                    existing.requested = .read_write;
+                    if (probe.can_write) existing.granted = .read_write;
+                }
+                allocator.free(probe.path);
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        const granted: LaunchFileAccess = if (req.access == .read_write and probe.can_write)
+            .read_write
+        else
+            .read;
+        if (req.access == .read_write and granted == .read) {
+            log_mod.logger.warn(
+                "Launch file '{s}': read_write requested but launcher cannot write it; granting read-only",
+                .{probe.path},
+            );
+        }
+        out.append(allocator, .{
+            .path = probe.path,
+            .requested = req.access,
+            .granted = granted,
+        }) catch {
+            allocator.free(probe.path);
+            return error.OutOfMemory;
+        };
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn copyFileResults(
+    allocator: std.mem.Allocator,
+    resolved: []const ResolvedLaunchFile,
+) ![]LaunchFileResult {
+    if (resolved.len == 0) return &.{};
+    const results = try allocator.alloc(LaunchFileResult, resolved.len);
+    var filled: usize = 0;
+    errdefer {
+        for (results[0..filled]) |f| allocator.free(f.path);
+        allocator.free(results);
+    }
+    for (resolved) |f| {
+        const path = try allocator.dupe(u8, f.path);
+        results[filled] = .{
+            .path = path,
+            .requested = f.requested,
+            .granted = f.granted,
+        };
+        filled += 1;
+    }
+    return results;
+}
 
 fn configDisablesDaemon(allocator: std.mem.Allocator, io: std.Io, config_path: ?[]const u8) bool {
     const p = config_path orelse return false;
@@ -360,6 +477,18 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     const env_subset = try protocol.collectEnvSubset(allocator, init.environ_map, options.extra_env_keys);
     defer allocator.free(env_subset);
 
+    // Resolve only explicitly requested files in the launcher (own
+    // cwd/credentials). `argv` is passed through unchanged and never scanned.
+    const resolved_files = try resolveLaunchFiles(scratch, options.files, abs_cwd);
+    const launch_files = try scratch.alloc(protocol.LaunchFile, resolved_files.len);
+    for (resolved_files, 0..) |f, i| {
+        launch_files[i] = .{
+            .path = f.path,
+            .read = true,
+            .write = f.granted == .read_write,
+        };
+    }
+
     const req_line = try protocol.encodeLaunchRequest(
         allocator,
         abs_cfg,
@@ -369,6 +498,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         abs_cwd,
         env_subset,
         options.instance_key,
+        launch_files,
     );
     defer allocator.free(req_line);
 
@@ -406,6 +536,12 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         return error.DaemonLaunchFailed;
     }
 
+    const file_results = try copyFileResults(allocator, resolved_files);
+    errdefer {
+        for (file_results) |f| allocator.free(f.path);
+        if (file_results.len > 0) allocator.free(file_results);
+    }
+
     return .{
         .mode = .daemon,
         .app_id = try allocator.dupe(u8, resp.value.appId orelse ""),
@@ -413,6 +549,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         .url = try allocator.dupe(u8, resp.value.url orelse ""),
         .target_id = try allocator.dupe(u8, resp.value.targetId orelse ""),
         .reused = resp.value.reused orelse false,
+        .files = file_results,
     };
 }
 
@@ -428,4 +565,63 @@ test "client: shouldFallbackStandalone only when disabled or daemon unreachable"
     // Daemon accepted request -> NEVER fall back to standalone
     try std.testing.expect(!shouldFallbackStandalone(false, true, true));
     try std.testing.expect(!shouldFallbackStandalone(false, true, false));
+}
+
+test "client: bare argv entries are never granted implicitly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "notes" });
+
+    const argv = [_][]const u8{ "notes.txt", "--output", "notes.txt" };
+    const opts = LaunchOptions{ .argv = &argv };
+    try std.testing.expectEqual(@as(usize, 0), opts.files.len);
+
+    const resolved = try resolveLaunchFiles(alloc, opts.files, ".");
+    defer {
+        for (resolved) |f| alloc.free(f.path);
+        alloc.free(resolved);
+    }
+    try std.testing.expectEqual(@as(usize, 0), resolved.len);
+}
+
+test "client: explicit launch files resolve, dedupe, and downgrade read_write" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro.txt", .data = "read only" });
+    try tmp.dir.setFilePermissions(io, "ro.txt", .fromMode(0o444), .{});
+
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const doc_abs = try std.fs.path.join(alloc, &.{ dir_abs, "doc.pdf" });
+    defer alloc.free(doc_abs);
+
+    const reqs = [_]LaunchFileRequest{
+        .{ .path = "doc.pdf", .access = .read },
+        .{ .path = "doc.pdf", .access = .read_write },
+        .{ .path = doc_abs, .access = .read },
+        .{ .path = "ro.txt", .access = .read_write },
+    };
+    const resolved = try resolveLaunchFiles(alloc, &reqs, dir_abs);
+    defer {
+        for (resolved) |f| alloc.free(f.path);
+        alloc.free(resolved);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), resolved.len);
+    try std.testing.expectEqualStrings(doc_abs, resolved[0].path);
+    try std.testing.expectEqual(LaunchFileAccess.read_write, resolved[0].requested);
+    try std.testing.expectEqual(LaunchFileAccess.read_write, resolved[0].granted);
+    try std.testing.expect(std.mem.endsWith(u8, resolved[1].path, "ro.txt"));
+    try std.testing.expectEqual(LaunchFileAccess.read_write, resolved[1].requested);
+    try std.testing.expectEqual(LaunchFileAccess.read, resolved[1].granted);
+
+    const missing = [_]LaunchFileRequest{.{ .path = "missing.pdf" }};
+    try std.testing.expectError(error.FileNotFound, resolveLaunchFiles(alloc, &missing, dir_abs));
 }

@@ -11,6 +11,22 @@ pub const PermissionsDisk = struct {
     csp: ?[]const u8 = null,
 };
 
+/// Optional app-level opt-in for granting positional file arguments passed in
+/// `argv`. Defaults to `none`; explicit launcher file requests are independent.
+pub const LaunchGrantArgFiles = enum {
+    none,
+    read,
+    read_write,
+};
+
+pub const LaunchDisk = struct {
+    grantArgFiles: ?LaunchGrantArgFiles = null,
+};
+
+pub const LaunchConfig = struct {
+    grantArgFiles: LaunchGrantArgFiles = .none,
+};
+
 pub const PermissionsConfig = struct {
     functions: ?[]const []const u8 = null,
     sandbox: SandboxConfig = .{},
@@ -47,6 +63,7 @@ pub const Disk = struct {
     singleInstance: ?bool = null,
     unloadOnClose: ?bool = null,
     allowedPaths: ?[][]const u8 = null,
+    launch: ?LaunchDisk = null,
     permissions: ?PermissionsDisk = null,
     variants: ?std.json.ArrayHashMap(Disk) = null,
 };
@@ -69,6 +86,7 @@ pub const Config = struct {
     singleInstance: bool = false,
     unloadOnClose: bool = false,
     allowedPaths: ?[]const []const u8 = null,
+    launch: LaunchConfig = .{},
     permissions: PermissionsConfig = .{},
 
     filePath: ?[]const u8 = null,
@@ -196,6 +214,8 @@ pub const Config = struct {
                     c.autoRun = if (val.len == 0) null else val;
                 } else if (comptime std.mem.eql(u8, name, "permissions")) {
                     applyPermissionsDisk(&c.permissions, val);
+                } else if (comptime std.mem.eql(u8, name, "launch")) {
+                    if (val.grantArgFiles) |g| c.launch.grantArgFiles = g;
                 } else {
                     @field(c, name) = val;
                 }
@@ -270,6 +290,10 @@ pub const Config = struct {
                         .csp = self.permissions.csp,
                     };
                 }
+            } else if (comptime std.mem.eql(u8, name, "launch")) {
+                if (self.launch.grantArgFiles != .none) {
+                    d.launch = .{ .grantArgFiles = self.launch.grantArgFiles };
+                }
             } else {
                 @field(d, name) = @field(self, name);
             }
@@ -299,6 +323,30 @@ test "config defaults" {
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
     try std.testing.expectEqual(true, cfg.fileServer);
     try std.testing.expectEqualStrings("auto", cfg.browser);
+}
+
+test "config: launch.grantArgFiles defaults to none and merges variants" {
+    const alloc = std.testing.allocator;
+    {
+        var cfg = try Config.fromSlice(alloc, null, "{}", null, null);
+        defer cfg.deinit();
+        try std.testing.expectEqual(LaunchGrantArgFiles.none, cfg.launch.grantArgFiles);
+    }
+    {
+        const json =
+            \\{"appId":"demo","launch":{"grantArgFiles":"read"},"variants":{"rw":{"launch":{"grantArgFiles":"read_write"}}}}
+        ;
+        var cfg = try Config.fromSlice(alloc, null, json, null, null);
+        defer cfg.deinit();
+        try std.testing.expectEqual(LaunchGrantArgFiles.read, cfg.launch.grantArgFiles);
+        const out = try cfg.toJson(alloc);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"grantArgFiles\": \"read\"") != null);
+
+        var rw = try Config.fromSlice(alloc, null, json, null, "rw");
+        defer rw.deinit();
+        try std.testing.expectEqual(LaunchGrantArgFiles.read_write, rw.launch.grantArgFiles);
+    }
 }
 
 test "config round-trip json" {

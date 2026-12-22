@@ -23,6 +23,8 @@ const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const sandbox_mod = @import("../security/sandbox.zig");
 const js_api = @import("../browser/js_api.zig");
+const files_mod = @import("../files/grants.zig");
+const FileGrants = files_mod.FileGrants;
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
@@ -50,6 +52,9 @@ const TargetEntry = struct {
     target_id: []u8,
     session_id: []u8,
     instance_key: ?[]u8 = null,
+    /// Owner scope for launcher-granted file capabilities of this window.
+    /// `0` when the window was opened without file arguments.
+    grant_scope: u64 = 0,
 };
 
 const DaemonApp = struct {
@@ -64,6 +69,11 @@ const DaemonApp = struct {
     config: Config,
 
     native_cap: ?NativeCapability = null,
+    /// Per-app file-grant registry. Created with the app, wired into the app's
+    /// bridge (native `grant_file` callbacks and `/_aerogel/file/<token>` on
+    /// this app's origin), and freed on unload. Tokens never resolve on another
+    /// app's origin because each app's sub_server consults only this registry.
+    files: *FileGrants,
     bridge: *BridgeServer,
     sub_server: *HTTPServer,
     worker_thread: ?std.Thread = null,
@@ -112,6 +122,7 @@ const DaemonApp = struct {
 
         self.sub_server.deinit();
         self.bridge.deinit();
+        self.files.deinit();
         if (self.native_cap) |*nc| nc.deinit();
         self.config.deinit();
 
@@ -146,6 +157,10 @@ const PendingLaunch = struct {
     instance_key: ?[]u8 = null,
     target_id: ?[]u8 = null,
     session_id: ?[]u8 = null,
+    /// File-grant scope allocated for this window (0 = no file arguments).
+    /// Ownership transfers to the TargetEntry in `finishPendingLaunch()`; any
+    /// other exit revokes the scope.
+    grant_scope: u64 = 0,
     used_pwa: bool = false,
     stage: LaunchStage,
     pending_cdp_id: u32 = 0,
@@ -172,6 +187,18 @@ const PendingLaunch = struct {
     }
 };
 
+/// One granted launch-argument file, exposed to the page in `launchArgs.files`.
+const LaunchFileGrant = struct {
+    path: []const u8,
+    token: []const u8,
+    etag: []const u8,
+    size: u64,
+    mtimeMs: i64,
+    mode: u32,
+    read: bool,
+    write: bool,
+};
+
 const LaunchPayloadJson = struct {
     launchId: u64,
     argv: []const []const u8,
@@ -179,7 +206,150 @@ const LaunchPayloadJson = struct {
     env: ?std.json.ArrayHashMap([]const u8) = null,
     reused: bool = false,
     instanceKey: ?[]const u8 = null,
+    /// File grants for launcher-resolved file arguments. Omitted when empty.
+    /// Each token resolves at `<origin>/_aerogel/file/<token>`.
+    files: ?[]const LaunchFileGrant = null,
 };
+
+/// Grant `entries` into `registry` under `scope`. Failures (missing file, not
+/// a regular file, unreadable, OOM) are logged and skipped; launch-argument
+/// grants are best-effort and must never prevent a window from opening.
+/// Strings in the returned slice are allocated from `allocator` (typically a
+/// per-launch arena).
+fn grantLaunchFiles(
+    allocator: std.mem.Allocator,
+    slug: []const u8,
+    registry: *FileGrants,
+    entries: []const protocol.LaunchFile,
+    scope: u64,
+) []LaunchFileGrant {
+    var out: std.ArrayList(LaunchFileGrant) = .empty;
+    for (entries) |entry| {
+        if (entry.path.len == 0) continue;
+        if (!std.fs.path.isAbsolute(entry.path)) {
+            log_mod.logger.warn("[daemon:{s}] Skipping non-absolute launch file path '{s}'", .{ slug, entry.path });
+            continue;
+        }
+        if (entry.read == false and entry.write == false) continue;
+
+        const info = registry.grantWithInfoScoped(entry.path, .{
+            .read = entry.read,
+            .write = entry.write,
+        }, scope) catch |err| {
+            log_mod.logger.warn("[daemon:{s}] Refusing to grant launch file '{s}': {any}", .{ slug, entry.path, err });
+            continue;
+        };
+        const path_copy = allocator.dupe(u8, info.path) catch {
+            registry.allocator.free(info.path);
+            continue;
+        };
+        registry.allocator.free(info.path);
+        const token_copy = allocator.dupe(u8, &info.token) catch {
+            allocator.free(path_copy);
+            continue;
+        };
+        var etag_buf: [96]u8 = undefined;
+        const etag_copy = allocator.dupe(u8, info.identity.formatTag(&etag_buf)) catch {
+            allocator.free(path_copy);
+            allocator.free(token_copy);
+            continue;
+        };
+        out.append(allocator, .{
+            .path = path_copy,
+            .token = token_copy,
+            .etag = etag_copy,
+            .size = info.identity.size,
+            .mtimeMs = info.identity.mtimeMs(),
+            .mode = info.mode,
+            .read = entry.read,
+            .write = entry.write,
+        }) catch {
+            allocator.free(path_copy);
+            allocator.free(token_copy);
+            allocator.free(etag_copy);
+            continue;
+        };
+    }
+    return out.toOwnedSlice(allocator) catch &.{};
+}
+
+/// Append positional `argv` files when the app config opts in via
+/// `"launch": { "grantArgFiles": "read" | "read_write" }`. Default is `none`.
+/// Paths resolve against the launcher-provided `cwd`; the daemon probes and
+/// re-opens them itself. Access is capped at the configured level, and
+/// `read_write` falls back to read-only when the daemon cannot write the file.
+fn appendConfiguredLaunchFiles(
+    allocator: std.mem.Allocator,
+    entries: *std.ArrayList(protocol.LaunchFile),
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    max_access: config_mod.LaunchGrantArgFiles,
+) !void {
+    if (max_access == .none) return;
+    for (argv) |arg| {
+        if (arg.len == 0 or arg[0] == '-') continue;
+        const candidate = if (std.fs.path.isAbsolute(arg))
+            try allocator.dupe(u8, arg)
+        else if (cwd) |c|
+            try std.fs.path.resolve(allocator, &.{ c, arg })
+        else
+            continue;
+        defer allocator.free(candidate);
+
+        const probe = files_mod.probeLaunchPath(allocator, candidate) catch continue;
+        var duplicate = false;
+        for (entries.items) |existing| {
+            if (std.mem.eql(u8, existing.path, probe.path)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            allocator.free(probe.path);
+            continue;
+        }
+        const write = if (max_access == .read_write) probe.can_write else false;
+        entries.append(allocator, .{
+            .path = probe.path,
+            .read = true,
+            .write = write,
+        }) catch {
+            allocator.free(probe.path);
+            return error.OutOfMemory;
+        };
+    }
+}
+
+/// Revoke the grants owned by a closing window (window-scoped launcher files).
+fn revokeWindowGrants(app: *DaemonApp, entry: *const TargetEntry) void {
+    if (entry.grant_scope != 0) {
+        _ = app.files.revokeScope(entry.grant_scope);
+    }
+}
+
+/// Host-header routing shared by the daemon router middleware and its tests:
+/// `<slug>.localhost:<port>` selects the app's own unbound HTTPServer, so
+/// `/_aerogel/file/<token>` is resolved only against that app's registry.
+fn dispatchByHost(
+    port: u16,
+    apps: *std.StringHashMap(*DaemonApp),
+    req: *server_mod.Request,
+    res: *server_mod.Response,
+) anyerror!void {
+    const slug = origin_mod.routeHostToSlug(req.header("Host"), port, true) orelse {
+        try res.send(404, "text/plain; charset=utf-8", "Unknown Aerogel app host");
+        return;
+    };
+    const app = apps.get(slug) orelse {
+        try res.send(404, "text/plain; charset=utf-8", "Aerogel app not loaded");
+        return;
+    };
+    if (app.unloading) {
+        try res.send(404, "text/plain; charset=utf-8", "Aerogel app unloading");
+        return;
+    }
+    try app.sub_server.dispatchFrom(0, req, res);
+}
 
 var global_stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -253,6 +423,7 @@ pub const Daemon = struct {
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
+    next_grant_scope: u64 = 1,
     started_at_ms: i64,
     stop_requested: bool = false,
 
@@ -570,20 +741,7 @@ pub const Daemon = struct {
     ) anyerror!void {
         _ = next;
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
-        const slug = origin_mod.routeHostToSlug(req.header("Host"), self.http_port, true) orelse {
-            try res.send(404, "text/plain; charset=utf-8", "Unknown Aerogel app host");
-            return;
-        };
-
-        const app = self.apps_by_slug.get(slug) orelse {
-            try res.send(404, "text/plain; charset=utf-8", "Aerogel app not loaded");
-            return;
-        };
-        if (app.unloading) {
-            try res.send(404, "text/plain; charset=utf-8", "Aerogel app unloading");
-            return;
-        }
-        try app.sub_server.dispatchFrom(0, req, res);
+        return dispatchByHost(self.http_port, &self.apps_by_slug, req, res);
     }
 
     fn onTargetDestroyed(ctx: *anyopaque, target_id: []const u8) void {
@@ -622,6 +780,7 @@ pub const Daemon = struct {
         if (self.apps_by_slug.get(slug)) |app| {
             for (app.targets.items, 0..) |t, i| {
                 if (std.mem.eql(u8, t.target_id, target_id)) {
+                    revokeWindowGrants(app, &t);
                     self.allocator.free(t.target_id);
                     self.allocator.free(t.session_id);
                     if (t.instance_key) |k| self.allocator.free(k);
@@ -655,7 +814,8 @@ pub const Daemon = struct {
         var ait = self.apps_by_slug.valueIterator();
         while (ait.next()) |app_ptr| {
             const app = app_ptr.*;
-            for (app.targets.items) |t| {
+            for (app.targets.items) |*t| {
+                revokeWindowGrants(app, t);
                 self.allocator.free(t.target_id);
                 self.allocator.free(t.session_id);
                 if (t.instance_key) |k| self.allocator.free(k);
@@ -670,7 +830,15 @@ pub const Daemon = struct {
         self.idle_timer.onAllWindowsLost(now);
     }
 
+    fn revokePendingScope(self: *Daemon, pl: *const PendingLaunch) void {
+        if (pl.grant_scope == 0) return;
+        if (self.apps_by_slug.get(pl.app_slug)) |app| {
+            if (!app.unloading) _ = app.files.revokeScope(pl.grant_scope);
+        }
+    }
+
     fn failPendingLaunch(self: *Daemon, pl: *PendingLaunch, code: []const u8, msg: []const u8) void {
+        self.revokePendingScope(pl);
         if (pl.client_fd >= 0) {
             self.writeError(pl.client_fd, code, msg);
         }
@@ -933,7 +1101,11 @@ pub const Daemon = struct {
     }
 
     fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
-        defer pl.deinit();
+        var grants_transferred = false;
+        defer {
+            if (!grants_transferred) self.revokePendingScope(pl);
+            pl.deinit();
+        }
         const tid = pl.target_id orelse {
             if (pl.client_fd >= 0) self.writeError(pl.client_fd, "window_open_failed", "MissingTargetId");
             return;
@@ -980,6 +1152,7 @@ pub const Daemon = struct {
             .target_id = owned_tid,
             .session_id = owned_sid,
             .instance_key = owned_ik,
+            .grant_scope = pl.grant_scope,
         }) catch {
             self.allocator.free(map_tid);
             self.allocator.free(map_slug);
@@ -989,6 +1162,7 @@ pub const Daemon = struct {
             if (pl.client_fd >= 0) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
+        grants_transferred = true;
         self.target_to_slug.put(map_tid, map_slug) catch {};
         self.idle_timer.onWindowOpened();
 
@@ -1219,6 +1393,9 @@ pub const Daemon = struct {
             try std.fs.path.resolve(self.allocator, &.{ abs_wd, cfg_app_dir });
         defer self.allocator.free(resolved_app_dir);
 
+        const app_files = try FileGrants.init(self.allocator, self.io);
+        errdefer app_files.deinit();
+
         const app = try self.allocator.create(DaemonApp);
         errdefer self.allocator.destroy(app);
 
@@ -1233,6 +1410,7 @@ pub const Daemon = struct {
             .working_dir = abs_wd,
             .config = cfg,
             .native_cap = native_cap,
+            .files = app_files,
             .bridge = undefined,
             .sub_server = undefined,
         };
@@ -1247,6 +1425,9 @@ pub const Daemon = struct {
             app.config.permissions,
         );
         errdefer br.deinit();
+        // Native `grant_file`/`revoke_file` callbacks and `/_aerogel/file/*`
+        // on this app's origin both route through this app's own registry.
+        br.files = app_files;
         br.secret = socket_util.secureRandomHex16();
         br.managed_lifecycle = true;
         br.setEventLoopNotifier(self, onWorkerNotify);
@@ -1309,13 +1490,15 @@ pub const Daemon = struct {
         const argv_slice: []const []const u8 = req.argv orelse &.{};
 
         var reuse_tid: ?[]const u8 = null;
+        var reuse_idx: ?usize = null;
         if (app.config.singleInstance or (req.instanceKey != null and req.instanceKey.?.len > 0)) {
-            for (app.targets.items) |t| {
+            for (app.targets.items, 0..) |t, i| {
                 if (req.instanceKey) |ik| {
                     if (ik.len > 0) {
                         if (t.instance_key) |tk| {
                             if (std.mem.eql(u8, tk, ik)) {
                                 reuse_tid = t.target_id;
+                                reuse_idx = i;
                                 break;
                             }
                         }
@@ -1324,10 +1507,49 @@ pub const Daemon = struct {
                 }
                 if (app.config.singleInstance) {
                     reuse_tid = t.target_id;
+                    reuse_idx = i;
                     break;
                 }
             }
         }
+
+        // Build the explicit grant list for this launch. Bare `argv` entries are
+        // only considered when the app config explicitly opts in.
+        var launch_file_entries: std.ArrayList(protocol.LaunchFile) = .empty;
+        if (req.files) |files| {
+            launch_file_entries.appendSlice(a, files) catch {
+                self.writeError(fd, "oom", "OutOfMemory");
+                return false;
+            };
+        }
+        appendConfiguredLaunchFiles(
+            a,
+            &launch_file_entries,
+            argv_slice,
+            req.cwd,
+            app.config.launch.grantArgFiles,
+        ) catch |err| {
+            log_mod.logger.warn("[daemon:{s}] Failed to enumerate config launch files: {any}", .{ app.slug, err });
+        };
+
+        // Launcher-granted file arguments live in a scope owned by the target
+        // window (revoked when it closes or is reused for another launch).
+        const has_launch_files = launch_file_entries.items.len > 0;
+        const grant_scope: u64 = if (has_launch_files) self.next_grant_scope else 0;
+        if (has_launch_files) self.next_grant_scope += 1;
+        if (reuse_idx) |idx| {
+            const target = &app.targets.items[idx];
+            if (target.grant_scope != 0) _ = app.files.revokeScope(target.grant_scope);
+            target.grant_scope = grant_scope;
+        }
+        // For a new window, ownership of the scope transfers to the PendingLaunch
+        // and then to the TargetEntry. Any earlier exit revokes it here.
+        var scope_owned = false;
+        defer if (!scope_owned and grant_scope != 0 and reuse_idx == null) {
+            _ = app.files.revokeScope(grant_scope);
+        };
+
+        const granted_files = grantLaunchFiles(a, app.slug, app.files, launch_file_entries.items, grant_scope);
 
         const launch_payload = LaunchPayloadJson{
             .launchId = launch_id,
@@ -1336,6 +1558,7 @@ pub const Daemon = struct {
             .env = req.env,
             .reused = reuse_tid != null,
             .instanceKey = req.instanceKey,
+            .files = if (granted_files.len > 0) granted_files else null,
         };
         const launch_json = std.fmt.allocPrint(a, "{f}", .{
             std.json.fmt(launch_payload, .{ .emit_null_optional_fields = false }),
@@ -1350,6 +1573,7 @@ pub const Daemon = struct {
         };
 
         if (reuse_tid) |tid| {
+            scope_owned = true;
             const tid_copy = a.dupe(u8, tid) catch {
                 self.writeError(fd, "oom", "OutOfMemory");
                 return false;
@@ -1424,6 +1648,7 @@ pub const Daemon = struct {
                 (if (ik.len > 0) (self.allocator.dupe(u8, ik) catch null) else null)
             else
                 null,
+            .grant_scope = grant_scope,
             .stage = if (app.config.pwa) .pwa_launch_try else .create_target,
             .deadline_ms = time_mod.milliTimestamp() + 15_000,
         };
@@ -1460,6 +1685,7 @@ pub const Daemon = struct {
             self.writeError(fd, "oom", "OutOfMemory");
             return false;
         };
+        scope_owned = true;
         return true;
     }
 
@@ -1511,3 +1737,461 @@ pub const Daemon = struct {
         allocator.destroy(self);
     }
 };
+
+// ---------------------------------------------------------------------------
+// Unit tests: per-app file-grant registries, window scoping, launch-arg grants
+// ---------------------------------------------------------------------------
+
+fn makeTestDaemonApp(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    slug: []const u8,
+    port: u16,
+    dir: []const u8,
+) !*DaemonApp {
+    const app = try alloc.create(DaemonApp);
+    errdefer alloc.destroy(app);
+    const slug_owned = try alloc.dupe(u8, slug);
+    errdefer alloc.free(slug_owned);
+    const config_key = try alloc.dupe(u8, slug);
+    errdefer alloc.free(config_key);
+    const app_id = try alloc.dupe(u8, slug);
+    errdefer alloc.free(app_id);
+    const origin = try origin_mod.formatOrigin(alloc, slug, port);
+    errdefer alloc.free(origin);
+    const ws_url = try std.fmt.allocPrint(alloc, "ws://{s}.localhost:{d}{s}", .{ slug, port, bridge_mod.WsPath });
+    errdefer alloc.free(ws_url);
+    const working_dir = try alloc.dupe(u8, dir);
+    errdefer alloc.free(working_dir);
+
+    const fg = try FileGrants.init(alloc, io);
+    errdefer fg.deinit();
+
+    app.* = .{
+        .allocator = alloc,
+        .io = io,
+        .slug = slug_owned,
+        .config_key = config_key,
+        .app_id = app_id,
+        .origin = origin,
+        .ws_url = ws_url,
+        .working_dir = working_dir,
+        .config = .{},
+        .files = fg,
+        .bridge = undefined,
+        .sub_server = undefined,
+    };
+
+    const br = try BridgeServer.init(alloc, io, null, origin, null);
+    errdefer br.deinit();
+    br.files = fg;
+    br.secret = socket_util.secureRandomHex16();
+    app.bridge = br;
+
+    const sub = try HTTPServer.initUnbound(alloc, io, port, origin, .{ .disk = dir }, dir, null);
+    errdefer sub.deinit();
+    try bridge_mount.mountWithOptions(alloc, sub, br, .{ .exact_origin = true });
+    try sub.addDefaultMiddleware();
+    app.sub_server = sub;
+    return app;
+}
+
+const TestRouterCtx = struct {
+    port: u16,
+    apps: std.StringHashMap(*DaemonApp),
+};
+
+fn testRouterHandler(
+    ctx: ?*anyopaque,
+    req: *server_mod.Request,
+    res: *server_mod.Response,
+    next: *const server_mod.Next,
+) anyerror!void {
+    _ = next;
+    const self: *TestRouterCtx = @ptrCast(@alignCast(ctx.?));
+    return dispatchByHost(self.port, &self.apps, req, res);
+}
+
+const TestRouterRun = struct {
+    fn run(s: *HTTPServer) void {
+        s.run() catch {};
+    }
+};
+
+fn testHttpExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, raw_req: []const u8) ![]u8 {
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.writeAll(raw_req);
+    try writer.interface.flush();
+
+    var rbuf: [8192]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&tmp) catch break;
+        if (n == 0) break;
+        try out.appendSlice(alloc, tmp[0..n]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn testHttpRequest(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    port: u16,
+    comptime fmt: []const u8,
+    args: anytype,
+) ![]u8 {
+    const req = try std.fmt.allocPrint(alloc, fmt, args);
+    defer alloc.free(req);
+    return testHttpExchange(alloc, io, port, req);
+}
+
+fn testResponseBody(resp: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
+    return resp[sep + 4 ..];
+}
+
+const RouterHarness = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    router: *HTTPServer,
+    port: u16,
+    ctx: *TestRouterCtx,
+    future: std.Io.Future(void),
+
+    fn start(alloc: std.mem.Allocator, io: std.Io) !*RouterHarness {
+        const self = try alloc.create(RouterHarness);
+        errdefer alloc.destroy(self);
+
+        const router = try HTTPServer.init(alloc, io, 0, "http://127.0.0.1:0", .{ .disk = "." }, null, null);
+        errdefer router.deinit();
+        const port = router.port;
+
+        const ctx = try alloc.create(TestRouterCtx);
+        errdefer alloc.destroy(ctx);
+        ctx.* = .{
+            .port = port,
+            .apps = std.StringHashMap(*DaemonApp).init(alloc),
+        };
+        errdefer ctx.apps.deinit();
+
+        try router.add(.{
+            .name = "daemon_router_test",
+            .ctx = ctx,
+            .handler = testRouterHandler,
+        });
+        try router.addDefaultMiddleware();
+
+        const future = try io.concurrent(TestRouterRun.run, .{router});
+        self.* = .{
+            .alloc = alloc,
+            .io = io,
+            .router = router,
+            .port = port,
+            .ctx = ctx,
+            .future = future,
+        };
+        return self;
+    }
+
+    fn addApp(self: *RouterHarness, app: *DaemonApp) !void {
+        try self.ctx.apps.put(app.slug, app);
+    }
+
+    fn deinit(self: *RouterHarness) void {
+        self.router.stop();
+        _ = self.future.await(self.io);
+        self.router.deinit();
+        self.ctx.apps.deinit();
+        self.alloc.destroy(self.ctx);
+        self.alloc.destroy(self);
+    }
+};
+
+test "daemon: file grants are isolated across app origins" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "HELLO_DAEMON_FILE" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "a.txt" });
+    defer alloc.free(file_abs);
+
+    const h = try RouterHarness.start(alloc, io);
+    defer h.deinit();
+
+    const app_a = try makeTestDaemonApp(alloc, io, "app-a", h.port, dir_abs);
+    defer app_a.deinit();
+    const app_b = try makeTestDaemonApp(alloc, io, "app-b", h.port, dir_abs);
+    defer app_b.deinit();
+    try h.addApp(app_a);
+    try h.addApp(app_b);
+
+    const tok_a = try app_a.files.grant(file_abs, .{ .read = true, .write = true });
+    const tok_b = try app_b.files.grant(file_abs, .{ .read = true });
+
+    // App A's own origin resolves its token.
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nOrigin: http://app-a.localhost:{d}\r\n\r\n",
+            .{ tok_a, h.port, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", testResponseBody(r));
+    }
+
+    // App B's origin presenting App A's valid token -> 404.
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nOrigin: http://app-b.localhost:{d}\r\n\r\n",
+            .{ tok_a, h.port, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+
+    // Same for HEAD and PUT: never cross origins.
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\n\r\n",
+            .{ tok_a, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nX-Aerogel-Force: 1\r\nContent-Length: 0\r\n\r\n",
+            .{ tok_a, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+
+    // App A's token also splits by method/rights and ranges as expected.
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nRange: bytes=0-4\r\n\r\n",
+            .{ tok_a, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 206 "));
+        try std.testing.expectEqualStrings("HELLO", testResponseBody(r));
+    }
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ tok_b, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+}
+
+test "daemon: window close and app unload revoke file grants" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "w.txt", .data = "WINDOW_SCOPED" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "w.txt" });
+    defer alloc.free(file_abs);
+
+    const h = try RouterHarness.start(alloc, io);
+    defer h.deinit();
+
+    const app_a = try makeTestDaemonApp(alloc, io, "app-a", h.port, dir_abs);
+    defer app_a.deinit();
+    try h.addApp(app_a);
+
+    const app_tok = try app_a.files.grant(file_abs, .{ .read = true });
+    const win_info = try app_a.files.grantWithInfoScoped(file_abs, .{ .read = true }, 42);
+    defer alloc.free(win_info.path);
+
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ win_info.token, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    }
+
+    // Window close (Target.targetDestroyed / detached -> removeTarget) revokes
+    // that window's scope only.
+    var entry: TargetEntry = .{
+        .target_id = undefined,
+        .session_id = undefined,
+        .grant_scope = 42,
+    };
+    revokeWindowGrants(app_a, &entry);
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ win_info.token, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ app_tok, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    }
+
+    // App unload (DaemonApp.deinit -> files.deinit -> revokeAll) drops
+    // everything, including app-wide/native grants.
+    app_a.files.revokeAll();
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ app_tok, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+    try std.testing.expectEqual(@as(usize, 0), app_a.files.count());
+}
+
+test "daemon: launch-argument files are granted and exposed in launchArgs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.pdf", .data = "%PDF-1.4 launch arg" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "doc.pdf" });
+    defer alloc.free(file_abs);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const h = try RouterHarness.start(alloc, io);
+    defer h.deinit();
+    const app_a = try makeTestDaemonApp(alloc, io, "app-a", h.port, dir_abs);
+    defer app_a.deinit();
+    try h.addApp(app_a);
+
+    // Non-absolute and non-regular entries are refused by the daemon.
+    const requested = [_]protocol.LaunchFile{
+        .{ .path = file_abs, .read = true, .write = true },
+        .{ .path = "doc.pdf", .read = true }, // relative -> skipped
+        .{ .path = dir_abs, .read = true }, // directory -> skipped
+    };
+    const grants = grantLaunchFiles(a, app_a.slug, app_a.files, &requested, 9);
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
+    try std.testing.expectEqualStrings(file_abs, grants[0].path);
+    try std.testing.expectEqual(@as(u64, "%PDF-1.4 launch arg".len), grants[0].size);
+    try std.testing.expect(grants[0].mtimeMs > 0);
+    try std.testing.expect(grants[0].read and grants[0].write);
+
+    // Serialized launchArgs.files carries the token/etag metadata.
+    const payload = LaunchPayloadJson{
+        .launchId = 1,
+        .argv = &.{file_abs},
+        .cwd = dir_abs,
+        .files = grants,
+    };
+    const json = try std.fmt.allocPrint(a, "{f}", .{
+        std.json.fmt(payload, .{ .emit_null_optional_fields = false }),
+    });
+    const Parsed = struct {
+        files: ?[]const struct {
+            path: []const u8,
+            token: []const u8,
+            etag: []const u8,
+            size: u64,
+            mtimeMs: i64,
+            mode: u32,
+            read: bool,
+            write: bool,
+        } = null,
+    };
+    const parsed = try std.json.parseFromSlice(Parsed, alloc, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const jf = parsed.value.files.?;
+    try std.testing.expectEqual(@as(usize, 1), jf.len);
+    try std.testing.expectEqualStrings(file_abs, jf[0].path);
+    try std.testing.expectEqualStrings(grants[0].token, jf[0].token);
+    try std.testing.expectEqualStrings(grants[0].etag, jf[0].etag);
+    try std.testing.expectEqual(@as(u64, "%PDF-1.4 launch arg".len), jf[0].size);
+
+    // The token from launchArgs resolves on the app's origin.
+    {
+        const r = try testHttpRequest(alloc, io, h.port,
+            "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n",
+            .{ jf[0].token, h.port });
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        try std.testing.expectEqualStrings("%PDF-1.4 launch arg", testResponseBody(r));
+    }
+}
+
+test "daemon: config launch.grantArgFiles defaults to none and caps positional access" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro.txt", .data = "read only" });
+    try tmp.dir.setFilePermissions(io, "ro.txt", .fromMode(0o444), .{});
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "doc.pdf" });
+    defer alloc.free(file_abs);
+    const ro_abs = try std.fs.path.join(alloc, &.{ dir_abs, "ro.txt" });
+    defer alloc.free(ro_abs);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const argv = [_][]const u8{ "doc.pdf", "--page=2", "missing.pdf", "ro.txt" };
+
+    // Default: positional argv files are not granted.
+    {
+        var entries: std.ArrayList(protocol.LaunchFile) = .empty;
+        try appendConfiguredLaunchFiles(a, &entries, &argv, dir_abs, .none);
+        try std.testing.expectEqual(@as(usize, 0), entries.items.len);
+    }
+
+    // Opt-in read: canonical paths, flags/missing skipped, never write.
+    {
+        var entries: std.ArrayList(protocol.LaunchFile) = .empty;
+        try appendConfiguredLaunchFiles(a, &entries, &argv, dir_abs, .read);
+        try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+        try std.testing.expectEqualStrings(file_abs, entries.items[0].path);
+        try std.testing.expect(entries.items[0].read and !entries.items[0].write);
+        try std.testing.expectEqualStrings(ro_abs, entries.items[1].path);
+        try std.testing.expect(entries.items[1].read and !entries.items[1].write);
+    }
+
+    // Opt-in read_write: writable file gets write; read-only file is downgraded.
+    {
+        var entries: std.ArrayList(protocol.LaunchFile) = .empty;
+        try appendConfiguredLaunchFiles(a, &entries, &argv, dir_abs, .read_write);
+        try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+        try std.testing.expect(entries.items[0].read and entries.items[0].write);
+        try std.testing.expect(entries.items[1].read and !entries.items[1].write);
+    }
+
+    // Duplicates against explicit launch requests are not re-granted/escalated.
+    {
+        var entries: std.ArrayList(protocol.LaunchFile) = .empty;
+        try entries.append(a, .{ .path = file_abs, .read = true, .write = false });
+        try appendConfiguredLaunchFiles(a, &entries, &.{file_abs}, dir_abs, .read_write);
+        try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+        try std.testing.expect(entries.items[0].read and !entries.items[0].write);
+    }
+}

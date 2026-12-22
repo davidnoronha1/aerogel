@@ -287,6 +287,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
 
     var opts: client_mod.LaunchOptions = .{};
     var app_argv: std.ArrayList([]const u8) = .empty;
+    var file_requests: std.ArrayList(client_mod.LaunchFileRequest) = .empty;
     var after_dash_dash = false;
 
     while (args_iter.next()) |a| {
@@ -322,6 +323,17 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             if (args_iter.next()) |v| opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, v, 10);
         } else if (std.mem.startsWith(u8, a, "--idle-timeout=")) {
             opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, a["--idle-timeout=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--file") or std.mem.eql(u8, a, "--file-rw")) {
+            const access: client_mod.LaunchFileAccess = if (std.mem.eql(u8, a, "--file-rw"))
+                .read_write
+            else
+                .read;
+            const path = args_iter.next() orelse return error.MissingFileArgument;
+            try file_requests.append(arena, .{ .path = path, .access = access });
+        } else if (std.mem.startsWith(u8, a, "--file=")) {
+            try file_requests.append(arena, .{ .path = a["--file=".len..], .access = .read });
+        } else if (std.mem.startsWith(u8, a, "--file-rw=")) {
+            try file_requests.append(arena, .{ .path = a["--file-rw=".len..], .access = .read_write });
         } else if (std.mem.eql(u8, a, "--no-daemon")) {
             opts.no_daemon = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -333,9 +345,19 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
     }
 
     opts.argv = app_argv.items;
+    opts.files = file_requests.items;
     var res = try client_mod.launch(init, opts);
     defer res.deinit(init.gpa);
 
+    const OutFile = struct {
+        path: []const u8,
+        requested: client_mod.LaunchFileAccess,
+        granted: client_mod.LaunchFileAccess,
+    };
+    const out_files = try arena.alloc(OutFile, res.files.len);
+    for (res.files, 0..) |f, i| {
+        out_files[i] = .{ .path = f.path, .requested = f.requested, .granted = f.granted };
+    }
     const Out = struct {
         mode: []const u8,
         appId: []const u8,
@@ -343,6 +365,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         url: []const u8,
         targetId: []const u8,
         reused: bool,
+        files: []const OutFile,
     };
     const line = try protocol.encodeLine(arena, Out{
         .mode = @tagName(res.mode),
@@ -351,6 +374,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         .url = res.url,
         .targetId = res.target_id,
         .reused = res.reused,
+        .files = out_files,
     });
     try protocol.writeAllFd(1, line);
 }
@@ -362,7 +386,7 @@ fn printUsage() void {
         \\Usage:
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\  aerogel daemon [ping|list|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>]
-        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--no-daemon] [-- <argv...>]
+        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
@@ -405,4 +429,5 @@ test {
     _ = @import("daemon/idle.zig");
     _ = @import("daemon/socket_util.zig");
     _ = @import("daemon/client.zig");
+    _ = @import("daemon/daemon.zig");
 }

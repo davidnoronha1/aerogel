@@ -7,21 +7,59 @@ Aerogel provides a generic, capability-based HTTP endpoint for streaming large l
 - **Grants** (`src-zig/files/grants.zig`): `FileGrants` maps random **128-bit CSPRNG** tokens (32 lowercase hex characters, generated via `getrandom(2)` on Linux / `std.Io.random` elsewhere) to:
   - one canonical absolute regular file path (`realpath`),
   - explicit rights (`read`, `write`),
-  - the file's `(dev, ino, size, mtime_sec, mtime_nsec)` strong identity and POSIX mode.
+  - the file's `(dev, ino, size, mtime_sec, mtime_nsec)` strong identity and POSIX mode,
+  - an optional owner `scope` (default `0` = app-wide).
 - **URLs never carry paths.** Unknown, malformed, or revoked tokens return `404 Not Found`.
 - **Two grant sources** (page JS can never mint grants):
   1. **Host / launcher (Zig library API)**:
      ```zig
      const info = try app.files.?.grantWithInfo(path, .{ .read = true, .write = true });
      // or: const token = try app.files.?.grant(path, .{ .read = true, .write = true });
+     // or scoped: app.files.?.grantWithInfoScoped(path, .{ .read = true }, scope)
      _ = app.files.?.revoke(&info.token);
+     // later: _ = app.files.?.revokeScope(scope);
      ```
   2. **Native module (optional host API callbacks, ABI backwards-compatible)**:
      - C (`runtime/aerogel.h`): `ag_file_grant(path, AG_FILE_READ | AG_FILE_WRITE, out_token, 32)` / `ag_file_revoke(token)`
      - Pure Zig (`runtime/aerogel.zig`): `aerogel.ag_file_grant(path_z, aerogel.AG_FILE_READ | aerogel.AG_FILE_WRITE, &token)` / `aerogel.ag_file_revoke(token_z)`
      - Older native libraries that only know the first 3 fields of `aerogel_host_api` continue to load unchanged.
-- **Lifecycle**: revoke explicitly when replacing a document; all remaining grants are revoked automatically in `App.deinit()`.
+- **Lifecycle**: revoke explicitly when replacing a document; `revokeScope(scope)` drops every grant tagged with that scope; all remaining grants are revoked automatically in standalone `App.deinit()` and in daemon `DaemonApp.deinit()` (after the bridge/sub-server stop).
 - **JS helper**: `window.aerogel.fileUrl(token)` (also `AEROGEL.fileUrl(base, token)` in `runtime/aerogel.js`) returns the absolute URL `<origin>/_aerogel/file/<token>`.
+
+## Daemon Mode
+
+Each daemon-hosted app has its own `FileGrants` registry created when the app is lazily loaded and freed when the app unloads. The registry is attached to the app's `BridgeServer` (`BridgeServer.files`) and served by the app's unbound sub-server, so `/_aerogel/file/<token>` is routed by the `Host` header to that app's registry only:
+
+- Tokens are **isolated per app origin**. Presenting app A's valid token on app B's origin (`Host: app-b.localhost:<port>`) returns `404` for `GET`, `HEAD`, `PUT`, and `OPTIONS`; app A's own origin still resolves it.
+- Native `ag_file_grant`/`ag_file_revoke` callbacks operate on the owning app's registry under scope `0` (app-wide: valid until revoked or the app unloads). They are not automatically revoked when a window closes; per-window native scoping is not implemented.
+- **Explicit launcher files are granted; `argv` is never scanned implicitly.** Bare `argv` entries stay unchanged in `launchArgs.argv` and grant nothing by default. Launchers request grants explicitly:
+  - CLI: `aerogel launch --config ... --file PATH --file-rw PATH -- <argv...>` (repeatable; `--file` gives read, `--file-rw` requests read-write).
+  - Zig client API: `LaunchOptions.files: []const LaunchFileRequest` where `LaunchFileRequest = { path, access: .read | .read_write }` (defaults to empty). Paths resolve in the launcher process against its `cwd`/credentials (`realpath` + `O_NOFOLLOW` + readable regular file) and deduplicate by canonical path, keeping the strongest requested access. Missing/unreadable/non-regular explicit requests fail the launch. A `.read_write` request on a file the launcher cannot write is downgraded to read-only and reported in `LaunchResult.files` (`{ path, requested, granted }`, also printed as `files` in CLI JSON output).
+  - The client sends only those resolved requests in the control-socket `launch` request's optional `files` array (`{path, read, write}`); the daemon rejects relative paths and re-opens/re-stats each entry (regular file, `O_NOFOLLOW`) before granting. Grant failures are logged and skipped so a bad file never blocks opening a window.
+- **Optional positional-argument opt-in** (`aerogel.cfg.json`): `"launch": { "grantArgFiles": "none" | "read" | "read_write" }`, default `"none"`. When enabled, the daemon grants non-flag positional `argv` entries naming readable regular files (resolved against the launch `cwd`), at most at the configured access level. `"read"` never grants write; `"read_write"` falls back to read-only if the daemon lacks write permission. Paths already requested explicitly are not duplicated or escalated.
+- **Launch grants are exposed in `launchArgs.files`**:
+  ```json
+  {
+    "launchId": 1,
+    "argv": ["/abs/doc.pdf"],
+    "cwd": "/abs",
+    "reused": false,
+    "files": [
+      {
+        "path": "/abs/doc.pdf",
+        "token": "<32-hex>",
+        "etag": "\"<dev>-<ino>-<size>-<mtime_sec>-<mtime_nsec>\"",
+        "size": 12345,
+        "mtimeMs": 1700000000000,
+        "mode": 33188,
+        "read": true,
+        "write": true
+      }
+    ]
+  }
+  ```
+  Pages call `window.aerogel.fileUrl(args.files[0].token)` (or `<origin>/_aerogel/file/<token>`) to stream or range-fetch the argument. `files` is omitted when no explicit/config-opted-in file was granted.
+- **Window scope and revocation**: launcher grants receive a fresh non-zero scope per launch, owned by the requesting window. Reusing a single-instance / `instanceKey` window revokes the old scope before installing the new one; closing a target (`Target.targetDestroyed` / `detachedFromTarget`) or removing it revokes that window's scope, leaving app-wide scope-`0` grants intact. Failed/pending launches revoke their untransferred scope. Unloading the app or exiting the daemon revokes everything in its registry.
 
 ## HTTP Semantics
 
@@ -51,4 +89,5 @@ Because the HTTP server thread is **not** Landlock-sandboxed (unlike the native 
 - Every `GET`/`HEAD`/`PUT` re-opens the target with `O_NOFOLLOW | O_CLOEXEC`, verifies `S_ISREG`, and checks the strong `(dev, ino, size, mtime)` identity. Symlink swaps fail with `412`.
 - Path traversal (`..`, extra slashes) cannot match the strict `[0-9a-f]{32}` token check and returns `404`.
 - Strict `Origin` validation rejects cross-origin callers with `403`, and CORS headers are echoed only for the app's own origin.
-- Native code cannot bypass the HTTP layer's Landlock rules when the worker thread is sandboxed; `grant_file` itself validates with `O_NOFOLLOW` and `realpath`.
+- In daemon mode, each app has a separate registry served only on that app's `Host`/origin, so a token from one app cannot be used on another app's origin (`404`), and unloading the app drops all of its grants.
+- Native code cannot bypass the HTTP layer's Landlock rules when the worker thread is sandboxed; `grant_file` itself validates with `O_NOFOLLOW` and `realpath`. Explicit launch-file grants are resolved against the launcher's cwd/credentials (and downgraded to read-only if the launcher cannot write), then independently re-opened and re-stated by the daemon (regular file, `O_NOFOLLOW`) before minting a token. Config-opted-in positional args are validated and access-capped by the daemon (never escalated beyond `grantArgFiles`).
