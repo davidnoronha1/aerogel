@@ -5,6 +5,7 @@ const app_mod = @import("app.zig");
 const path_util = @import("util/path.zig");
 const log_mod = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
+const pwa_install = @import("pwa_install.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
@@ -58,6 +59,10 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, fa, "launch")) {
             try runLaunchCli(init, arena, &args_iter);
+            return;
+        }
+        if (std.mem.eql(u8, fa, "install-pwa")) {
+            try runInstallPwaCli(init, arena, &args_iter);
             return;
         }
     }
@@ -280,6 +285,39 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
     defer d.deinit();
     try d.run();
 }
+
+fn runInstallPwaCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
+    var opts: pwa_install.Options = .{};
+    while (args_iter.next()) |a| {
+        if (std.mem.eql(u8, a, "--dir")) {
+            opts.dir = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--port")) {
+            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            opts.profile = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--browser")) {
+            opts.browser = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--uninstall")) {
+            opts.uninstall = true;
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            std.debug.print("{s}", .{install_pwa_usage});
+            return;
+        } else {
+            std.debug.print("install-pwa: unknown argument {s}\n{s}", .{ a, install_pwa_usage });
+            return error.UsageError;
+        }
+    }
+    try pwa_install.run(arena, init.io, init.environ_map, opts);
+}
+
+const install_pwa_usage =
+    \\usage: aerogel install-pwa --dir <webroot> --port <fixed port> --profile <dir> [--browser <chromium>]
+    \\       aerogel install-pwa --uninstall --port <fixed port> --profile <dir> [--browser <chromium>]
+    \\  Installs the folder as a headless Chromium web app (serves it on localhost:<port> while
+    \\  installing, waits for its service worker, sets standalone, removes Chromium's duplicate
+    \\  desktop entry) and prints the app id. The installed app needs no server.
+    \\
+;
 
 fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
     const client_mod = @import("daemon/client.zig");

@@ -78,7 +78,8 @@ pub fn launchWithDebugging(
         // PWA Mode: Check if app is installed in profile; if not, pre-install headlessly
         var app_id_opt: ?[]const u8 = null;
         if (options.pwa) {
-            if (pwa.findInstalledAppId(arena_alloc, io, profile_dir) catch null) |existing_id| {
+            const manifest_id = try pwa.manifestIdForUrl(arena_alloc, options.url);
+            if (pwa.findInstalledAppId(arena_alloc, io, profile_dir, manifest_id) catch null) |existing_id| {
                 log_mod.logger.info("Found existing installed PWA App ID: {s}", .{existing_id});
                 app_id_opt = existing_id;
             } else {
