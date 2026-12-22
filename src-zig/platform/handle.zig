@@ -61,6 +61,13 @@ pub fn shutdownWrite(h: Handle) void {
     impl.shutdownWrite(h);
 }
 
+/// Stop a listening socket so that a thread blocked in `accept` on it returns,
+/// without closing the handle. Works on Linux; where the OS ignores it, the
+/// caller must also connect to the listener (or close it) to wake `accept`.
+pub fn shutdownListener(h: Handle) void {
+    impl.shutdownListener(h);
+}
+
 /// Put the handle in non-blocking mode (best effort).
 pub fn setNonBlocking(h: Handle) void {
     impl.setNonBlocking(h);

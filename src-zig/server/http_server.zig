@@ -425,6 +425,7 @@ pub const HTTPServer = struct {
 
     pub fn deinit(self: *HTTPServer) void {
         self.stop();
+        self.closeListener();
         for (self.middlewares.items) |mw| {
             if (mw.on_deinit) |f| f(mw.ctx);
         }
@@ -455,8 +456,16 @@ pub const HTTPServer = struct {
         self.allocator.destroy(self);
     }
 
+    fn closeListener(self: *HTTPServer) void {
+        if (self.listener) |*l| {
+            l.close(self.io);
+            self.listener = null;
+        }
+    }
+
     pub fn start(self: *HTTPServer) !void {
         if (self.running) return;
+        self.closeListener();
         const listener = try Listener.bindAndListenWithFallback(self.io, self.port);
         self.listener = listener;
         self.port = listener.port;
@@ -467,15 +476,18 @@ pub const HTTPServer = struct {
     pub fn stop(self: *HTTPServer) void {
         if (!self.running) return;
         self.running = false;
-        const port = self.port;
+        // Wake up accept() if blocked. The shutdown is what works on Linux: the
+        // calling thread may be sandboxed with TCP connect denied (App.wait
+        // applies Landlock to the thread that later runs deinit), and close(2)
+        // does not wake a blocked accept. The connect covers the other OSes.
+        // The handle stays open until deinit/start, so the accept thread never
+        // sees a closed descriptor.
         if (self.listener) |*l| {
-            l.close(self.io);
-            self.listener = null;
+            platform.handle.shutdownListener(l.server.socket.handle);
+            if (Socket.connect(self.io, "127.0.0.1", self.port)) |sock| {
+                sock.close(self.io);
+            } else |_| {}
         }
-        // Wake up accept() if blocked
-        if (Socket.connect(self.io, "127.0.0.1", port)) |sock| {
-            sock.close(self.io);
-        } else |_| {}
 
         // Let middleware release anything it holds open (e.g. WebSockets) so
         // their worker loops terminate.
@@ -1268,6 +1280,44 @@ test "http_server: injectShim inserts the configured markup after <head>" {
     const injected = try fs.injectShim(sample_html);
     defer alloc.free(injected);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<head><script src=\"/x.js\"></script><title>") != null);
+}
+
+test "http_server: stop wakes accept from a thread sandboxed against TCP connect" {
+    // Regression: standalone App.deinit runs on the Landlocked main thread, so
+    // the loopback wake-up connect was denied and the process never exited.
+    if (platform.sandbox.abiVersion() < 4) return error.SkipZigTest;
+    const io = std.testing.io;
+    const server = try HTTPServer.init(std.testing.allocator, io, 0, "http://localhost", .{ .disk = "." }, null, null);
+    defer server.deinit();
+
+    const Ctx = struct {
+        server: *HTTPServer,
+        returned: std.atomic.Value(bool) = .init(false),
+        fn serve(ctx: *@This()) void {
+            ctx.server.run() catch {};
+            ctx.returned.store(true, .release);
+        }
+        fn stopSandboxed(ctx: *@This()) void {
+            _ = platform.sandbox.apply(.{ .read_paths = &.{"/"} }) catch return;
+            ctx.server.stop();
+        }
+    };
+    var ctx: Ctx = .{ .server = server };
+    const serving = try std.Thread.spawn(.{}, Ctx.serve, .{&ctx});
+    const time = @import("../util/time.zig");
+    time.setIo(io);
+    time.sleepMs(50); // let it block in accept
+    const stopper = try std.Thread.spawn(.{}, Ctx.stopSandboxed, .{&ctx});
+    stopper.join();
+    var waited_ms: u32 = 0;
+    while (!ctx.returned.load(.acquire) and waited_ms < 2000) : (waited_ms += 10) time.sleepMs(10);
+    const woke = ctx.returned.load(.acquire);
+    // Unstick a failed run from this (unsandboxed) thread so the test can end.
+    if (!woke) {
+        if (Socket.connect(io, "127.0.0.1", server.port)) |sock| sock.close(io) else |_| {}
+    }
+    serving.join();
+    try std.testing.expect(woke);
 }
 
 test "http_server: default middleware is the file server only" {

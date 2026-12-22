@@ -147,8 +147,8 @@ test "landlock sandbox: detects ABI and blocks disallowed access" {
             linux.exit_group(2);
         }
     } else {
-        var status: u32 = 0;
+        var status: i32 = 0;
         _ = linux.waitpid(@intCast(pid), &status, 0);
-        try std.testing.expectEqual(@as(u32, 0), status);
+        try std.testing.expectEqual(@as(i32, 0), status);
     }
 }
