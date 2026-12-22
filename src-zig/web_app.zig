@@ -9,9 +9,9 @@
 //!     the profile, the server keeps serving until that browser exits.
 //!
 //!   aerogel app --dir <webroot> --port N --file <path> [--profile <dir>] [--browser <chromium>]
-//!     Installs the folder as a web app on localhost:N when the profile does not have it yet
-//!     (the port is the app's identity, so a busy port is an error), then opens the installed app
-//!     with the file's real path in its URL as `?file=<path>`. The installed app needs no server.
+//!     Installs (or updates) the folder as a web app on localhost:N (the port is the app's
+//!     identity, so a busy port is an error), then opens the file's real path with the installed
+//!     app, which receives it through `launchQueue`. The installed app needs no server.
 //!
 //! The default profile is `<aerogel data dir>/webapps`, the same profile `install-pwa` uses.
 
@@ -103,27 +103,26 @@ fn openFile(allocator: std.mem.Allocator, io: std.Io, environ: *const std.proces
     const origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{opts.port});
     const manifest_id = try pwa.resolveManifestId(allocator, origin, "/");
 
-    // Install on first use. The install step refuses a busy port with its own error.
-    if ((try pwa.findInstalledAppId(allocator, io, opts.profile, manifest_id)) == null) {
-        try pwa_install.run(allocator, io, environ, .{
-            .dir = opts.dir,
-            .port = opts.port,
-            .profile = opts.profile,
-            .browser = opts.browser,
-        });
-    }
+    // Install every time: it keeps the app id and brings the cached app up to date with `dir`.
+    // The install step refuses a busy port with its own error.
+    try pwa_install.run(allocator, io, environ, .{
+        .dir = opts.dir,
+        .port = opts.port,
+        .profile = opts.profile,
+        .browser = opts.browser,
+    });
     const app_id = (try pwa.findInstalledAppId(allocator, io, opts.profile, manifest_id)) orelse {
         log_mod.logger.err("web app for {s} is not installed in {s}", .{ origin, opts.profile });
         return error.AppNotInstalled;
     };
 
-    const url = try std.fmt.allocPrint(allocator, "{s}/?file={s}", .{ origin, try encodeComponent(allocator, real) });
+    // The path is a plain argument: Chromium then hands the page a file handle through
+    // `launchQueue`. A page cannot read a file from a path given in its URL.
     const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{opts.profile});
     const id_arg = try std.fmt.allocPrint(allocator, "--app-id={s}", .{app_id});
     const log_path = try std.fmt.allocPrint(allocator, "{s}/aerogel-app.log", .{opts.profile});
-    const argv = [_][]const u8{ opts.browser, udir_arg, id_arg, url };
+    const argv = [_][]const u8{ opts.browser, udir_arg, id_arg, real };
     try platform.process.spawnDetached(allocator, opts.browser, &argv, log_path);
-    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(allocator, "{s}\n", .{url}));
 }
 
 /// The pid in SingletonLock ("<host>-<pid>"), or null if there is no live holder in `timeout_ms`.
@@ -148,20 +147,6 @@ pub fn lockPid(target: []const u8) ?platform.process.Pid {
     return std.fmt.parseInt(platform.process.Pid, target[dash + 1 ..], 10) catch null;
 }
 
-/// Percent-encodes everything except the RFC 3986 unreserved characters (for a query value).
-pub fn encodeComponent(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    const hex = "0123456789ABCDEF";
-    for (text) |ch| {
-        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '.' or ch == '_' or ch == '~') {
-            try out.append(allocator, ch);
-        } else {
-            try out.appendSlice(allocator, &.{ '%', hex[ch >> 4], hex[ch & 15] });
-        }
-    }
-    return out.toOwnedSlice(allocator);
-}
-
 fn usage(msg: []const u8) error{UsageError} {
     log_mod.logger.err("app: {s}", .{msg});
     return error.UsageError;
@@ -170,13 +155,6 @@ fn usage(msg: []const u8) error{UsageError} {
 test "web app: SingletonLock target yields the holder pid" {
     try std.testing.expectEqual(@as(?platform.process.Pid, 4242), lockPid("my-host-4242"));
     try std.testing.expectEqual(@as(?platform.process.Pid, null), lockPid("nodash"));
-}
-
-test "web app: ?file= value is percent-encoded" {
-    const alloc = std.testing.allocator;
-    const enc = try encodeComponent(alloc, "/home/a b/x&y=z.pdf");
-    defer alloc.free(enc);
-    try std.testing.expectEqualStrings("%2Fhome%2Fa%20b%2Fx%26y%3Dz.pdf", enc);
 }
 
 test "web app: a dead pid is not a live lock holder" {

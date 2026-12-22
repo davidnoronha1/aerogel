@@ -24,9 +24,10 @@ aerogel app --dir <webroot> --port N --file <path> [--profile <dir>] [--browser 
 ```
 
 - The port is the app's identity (its origin), so `--port` is required and a busy port is an error.
-- If the profile has no app for `http://localhost:N/`, it is installed first, headlessly, the same
-  way as `aerogel install-pwa`. An installed app is then opened with
-  `http://localhost:N/?file=<real path, percent-encoded>`. The app reads `?file=` itself.
+- The folder is installed, or updated, headlessly on every run, the same way as
+  `aerogel install-pwa`. The installed app is then started with the file's real path as an
+  argument. The page receives a file handle through `window.launchQueue`, so its manifest needs
+  `file_handlers`. It gets no path.
 - The installed app needs no server, so none runs after the install.
 
 ## Profile
@@ -50,7 +51,7 @@ the server stops at once after launch.
 
 ## Tests
 
-`zig build test` covers the pure parts: `SingletonLock` pid parsing, `?file=` encoding, and the
+`zig build test` covers the pure parts: `SingletonLock` pid parsing and the
 pid probe that reaps an exited child. The window and install paths were checked by hand with
 headless Chromium (`--browser` pointed at a wrapper that adds `--headless=new`):
 
