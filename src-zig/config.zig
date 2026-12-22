@@ -641,3 +641,14 @@ test "config: browserWrapper field in app config is ignored" {
     try std.testing.expect(!@hasField(Config, "browserWrapper"));
     try std.testing.expect(!@hasField(Config, "browser_wrapper"));
 }
+
+test "config: port 0 is accepted and means an OS-assigned port" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"appId":"ephemeral","port":0}
+    ;
+    var cfg = try Config.fromSlice(alloc, null, json, null, null);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(u16, 0), cfg.port);
+    try cfg.validate();
+}

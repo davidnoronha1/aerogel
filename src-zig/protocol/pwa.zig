@@ -772,3 +772,36 @@ test "pwa: live browser PWA domain over pipe" {
     defer ver.deinit();
     try std.testing.expect(ver.value.id != null);
 }
+
+test "pwa: findInstalledAppId is keyed by manifest id, not by the first entry" {
+    // The lookup returns a slice of the map file's text, so use an arena that owns it all.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    try tmp.dir.createDirPath(io, "profile/Default/Web Applications/Manifest Resources/" ++ id_a);
+    try tmp.dir.createDirPath(io, "profile/Default/Web Applications/Manifest Resources/" ++ id_b);
+    // The lookup needs an absolute profile dir, as Chromium's real profile path is.
+    const profile = try tmp.dir.realPathFileAlloc(io, "profile", alloc);
+    defer alloc.free(profile);
+
+    // Two origins installed in one profile: a different port is a different manifest id.
+    const map = try std.fmt.allocPrint(alloc, "http://localhost:41000/\t{s}\nhttp://localhost:41001/\t{s}\n", .{ id_a, id_b });
+    defer alloc.free(map);
+    const map_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ profile, app_map_file });
+    defer alloc.free(map_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_path, .data = map });
+
+    const second = (try findInstalledAppId(alloc, io, profile, "http://localhost:41001/")).?;
+    try std.testing.expectEqualStrings(id_b, second);
+
+    const first = (try findInstalledAppId(alloc, io, profile, "http://localhost:41000/")).?;
+    try std.testing.expectEqualStrings(id_a, first);
+
+    // An origin with no entry is not installed, even though other apps are.
+    try std.testing.expect((try findInstalledAppId(alloc, io, profile, "http://localhost:41002/")) == null);
+}
