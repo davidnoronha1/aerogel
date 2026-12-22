@@ -91,6 +91,9 @@ pub const Response = struct {
     /// leaves it false and keeps the blocking path.
     can_defer: bool = false,
     deferred: Deferred = .none,
+    /// Set by the daemon loop when this request's connection may be reused.
+    /// Error responses still close it.
+    keep_alive: bool = false,
 
     /// Send a response with already-parsed headers (no allocation).
     pub fn sendWithHeaderSlice(self: *Response, status: u16, body: []const u8, extra_headers: []const std.http.Header) !void {
@@ -98,7 +101,7 @@ pub const Response = struct {
         self.sent = true;
         try self.http.respond(body, .{
             .status = statusFromU16(status),
-            .keep_alive = false,
+            .keep_alive = self.keep_alive and status < 400,
             .extra_headers = extra_headers,
         });
     }
@@ -1097,7 +1100,7 @@ pub const HTTPServer = struct {
         var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
             .content_length = total_len,
             .respond_options = .{
-                .keep_alive = false,
+                .keep_alive = res.keep_alive,
                 .extra_headers = hdrs,
             },
         });
@@ -1184,7 +1187,7 @@ pub const HTTPServer = struct {
             // in slices so a large asset never blocks other connections.
             _ = try res.http.respondStreaming(&empty_buf, .{
                 .content_length = file_size,
-                .respond_options = .{ .keep_alive = false, .extra_headers = hdrs },
+                .respond_options = .{ .keep_alive = res.keep_alive, .extra_headers = hdrs },
             });
             res.deferred = .{ .file = .{ .handle = file.handle, .offset = 0, .length = file_size } };
             return;
@@ -1194,7 +1197,7 @@ pub const HTTPServer = struct {
         var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
             .content_length = file_size,
             .respond_options = .{
-                .keep_alive = false,
+                .keep_alive = res.keep_alive,
                 .extra_headers = hdrs,
             },
         });

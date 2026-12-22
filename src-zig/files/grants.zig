@@ -346,7 +346,7 @@ fn writeRawHeadResponse(
     res.sent = true;
     const out = res.http.server.out;
     try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
-    try out.writeAll("connection: close\r\n");
+    if (!res.keep_alive) try out.writeAll("connection: close\r\n");
     try out.print("content-length: {d}\r\n", .{content_length});
     for (headers) |h| {
         try out.writeAll(h.name);
@@ -365,16 +365,18 @@ fn canDefer(res: anytype) bool {
 
 /// Minimal response writer for replies produced outside the middleware stack
 /// (the deferred PUT completes on a later loop iteration). Same wire format as
-/// `std.http.Server.Request.respond` with `keep_alive = false`.
+/// `std.http.Server.Request.respond`.
 pub const RawResponse = struct {
     out: *std.Io.Writer,
     sent: bool = false,
+    keep_alive: bool = false,
 
     pub fn sendWithHeaderSlice(self: *RawResponse, status: u16, body: []const u8, headers: []const std.http.Header) !void {
         if (self.sent) return error.ResponseAlreadySent;
         self.sent = true;
         const st: std.http.Status = @fromBackingInt(@intCast(status));
-        try self.out.print("HTTP/1.1 {d} {s}\r\nconnection: close\r\ncontent-length: {d}\r\n", .{ status, st.phrase() orelse "", body.len });
+        const close = if (self.keep_alive and status < 400) "" else "connection: close\r\n";
+        try self.out.print("HTTP/1.1 {d} {s}\r\n{s}content-length: {d}\r\n", .{ status, st.phrase() orelse "", close, body.len });
         for (headers) |h| {
             try self.out.writeAll(h.name);
             try self.out.writeAll(": ");
@@ -815,7 +817,7 @@ pub const FileGrants = struct {
             .content_length = length,
             .respond_options = .{
                 .status = if (status == 206) .partial_content else .ok,
-                .keep_alive = false,
+                .keep_alive = res.keep_alive,
                 .extra_headers = hdrs[0..n],
             },
         });
@@ -1277,8 +1279,8 @@ pub const UploadJob = struct {
     }
 
     /// Write the final response (loop thread, `.finished`).
-    pub fn writeResponse(self: *UploadJob, out: *std.Io.Writer) !void {
-        var res: RawResponse = .{ .out = out };
+    pub fn writeResponse(self: *UploadJob, out: *std.Io.Writer, keep_alive: bool) !void {
+        var res: RawResponse = .{ .out = out, .keep_alive = keep_alive };
         switch (self.outcome) {
             .ok => {
                 if (self.grants) |g| g.updateIdentity(&self.token, self.new_st.id, self.new_st.mode);

@@ -3,7 +3,8 @@
 //! Every HTTP connection is a small state record advanced by the single poll
 //! loop, so a slow peer or a large file never blocks other windows:
 //!
-//! - `head`:    read the request head into an 8 KiB buffer (30 s deadline).
+//! - `head`:    read the request head into an 8 KiB buffer (30 s deadline;
+//!              between requests on a kept-alive connection, the idle timeout).
 //! - `body`:    read a small request body (≤ 8 MiB) into memory.
 //! - `upload`:  feed a file-grant PUT body into its temp file as it arrives.
 //! - `saving`:  the save worker runs the blocking part (base hash and copy,
@@ -18,7 +19,14 @@
 //! `Response.can_defer` and return their work in `Response.deferred`.
 //!
 //! Memory per connection is the record plus the 8 KiB head buffer, plus the
-//! response head; file bodies are never buffered. Threads: none here, plus at
+//! response head; file bodies are never buffered.
+//!
+//! HTTP/1.1 connections are reused when the response is self-delimiting and not
+//! an error, and the request body (never chunked) was read completely. Every
+//! request is parsed and dispatched afresh, so Host routing, Origin and grant
+//! checks apply to each one. At the connection cap the longest-idle connection
+//! is dropped to make room.
+//! Threads: none here, plus at
 //! most one save worker while a save is in progress (`save_worker.zig`).
 //! Only `platform.handle`, `platform.event` and `platform.fs` are used for I/O.
 
@@ -34,6 +42,10 @@ const save_worker = @import("save_worker.zig");
 
 pub const default_header_timeout_ms: i64 = 30 * 1000;
 pub const default_transfer_timeout_ms: i64 = 60 * 1000;
+/// How long a kept-alive connection may sit between requests.
+pub const default_idle_timeout_ms: i64 = 30 * 1000;
+/// Response buffers above this are freed between requests.
+const retain_buffer_bytes: usize = 16 * 1024;
 /// Largest file slice sent per POLLOUT.
 pub const default_slice_bytes: usize = files_mod.ChunkSize;
 /// In-memory request bodies (everything except file-grant PUT) are capped
@@ -88,6 +100,10 @@ const Conn = struct {
     body_done: bool = false,
     /// Every byte of the request has been read from the socket.
     input_done: bool = false,
+    /// Since when no byte of a next request has arrived (for eviction).
+    idle_since_ms: i64,
+    /// Requests already answered on this connection.
+    served: u32 = 0,
 
     body: std.ArrayList(u8) = .empty,
     body_remaining: u64 = 0,
@@ -99,7 +115,17 @@ const Conn = struct {
     upload: ?*files_mod.UploadJob = null,
     task: SaveTask = undefined,
 
+    /// The response being sent leaves the connection open.
+    reuse: bool = false,
+
     head_buf: [http_parse.max_head_bytes]u8 = undefined,
+
+    /// Where this request ends in `head_buf` (head plus any counted body that
+    /// arrived with it); later bytes belong to the next request.
+    fn requestEnd(c: *const Conn) usize {
+        const body: u64 = c.head.content_length orelse 0;
+        return c.head_len + @as(usize, @intCast(@min(body, c.head_fill - c.head_len)));
+    }
 };
 
 pub const Engine = struct {
@@ -116,6 +142,8 @@ pub const Engine = struct {
     released_fn: ?ReleasedFn = null,
 
     header_timeout_ms: i64 = default_header_timeout_ms,
+    idle_timeout_ms: i64 = default_idle_timeout_ms,
+    connection_limit: usize = max_connections,
     transfer_timeout_ms: i64 = default_transfer_timeout_ms,
     slice_bytes: usize = default_slice_bytes,
 
@@ -168,7 +196,10 @@ pub const Engine = struct {
         self.poll_start = list.items.len;
         for (self.conns.items) |c| {
             var ev: i16 = switch (c.phase) {
-                .head, .body, .upload, .linger => POLL.IN,
+                // A pipelined request is already buffered: POLLOUT fires at
+                // once and `processReady` parses it, without recursion.
+                .head => if (hasPipelined(c)) POLL.IN | POLL.OUT else POLL.IN,
+                .body, .upload, .linger => POLL.IN,
                 .respond => POLL.OUT,
                 .saving => {
                     // Not polled at all while the worker owns it, so a peer
@@ -195,7 +226,13 @@ pub const Engine = struct {
                 self.closeConn(c);
                 continue;
             }
-            if ((rev & POLL.OUT) != 0) self.flush(c);
+            if ((rev & POLL.OUT) != 0) {
+                if (c.phase == .head and hasPipelined(c)) {
+                    self.parseHeadBytes(c);
+                    continue;
+                }
+                self.flush(c);
+            }
             if (c.closed) continue;
             if ((rev & (POLL.IN | POLL.HUP)) != 0) {
                 switch (c.phase) {
@@ -213,7 +250,7 @@ pub const Engine = struct {
         if (self.server.listener == null) return;
         const listen_fd = self.listenHandle();
         while (platform.ipc.accept(listen_fd)) |fd| {
-            if (self.conns.items.len >= max_connections) {
+            if (self.conns.items.len >= self.connection_limit and !self.evictIdle()) {
                 platform.handle.close(fd);
                 continue;
             }
@@ -227,13 +264,28 @@ pub const Engine = struct {
                 .handle = fd,
                 .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) },
             } } };
-            c.* = .{ .sock = sock, .fd = fd, .deadline_ms = self.nowMs() + self.header_timeout_ms };
+            const now = self.nowMs();
+            c.* = .{ .sock = sock, .fd = fd, .deadline_ms = now + self.header_timeout_ms, .idle_since_ms = now };
             self.conns.append(self.allocator, c) catch {
                 self.allocator.destroy(c);
                 platform.handle.close(fd);
                 continue;
             };
         }
+    }
+
+    /// Drop the connection that has waited longest for a request. Only called
+    /// from `acceptReady`, after `processReady` is done with its indices.
+    fn evictIdle(self: *Engine) bool {
+        var oldest: ?usize = null;
+        for (self.conns.items, 0..) |c, i| {
+            if (c.phase != .head or c.head_fill != 0 or c.closed) continue;
+            if (oldest == null or c.idle_since_ms < self.conns.items[oldest.?].idle_since_ms) oldest = i;
+        }
+        const i = oldest orelse return false;
+        self.destroyConn(self.conns.orderedRemove(i));
+        self.polled = 0;
+        return true;
     }
 
     /// Collect finished save-worker steps (call when the wake handle fires).
@@ -297,6 +349,7 @@ pub const Engine = struct {
     }
 
     fn destroyConn(self: *Engine, c: *Conn) void {
+        if (c.served > 0) log_mod.logger.debug("[HTTP] connection closed after {d} reused requests", .{c.served});
         if (c.file) |f| platform.handle.close(f.handle);
         if (c.upload) |up| up.destroy();
         if (!c.released) platform.handle.close(c.fd);
@@ -309,7 +362,9 @@ pub const Engine = struct {
         if (c.phase == .head) return self.readHead(c);
         var total: usize = 0;
         while (total < max_read_per_event and !c.closed and (c.phase == .body or c.phase == .upload)) {
-            const n = platform.handle.read(c.fd, self.scratch) catch |err| {
+            // Never read past a counted body: what follows is the next request.
+            const want: usize = if (c.head.chunked) self.scratch.len else @intCast(@min(c.body_remaining, self.scratch.len));
+            const n = platform.handle.read(c.fd, self.scratch[0..want]) catch |err| {
                 if (err != error.WouldBlock) self.closeConn(c);
                 return;
             };
@@ -333,7 +388,23 @@ pub const Engine = struct {
         }
     }
 
+    fn hasPipelined(c: *const Conn) bool {
+        return c.served > 0 and c.phase == .head and c.head_fill > 0 and
+            http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len) != .incomplete;
+    }
+
+    /// Act on the head bytes buffered so far.
+    fn parseHeadBytes(self: *Engine, c: *Conn) void {
+        switch (http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len)) {
+            .incomplete => {},
+            .too_large => self.replyStatus(c, 431),
+            .bad => self.replyStatus(c, 400),
+            .complete => |len| self.onHead(c, len),
+        }
+    }
+
     fn readHead(self: *Engine, c: *Conn) void {
+        if (hasPipelined(c)) return self.parseHeadBytes(c);
         while (c.phase == .head and !c.closed) {
             if (c.head_fill == c.head_buf.len) return self.replyStatus(c, 431);
             const n = platform.handle.read(c.fd, c.head_buf[c.head_fill..]) catch |err| {
@@ -343,12 +414,7 @@ pub const Engine = struct {
             if (n == 0) return self.closeConn(c);
             c.head_fill += n;
             self.progress(c);
-            switch (http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len)) {
-                .incomplete => {},
-                .too_large => return self.replyStatus(c, 431),
-                .bad => return self.replyStatus(c, 400),
-                .complete => |len| return self.onHead(c, len),
-            }
+            self.parseHeadBytes(c);
         }
     }
 
@@ -481,7 +547,11 @@ pub const Engine = struct {
             .http = &http_req,
             .sock = c.sock,
             .can_defer = true,
+            .keep_alive = c.head.reusable() and c.input_done,
         };
+        // The body was consumed here, not by std: tell it there is nothing to
+        // discard, or it would mark the connection for closing.
+        if (res.keep_alive and c.head.content_length != null) std_server.reader.state = .ready;
 
         self.server.dispatchFrom(0, &req, &res) catch |err| {
             log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
@@ -500,6 +570,8 @@ pub const Engine = struct {
             return;
         }
 
+        // For an upload this is only "100 Continue"; `finishUpload` decides.
+        c.reuse = c.head.reusable() and c.input_done and responseAllowsReuse(aw.written());
         self.queueOut(c, aw.written());
         switch (res.deferred) {
             .none => c.phase = .respond,
@@ -562,11 +634,12 @@ pub const Engine = struct {
         const up = c.upload.?;
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
-        up.writeResponse(&aw.writer) catch return self.closeConn(c);
+        up.writeResponse(&aw.writer, c.head.reusable() and c.input_done) catch return self.closeConn(c);
         up.destroy();
         c.upload = null;
         // Drop any unsent "100 Continue"; the final status replaces it.
         if (c.out_pos == 0) c.out.clearRetainingCapacity();
+        c.reuse = c.head.reusable() and c.input_done and responseAllowsReuse(aw.written());
         self.queueOut(c, aw.written());
         c.phase = .respond;
         self.progress(c);
@@ -583,6 +656,7 @@ pub const Engine = struct {
         const head = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", .{ status, st.phrase() orelse "" }) catch return self.closeConn(c);
         c.out.clearRetainingCapacity();
         c.out_pos = 0;
+        c.reuse = false;
         self.queueOut(c, head);
         c.phase = .respond;
         self.progress(c);
@@ -625,8 +699,9 @@ pub const Engine = struct {
             platform.handle.close(f.handle);
             c.file = null;
         }
-        // Response complete; the connection is not reused (Connection: close).
-        if (!c.input_done) {
+        // Response complete.
+        if (c.reuse) return self.nextRequest(c);
+        if (!c.input_done or c.head_fill > c.requestEnd()) {
             platform.handle.shutdownWrite(c.fd);
             c.phase = .linger;
             c.deadline_ms = self.nowMs() + linger_ms;
@@ -634,7 +709,53 @@ pub const Engine = struct {
         }
         self.closeConn(c);
     }
+
+    /// Reset the record for the next request, keeping bytes already read.
+    fn nextRequest(self: *Engine, c: *Conn) void {
+        const end = c.requestEnd();
+        const left = c.head_fill - end;
+        std.mem.copyForwards(u8, c.head_buf[0..left], c.head_buf[end..c.head_fill]);
+        c.head_fill = left;
+        c.head_len = 0;
+        c.head = undefined;
+        c.head_extra_fed = false;
+        c.upload_candidate = false;
+        c.body_done = false;
+        c.input_done = false;
+        c.body_remaining = 0;
+        c.chunked = .{};
+        c.reuse = false;
+        if (c.body.capacity > retain_buffer_bytes) c.body.clearAndFree(self.allocator) else c.body.clearRetainingCapacity();
+        if (c.out.capacity > retain_buffer_bytes) c.out.clearAndFree(self.allocator);
+        c.served += 1;
+        c.phase = .head;
+        c.idle_since_ms = self.nowMs();
+        c.deadline_ms = c.idle_since_ms + if (left > 0) self.header_timeout_ms else self.idle_timeout_ms;
+    }
 };
+
+/// Whether the response head just built allows another request: not an error,
+/// no `connection: close`, and a body whose end the client can find. This
+/// covers every writer, including app middleware.
+fn responseAllowsReuse(head: []const u8) bool {
+    var bytes = head;
+    if (std.mem.startsWith(u8, bytes, continue_100)) bytes = bytes[continue_100.len..];
+    var lines = std.mem.splitSequence(u8, bytes, "\r\n");
+    const status_line = lines.next() orelse return false;
+    if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.1 ")) return false;
+    const status = std.fmt.parseInt(u16, status_line[9..12], 10) catch return false;
+    if (status < 200 or status >= 400) return false;
+    var delimited = status == 204 or status == 304;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "connection") and !std.ascii.eqlIgnoreCase(value, "keep-alive")) return false;
+        if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) delimited = true;
+    }
+    return delimited;
+}
 
 // ---------------------------------------------------------------------------
 // Test harness: a poll loop around one Engine on its own thread.
@@ -790,7 +911,7 @@ test "http_conn: sliced file send is byte-identical, for native and small slices
     fx.loop.engine.slice_bytes = 100_003;
     try fx.loop.run();
 
-    const resp = try testExchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n");
+    const resp = try testExchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
     defer alloc.free(resp);
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
     try testing.expect(std.mem.indexOf(u8, resp, "content-length: 3145745\r\n") != null);
@@ -798,7 +919,7 @@ test "http_conn: sliced file send is byte-identical, for native and small slices
     try testing.expect(std.mem.eql(u8, data, bodyOf(resp)));
 
     // HEAD: same head, no body, no deferred file.
-    const head = try testExchange(alloc, io, fx.port, "HEAD /big.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+    const head = try testExchange(alloc, io, fx.port, "HEAD /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     defer alloc.free(head);
     try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 "));
     try testing.expectEqual(@as(usize, 0), bodyOf(head).len);
@@ -827,7 +948,7 @@ test "http_conn: a stalled reader does not block a second request" {
 
     // Client 2 is served promptly.
     const t0 = nowMsTest(io);
-    const resp = try testExchange(alloc, io, fx.port, "GET /small.txt HTTP/1.1\r\nHost: x\r\n\r\n");
+    const resp = try testExchange(alloc, io, fx.port, "GET /small.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     defer alloc.free(resp);
     const elapsed = nowMsTest(io) - t0;
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
@@ -994,7 +1115,7 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
 
     // Current ETag.
     const etag = blk: {
-        const req = try std.fmt.allocPrint(alloc, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{doc_tok});
+        const req = try std.fmt.allocPrint(alloc, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{doc_tok});
         defer alloc.free(req);
         const r = try testExchange(alloc, io, port, req);
         defer alloc.free(r);
@@ -1033,6 +1154,24 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     defer alloc.free(disk);
     try testing.expect(std.mem.eql(u8, expected, disk));
 
+    // A counted PUT leaves the connection usable for the next request.
+    {
+        var k = try testConnect(io, port);
+        defer k.close(io);
+        var kbuf: [4096]u8 = undefined;
+        var kreader = k.reader(io, &kbuf);
+        const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nX-Aerogel-Force: 1\r\nContent-Length: {d}\r\n\r\n{s}HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{ doc_tok, chunk_len, expected[0..chunk_len], doc_tok });
+        defer alloc.free(req);
+        try testSend(io, &k, req);
+        const put = try testReadResponse(alloc, &kreader.interface, false);
+        defer alloc.free(put);
+        try testing.expect(std.mem.startsWith(u8, put, "HTTP/1.1 200 "));
+        const next = try testReadResponse(alloc, &kreader.interface, true);
+        defer alloc.free(next);
+        try testing.expect(std.mem.startsWith(u8, next, "HTTP/1.1 200 "));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.bin", .data = expected });
+
     // The save used the worker, which exits once idle; only ever one thread.
     try testing.expectEqual(@as(u32, 1), loop.engine.saver.starts);
     var waited: u32 = 0;
@@ -1052,4 +1191,139 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     // No temp files left behind.
     var it = tmp.dir.iterate();
     while (try it.next(io)) |e| try testing.expect(std.mem.indexOf(u8, e.name, ".tmp") == null);
+}
+
+/// Read exactly one response (head plus content-length bytes) from a
+/// connection that stays open. `carry` holds bytes read past it.
+fn testReadResponse(alloc: std.mem.Allocator, r: *std.Io.Reader, head_request: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var length: usize = 0;
+    while (true) {
+        const line = try r.takeDelimiterInclusive('\n');
+        try out.appendSlice(alloc, line);
+        if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+            length = try std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \r\n"), 10);
+        }
+        if (std.mem.eql(u8, line, "\r\n")) break;
+    }
+    if (!head_request) try r.appendExact(alloc, &out, length);
+    return out.toOwnedSlice(alloc);
+}
+
+fn expectEof(r: *std.Io.Reader) !void {
+    try testing.expectError(error.EndOfStream, r.takeByte());
+}
+
+fn waitForConnections(io: std.Io, engine: *const Engine, want: usize) !void {
+    var waited: u32 = 0;
+    while (engine.connectionCount() != want and waited < 300) : (waited += 1) {
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expectEqual(want, engine.connectionCount());
+}
+
+test "http_conn: keep-alive serves several requests, pipelined ones too, until close" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "second" });
+    try fx.loop.run();
+
+    var s = try testConnect(io, fx.port);
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var reader = s.reader(io, &rbuf);
+    const r = &reader.interface;
+
+    // One after another, with a HEAD in between.
+    for ([_][]const u8{ "GET /a.txt", "HEAD /a.txt", "GET /b.txt" }) |line| {
+        var req: [128]u8 = undefined;
+        try testSend(io, &s, try std.fmt.bufPrint(&req, "{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{line}));
+        const resp = try testReadResponse(alloc, r, std.mem.startsWith(u8, line, "HEAD"));
+        defer alloc.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try testing.expect(std.mem.indexOf(u8, resp, "connection: close") == null);
+    }
+
+    // Three requests in one write, the first with a body; the last one closes.
+    try testSend(io, &s, "GET /a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody" ++
+        "GET /b.txt HTTP/1.1\r\nHost: x\r\n\r\n" ++
+        "GET /a.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    for ([_][]const u8{ "first", "second", "first" }) |want| {
+        const resp = try testReadResponse(alloc, r, false);
+        defer alloc.free(resp);
+        try testing.expectEqualStrings(want, bodyOf(resp));
+    }
+    try expectEof(r);
+    try waitForConnections(io, &fx.loop.engine, 0);
+}
+
+test "http_conn: HTTP/1.0, errors, chunked bodies and idleness end the connection" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
+    fx.loop.engine.idle_timeout_ms = 200;
+    try fx.loop.run();
+
+    // testReadAll returns only at EOF, so each of these proves a close.
+    for ([_][]const u8{
+        "GET /a.txt HTTP/1.0\r\nHost: x\r\n\r\n",
+        "GET /missing HTTP/1.1\r\nHost: x\r\n\r\nGET /a.txt HTTP/1.1\r\n\r\n",
+        "GET /a.txt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    }) |req| {
+        const t0 = nowMsTest(io);
+        const got = try testExchange(alloc, io, fx.port, req);
+        defer alloc.free(got);
+        try testing.expect(std.mem.indexOf(u8, got, "connection: close\r\n") != null);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "HTTP/1."));
+        try testing.expect(nowMsTest(io) - t0 < 150);
+    }
+
+    // Kept alive, then dropped once idle.
+    const t0 = nowMsTest(io);
+    const got = try testExchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n");
+    defer alloc.free(got);
+    try testing.expectEqualStrings("first", bodyOf(got));
+    const elapsed = nowMsTest(io) - t0;
+    try testing.expect(elapsed >= 150 and elapsed < 3000);
+}
+
+test "http_conn: at the cap the longest-idle connection makes room" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
+    fx.loop.engine.connection_limit = 2;
+    try fx.loop.run();
+
+    const request = "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n";
+    var old = try testConnect(io, fx.port);
+    defer old.close(io);
+    var old_buf: [1024]u8 = undefined;
+    var old_reader = old.reader(io, &old_buf);
+    try testSend(io, &old, request);
+    alloc.free(try testReadResponse(alloc, &old_reader.interface, false));
+    std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
+
+    var newer = try testConnect(io, fx.port);
+    defer newer.close(io);
+    var newer_buf: [1024]u8 = undefined;
+    var newer_reader = newer.reader(io, &newer_buf);
+    try testSend(io, &newer, request);
+    alloc.free(try testReadResponse(alloc, &newer_reader.interface, false));
+    try waitForConnections(io, &fx.loop.engine, 2);
+
+    const third = try testExchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nConnection: close\r\n\r\n");
+    defer alloc.free(third);
+    try testing.expectEqualStrings("first", bodyOf(third));
+    try expectEof(&old_reader.interface);
+    // The newer one survived.
+    try testSend(io, &newer, request);
+    alloc.free(try testReadResponse(alloc, &newer_reader.interface, false));
 }

@@ -55,6 +55,15 @@ pub const Head = struct {
     content_length: ?u64 = null,
     chunked: bool = false,
     expect_continue: bool = false,
+    /// `Connection: close` was sent.
+    close: bool = false,
+
+    /// Whether another request may follow this one on the same connection.
+    /// Chunked bodies are never reused: the loop reads them without knowing
+    /// where they end, so bytes of a following request would be lost.
+    pub fn reusable(self: Head) bool {
+        return !self.http10 and !self.close and !self.chunked;
+    }
 
     pub fn hasBody(self: Head) bool {
         return self.chunked or (self.content_length orelse 0) > 0;
@@ -135,6 +144,11 @@ pub fn parseHead(head: []const u8) HeadError!Head {
             saw_te = true;
             if (!std.ascii.eqlIgnoreCase(value, "chunked")) return error.UnsupportedTransferEncoding;
             result.chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            var tokens = std.mem.splitScalar(u8, value, ',');
+            while (tokens.next()) |t| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t"), "close")) result.close = true;
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
             if (!std.ascii.eqlIgnoreCase(value, "100-continue")) return error.ExpectationFailed;
             result.expect_continue = true;
@@ -287,6 +301,14 @@ test "http_parse: bad requests are rejected" {
     const ok = try parseHead("PUT / HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 4\r\nExpect: 100-continue\r\n\r\n");
     try std.testing.expectEqual(@as(?u64, 4), ok.content_length);
     try std.testing.expect(ok.expect_continue);
+}
+
+test "http_parse: which requests allow the connection to be reused" {
+    try std.testing.expect((try parseHead("GET / HTTP/1.1\r\n\r\n")).reusable());
+    try std.testing.expect((try parseHead("GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")).reusable());
+    try std.testing.expect(!(try parseHead("GET / HTTP/1.0\r\n\r\n")).reusable());
+    try std.testing.expect(!(try parseHead("GET / HTTP/1.1\r\nConnection: TE, Close\r\n\r\n")).reusable());
+    try std.testing.expect(!(try parseHead("PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).reusable());
 }
 
 test "http_parse: header size and count limits" {

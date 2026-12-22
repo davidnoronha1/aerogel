@@ -308,7 +308,11 @@ fn httpTestExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, raw_req: []
 
     var wbuf: [4096]u8 = undefined;
     var writer = stream.writer(io, &wbuf);
-    try writer.interface.writeAll(raw_req);
+    // The reply is read until EOF, so ask for the connection to be closed.
+    const line_end = std.mem.indexOf(u8, raw_req, "\r\n").? + 2;
+    try writer.interface.writeAll(raw_req[0..line_end]);
+    try writer.interface.writeAll("Connection: close\r\n");
+    try writer.interface.writeAll(raw_req[line_end..]);
     try writer.interface.flush();
 
     var rbuf: [8192]u8 = undefined;
