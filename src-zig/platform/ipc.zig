@@ -38,6 +38,24 @@ pub fn connect(path: []const u8) !handle.Handle {
     return impl.connect(path);
 }
 
+pub const ListenError = error{ AddressInUse, AccessDenied, AddressUnavailable, AddressFamilyUnsupported, Unsupported };
+
+pub const LoopbackListener = struct {
+    handle: handle.Handle,
+    port: u16,
+    /// Holds `[::1]:port` (bound, not listening), or null without IPv6.
+    guard: ?handle.Handle,
+};
+
+/// Listen on `127.0.0.1:port` (0: any), with SO_REUSEADDR so a restart can
+/// take the port back, but never SO_REUSEPORT, so two servers cannot share it.
+/// Browsers resolve `localhost` and `*.localhost` to `::1` too, so the same
+/// port is reserved there: otherwise another local process could bind it and
+/// answer for our origin. `error.AddressInUse` if either is taken.
+pub fn listenLoopback(port: u16) ListenError!LoopbackListener {
+    return impl.listenLoopback(port);
+}
+
 /// Accept one pending connection on a non-blocking stream listener (the
 /// control socket, or the daemon's TCP listener), or null. The returned
 /// handle is close-on-exec, so spawned browsers never inherit it.
@@ -101,4 +119,17 @@ test "ipc: instance lock" {
     var l2 = try InstanceLock.acquire(alloc, path);
     l2.release();
     removeEndpoint(alloc, path);
+}
+
+test "ipc: a loopback port cannot be shared or shadowed on ::1" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const first = try listenLoopback(0);
+    defer {
+        handle.close(first.handle);
+        if (first.guard) |g| handle.close(g);
+    }
+    try std.testing.expectError(error.AddressInUse, listenLoopback(first.port));
+    if (first.guard == null) return;
+    const shadow = std.Io.net.IpAddress{ .ip6 = .loopback(first.port) };
+    try std.testing.expectError(error.AddressInUse, shadow.listen(std.testing.io, .{}));
 }

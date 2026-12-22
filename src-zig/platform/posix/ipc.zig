@@ -75,6 +75,75 @@ pub fn listen(allocator: std.mem.Allocator, path: []const u8) !c.fd_t {
     return fd;
 }
 
+const loopback_backlog = 128;
+
+fn tcpSocket(family: c_uint) !c.fd_t {
+    const fd = c.socket(family, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.AddressFamilyUnsupported;
+    posix_handle.setCloseOnExec(fd);
+    return fd;
+}
+
+fn bindError(rc: c_int) error{ AddressInUse, AccessDenied, AddressUnavailable } {
+    return switch (std.posix.errno(rc)) {
+        .ADDRINUSE => error.AddressInUse,
+        .ACCES => error.AccessDenied,
+        else => error.AddressUnavailable,
+    };
+}
+
+pub fn listenLoopback(port: u16) !@import("../ipc.zig").LoopbackListener {
+    var attempts: u8 = 0;
+    while (true) : (attempts += 1) {
+        const fd = try tcpSocket(c.AF.INET);
+        errdefer _ = c.close(fd);
+        const one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+        var addr: c.sockaddr.in = .{
+            .port = std.mem.nativeToBig(u16, port),
+            .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        };
+        const rc = c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in));
+        if (rc != 0) return bindError(rc);
+        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+        if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.AddressUnavailable;
+        const actual = std.mem.bigToNative(u16, addr.port);
+
+        const guard = guardIp6(actual) catch |err| {
+            // An ephemeral port that is busy on ::1: pick another.
+            if (port == 0 and attempts < 8) {
+                _ = c.close(fd);
+                continue;
+            }
+            return err;
+        };
+        errdefer if (guard) |g| {
+            _ = c.close(g);
+        };
+        if (c.listen(fd, loopback_backlog) != 0) return error.AddressInUse;
+        return .{ .handle = fd, .port = actual, .guard = guard };
+    }
+}
+
+/// Bind `[::1]:port` without SO_REUSEADDR and without listening: connections
+/// there are refused (so clients use 127.0.0.1) and nobody else can bind it.
+fn guardIp6(port: u16) error{AddressInUse}!?c.fd_t {
+    const fd = tcpSocket(c.AF.INET6) catch return null;
+    var loopback: [16]u8 = @splat(0);
+    loopback[15] = 1;
+    const addr: c.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, port),
+        .flowinfo = 0,
+        .addr = loopback,
+        .scope_id = 0,
+    };
+    const rc = c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in6));
+    if (rc == 0) return fd;
+    const in_use = std.posix.errno(rc) == .ADDRINUSE;
+    _ = c.close(fd);
+    return if (in_use) error.AddressInUse else null;
+}
+
 pub fn connect(path: []const u8) !c.fd_t {
     const fd = try streamSocket();
     errdefer _ = c.close(fd);

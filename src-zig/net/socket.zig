@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform/platform.zig");
 const Io = std.Io;
 const net = std.Io.net;
 
@@ -107,19 +108,27 @@ pub const Socket = struct {
 pub const Listener = struct {
     server: net.Server,
     port: u16,
+    guard: ?platform.Handle = null,
 
     pub fn bindAndListen(io: Io, port: u16) !Listener {
-        const ip4 = net.Ip4Address.loopback(port);
-        const addr = net.IpAddress{ .ip4 = ip4 };
-        const server = try addr.listen(io, .{
-            .reuse_address = true,
-        });
-
-        const actual_port = server.socket.address.getPort();
-        return Listener{
-            .server = server,
-            .port = actual_port,
+        const bound = platform.ipc.listenLoopback(port) catch |err| switch (err) {
+            error.Unsupported => return bindStd(io, port),
+            else => return err,
         };
+        return .{
+            .server = .{
+                .socket = .{ .handle = bound.handle, .address = .{ .ip4 = net.Ip4Address.loopback(bound.port) } },
+                .options = undefined, // only read on Windows, which uses `bindStd`
+            },
+            .port = bound.port,
+            .guard = bound.guard,
+        };
+    }
+
+    fn bindStd(io: Io, port: u16) !Listener {
+        const addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(port) };
+        const server = try addr.listen(io, .{});
+        return .{ .server = server, .port = server.socket.address.getPort() };
     }
 
     /// Tries to bind to preferred_port. If preferred_port > 0 and already in use,
@@ -156,6 +165,7 @@ pub const Listener = struct {
     }
 
     pub fn close(self: *Listener, io: Io) void {
+        if (self.guard) |g| platform.handle.close(g);
         self.server.deinit(io);
     }
 };
@@ -164,4 +174,21 @@ pub fn findFreePort(io: Io) u16 {
     var listener = Listener.bindAndListen(io, 0) catch return 9222;
     defer listener.close(io);
     return listener.port;
+}
+
+/// The port an app (or the daemon) asks for when none is configured: the same
+/// every time for one `key` and user, so the page origin, and with it
+/// localStorage, survives restarts. Below the ephemeral ranges.
+pub fn stablePort(key: []const u8) u16 {
+    var h = std.hash.Wyhash.init(platform.process.effectiveUserId());
+    h.update(key);
+    return @intCast(20_000 + h.final() % 10_000);
+}
+
+test "stablePort is deterministic and below the ephemeral range" {
+    try std.testing.expectEqual(stablePort("md-pdf"), stablePort("md-pdf"));
+    try std.testing.expect(stablePort("md-pdf") != stablePort("md-dialog"));
+    for ([_][]const u8{ "", "a", "md-pdf" }) |k| {
+        try std.testing.expect(stablePort(k) >= 20_000 and stablePort(k) < 30_000);
+    }
 }

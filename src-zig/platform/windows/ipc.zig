@@ -51,3 +51,8 @@ pub fn lockAcquire(allocator: std.mem.Allocator, path: []const u8) !H {
 pub fn lockRelease(h: H) void {
     _ = h;
 }
+
+pub fn listenLoopback(port: u16) !@import("../ipc.zig").LoopbackListener {
+    _ = port;
+    return error.Unsupported;
+}

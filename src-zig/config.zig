@@ -72,6 +72,8 @@ pub const Config = struct {
     appId: ?[]const u8 = null,
     appName: ?[]const u8 = null,
     fileServer: bool = true,
+    /// Preferred HTTP port. 0 derives one from the app id (`socket.stablePort`),
+    /// so the origin is the same on every launch.
     port: u16 = 8080,
     appDirectory: ?[]const u8 = null,
     launchBrowser: bool = true,
@@ -230,8 +232,6 @@ pub const Config = struct {
         {
             return error.InvalidBrowser;
         }
-        if (self.port == 0) return error.InvalidPort;
-
         if (self.variantName) |vn| {
             if (std.mem.eql(u8, vn, "package")) {
                 if (self.autoRun) |ar| {
@@ -586,4 +586,21 @@ test "config: load and verify all demo project permissions" {
         try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
         try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
     }
+}
+
+test "config: every app shares one browser profile" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("XDG_DATA_HOME", "/data");
+    var a = try Config.fromSlice(alloc, null, "{\"appId\":\"a\",\"port\":0}", null, null);
+    defer a.deinit();
+    var b = try Config.fromSlice(alloc, null, "{\"appId\":\"b\",\"port\":3000,\"pwa\":true}", null, null);
+    defer b.deinit();
+    const dir_a = try a.browserDataDir(alloc, &env);
+    defer alloc.free(dir_a);
+    const dir_b = try b.browserDataDir(alloc, &env);
+    defer alloc.free(dir_b);
+    try std.testing.expectEqualStrings("/data/aerogel/browser", dir_a);
+    try std.testing.expectEqualStrings(dir_a, dir_b);
 }

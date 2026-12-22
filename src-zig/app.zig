@@ -147,6 +147,9 @@ pub const App = struct {
             self.config.autoRun = if (dup.len == 0) null else dup;
         }
         try self.config.validate();
+        if (self.config.port == 0) {
+            self.config.port = socket_mod.stablePort(self.config.appId orelse self.config.appName orelse "aerogel");
+        }
 
         // 3. First-run installer flow / shortcut verification.
         if (self.config.performInstallOnFirstRun) {

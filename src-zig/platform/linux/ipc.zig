@@ -7,6 +7,7 @@ const posix = @import("../posix/ipc.zig");
 const process = @import("../process.zig");
 
 pub const listen = posix.listen;
+pub const listenLoopback = posix.listenLoopback;
 pub const connect = posix.connect;
 pub const accept = posix.accept;
 pub const removeEndpoint = posix.removeEndpoint;

@@ -26,6 +26,7 @@ const js_api = @import("../browser/js_api.zig");
 const files_mod = @import("../files/grants.zig");
 const FileGrants = files_mod.FileGrants;
 const log_mod = @import("../util/log.zig");
+const socket_mod = @import("../net/socket.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
 const origin_mod = @import("origin.zig");
@@ -413,16 +414,22 @@ pub const Daemon = struct {
         var wake = try platform.event.WakeSignal.init();
         errdefer wake.deinit();
 
+        // A stable port keeps each app's origin, and so its stored data,
+        // across daemon restarts. Derived from the profile the data is in.
+        const preferred_port = if (options.port != 0) options.port else socket_mod.stablePort(profile_dir);
         const http_server = try HTTPServer.init(
             allocator,
             io,
-            options.port,
+            preferred_port,
             "http://localhost:0",
             .{ .disk = "." },
             null,
             null,
         );
         errdefer http_server.deinit();
+        if (http_server.port != preferred_port) {
+            log_mod.logger.warn("[daemon] Port {d} is taken; using {d}. Pages get new origins and will not see stored data until it is free again.", .{ preferred_port, http_server.port });
+        }
 
         const self = try allocator.create(Daemon);
         errdefer allocator.destroy(self);
