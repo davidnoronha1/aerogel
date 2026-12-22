@@ -60,15 +60,7 @@ pub fn installApp(
     const self_path = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(self_path);
 
-    // The exec line is split on unquoted spaces, so every path needs quoting if it has one.
-    const q_self = try path_util.quoteIfSpaced(allocator, self_path);
-    defer allocator.free(q_self);
-    const q_cfg = try path_util.quoteIfSpaced(allocator, abs_config_path);
-    defer allocator.free(q_cfg);
-    const q_wd = try path_util.quoteIfSpaced(allocator, abs_working_dir);
-    defer allocator.free(q_wd);
-
-    const exec_cmd = try std.fmt.allocPrint(allocator, "{s} --config {s} --workingDir {s}", .{ q_self, q_cfg, q_wd });
+    const exec_cmd = try path_util.commandLine(allocator, &.{ self_path, "--config", abs_config_path, "--workingDir", abs_working_dir });
     defer allocator.free(exec_cmd);
 
     // Look for icon in app directory or working directory
