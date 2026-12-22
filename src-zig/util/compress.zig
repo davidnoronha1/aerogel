@@ -20,10 +20,14 @@ pub fn compressGzipSlices(
     var out_writer = try std.Io.Writer.Allocating.initCapacity(allocator, init_cap);
     defer out_writer.deinit();
 
-    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var comp = try std.compress.flate.Compress.init(
+    // Keep both the flate window and the ~224 KB Compress struct off the stack.
+    const window_buf = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(window_buf);
+    const comp = try allocator.create(std.compress.flate.Compress);
+    defer allocator.destroy(comp);
+    comp.* = try std.compress.flate.Compress.init(
         &out_writer.writer,
-        &window_buf,
+        window_buf,
         .gzip,
         opts,
     );
@@ -51,8 +55,11 @@ pub fn compressGzip(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
 pub fn decompressGzip(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
     var in_reader: std.Io.Reader = .fixed(compressed);
-    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var decomp = std.compress.flate.Decompress.init(&in_reader, .gzip, &window_buf);
+    const window_buf = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(window_buf);
+    const decomp = try allocator.create(std.compress.flate.Decompress);
+    defer allocator.destroy(decomp);
+    decomp.* = std.compress.flate.Decompress.init(&in_reader, .gzip, window_buf);
 
     var out_writer: std.Io.Writer.Allocating = .init(allocator);
     defer out_writer.deinit();
