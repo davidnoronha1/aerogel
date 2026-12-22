@@ -8,6 +8,8 @@ Standalone mode (`aerogel --config ...`) continues to work unchanged.
 
 ## 1. Architecture
 
+One Chromium profile serves everything in each mode: standalone apps share `<data>/aerogel/browser` and the daemon uses `<data>/aerogel/daemon-browser`. No app or launch creates its own. The two are separate because Chromium allows one browser process per profile, and the daemon drives its browser over its own CDP pipe.
+
 Implemented as the `aerogel daemon` subcommand on the existing `aerogel` binary (rather than a separate `aerogeld` executable) to avoid duplicating build targets, packaging logic, and dependencies. Both `aerogel` and `aerogel-prod` default to stripped `ReleaseSmall` (~722 KB); `aerogel-debug` stays `Debug` (~30 MB). Client autostart prefers a sibling `aerogel-prod`, then `aerogel`.
 
 One long-lived `aerogel daemon` process owns:
@@ -28,7 +30,7 @@ One long-lived `aerogel daemon` process owns:
    - Evaluated Zig 0.17.1's `std.Io.Uring` backend, which is not wired into `std.process.Init` by default and depends on kernel `io_uring` being enabled (often disabled in hardened containers); a small explicit `poll()` loop is simpler, portable across Linux kernels, and avoids fiber/runtime overhead.
    - Window opening (`PendingLaunch` state machine in `src-zig/daemon/daemon.zig`) uses non-blocking `cdp.sendAsync` callbacks so `Page.navigate` and `PWA.install` never deadlock the single event loop while Chromium fetches HTTP/WebSocket resources from the daemon.
 2. **One Chromium instance** with an isolated profile (`$XDG_DATA_HOME/aerogel/daemon-browser` or `--profile-dir`), launched lazily on the first `launch` request with `--remote-debugging-pipe` and `--no-startup-window`.
-3. **One HTTP server** bound to `127.0.0.1:<port>` (ephemeral port by default, or `--port`) with a top-level `Host`-header router (`daemon_router`).
+3. **One HTTP server** bound to `127.0.0.1:<port>` (`--port`, else a port in 20000–29999 derived from the profile directory, so origins survive restarts; if it is taken, the next 50 and then any port, with a warning). The same port is reserved on `[::1]`, because Chromium resolves `*.localhost` to both with a top-level `Host`-header router (`daemon_router`).
    - Each app gets an unbound `HTTPServer` (`HTTPServer.initUnbound`) mounted with `bridge_mount.mountWithOptions(..., .{ .exact_origin = true, .ws_upgrade_cb = ... })` and the standard static file server, reusing HTML shim injection, manifest rewriting, mtime-keyed gzip caching (4 MB bounded cap; flate window and ~224 KB `Compress` struct are heap-allocated off-stack), CSP headers, and `isPathAllowed`.
 4. **Per-app native modules, file grants & Landlock worker threads** (explicit 512 KB stack; `std_options.signal_stack_size = null` removes Zig's 256 KB `.tdata` TLS block per thread):
    - Loaded lazily via `dlopen` (`NativeCapability.load`) the first time an app is launched.
@@ -41,6 +43,8 @@ One long-lived `aerogel daemon` process owns:
 ---
 
 ## 2. Origin & Security Model
+
+- **Port squatting.** The port is predictable. A local process that takes it first only forces the daemon onto another port (new origins, so stored data is not visible until it is free). It could, however, serve its own page at the old origin to a window or installed PWA shortcut that still points there, and that page could read what the origin had stored in the shared profile. It gets no bridge secret or file token: those are injected per window by the daemon over CDP, and the daemon only opens its own port.
 
 - Each app gets a distinct origin: `http://<slug>.localhost:<port>`.
   - `<slug>` is a DNS-safe label (≤ 63 chars) derived from `appId` by `src-zig/daemon/origin.zig`. Already-clean lowercase DNS labels (including UUIDs and names like `md-pdf`) pass through verbatim; anything else is normalized and suffixed with an 8-hex Wyhash so distinct app IDs cannot collide.
