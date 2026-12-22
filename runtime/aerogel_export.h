@@ -230,11 +230,19 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
 // compiles accessors from it. This is what replaces protoc / protobufjs-cli:
 // the schema ships at runtime, derived from the very structs the C code uses.
 
-#define AEROGEL_MESSAGE(Name, FIELDS) AEROGEL_MESSAGE_DEF(Name, FIELDS)
+#define F  AG_INIT_F
+#define M  AG_INIT_M
+#define A  AG_INIT_A
+#define AS AG_INIT_AS
+#define AEROGEL_MESSAGE(Name, ...) AEROGEL_MESSAGE_DEF(Name, __VA_ARGS__)
 #include "schema.h"
 #undef AEROGEL_MESSAGE
+#undef F
+#undef M
+#undef A
+#undef AS
 
-#define AEROGEL_MESSAGE(Name, FIELDS) &Name##__desc,
+#define AEROGEL_MESSAGE(Name, ...) &Name##__desc,
 static ag_msg *const __aerogel_msg_defs[] = {
 #include "schema.h"
     NULL
@@ -247,7 +255,7 @@ ag_msg *const *__aerogel_export_messages(void) {
     static bool registered = false;
     if (!registered) {
         registered = true;
-#define AEROGEL_MESSAGE(Name, FIELDS) Name##__register();
+#define AEROGEL_MESSAGE(Name, ...) Name##__register();
 #include "schema.h"
 #undef AEROGEL_MESSAGE
     }

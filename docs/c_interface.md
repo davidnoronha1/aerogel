@@ -35,9 +35,9 @@ Message Buffer Layout (Contiguous Memory):
 
 ## 2. Schema Declaration System (`schema.h`)
 
-Schemas in Aerogel are declared once using the `FIELDS` macro pattern. The header `runtime/aerogel.h` uses double expansion:
-1. First expansion defines the native C `struct`.
-2. Second expansion computes field metadata, types, and byte offsets using compiler `offsetof()`.
+Each message is declared once, as `AEROGEL_MESSAGE(name, fields...)`. `runtime/aerogel.h` includes `schema.h` more than once, with `F`, `M`, `A` and `AS` defined differently each time:
+1. First inclusion defines the native C `struct`.
+2. Second inclusion builds field names, types and byte offsets with the compiler's `offsetof()`.
 
 The C compiler is the sole authority on layout and alignment. JavaScript never guesses C struct padding.
 
@@ -53,31 +53,23 @@ The C compiler is the sole authority on layout and alignment. JavaScript never g
 ### Example `schema.h`
 
 ```c
-#ifndef SCHEMA_H
-#define SCHEMA_H
-
 #include "aerogel.h"
 
-#define FIELDS_file_item(F, M, A, AS) \
-    F(u32,  id) \
-    F(str,  name) \
-    F(u64,  size_bytes) \
-    F(bool, is_directory)
+AEROGEL_MESSAGE(file_item,
+    F(u32,  id)
+    F(str,  name)
+    F(u64,  size_bytes)
+    F(bool, is_directory))
 
-#define FIELDS_dir_request(F, M, A, AS) \
-    F(str, path) \
-    F(bool, recursive)
+AEROGEL_MESSAGE(dir_request,
+    F(str, path)
+    F(bool, recursive))
 
-#define FIELDS_dir_response(F, M, A, AS) \
-    F(bool, ok) \
-    F(str,  error_message) \
-    A(file_item, items)
+AEROGEL_MESSAGE(dir_response,
+    F(bool, ok)
+    F(str,  error_message)
+    A(file_item, items))
 
-AEROGEL_MESSAGE(file_item, FIELDS_file_item)
-AEROGEL_MESSAGE(dir_request, FIELDS_dir_request)
-AEROGEL_MESSAGE(dir_response, FIELDS_dir_response)
-
-#endif
 ```
 
 ---
@@ -88,7 +80,6 @@ Native functions receive a pointer to the monotonic arena `aerogel_arena *a`, a 
 
 ```c
 #include "aerogel.h"
-#include "schema.h"
 #include "exported.h"
 
 void read_directory(aerogel_arena *a, const dir_request *in, dir_response *out) {

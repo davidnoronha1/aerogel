@@ -15,27 +15,22 @@
 // null/empty sentinel, which is unambiguous because the root struct occupies it
 // and no tail allocation can ever land there.
 //
-// The layout is never described twice. The FIELDS macro expands once to define
-// the C struct and once to emit a descriptor whose offsets come from offsetof(),
+// The layout is never described twice. One field list per message gives both the
+// C struct and a descriptor whose offsets come from offsetof(),
 // so the compiler is the authority and JavaScript never models C padding rules.
 // The host ships that descriptor to the browser at handshake and the JS side
 // compiles accessors from it at runtime.
 //
-// Usage — in your app's schema.h:
+// Usage — in your app's schema.h, one AEROGEL_MESSAGE per struct, fields inline:
 //
-//     #ifndef APP_FIELDS
-//     #define APP_FIELDS
 //     //   F(type,name) scalar  M(Msg,name) nested  A(Msg,name) msg array  AS(t,name) scalar array
-//     #define FIELDS_scan_result(F, M, A, AS)  <line continuations here>
+//     AEROGEL_MESSAGE(scan_result,
 //         F(bool, ok)
 //         F(u32,  files_scanned)
-//         F(u32,  root_node_id)
-//     #endif
+//         F(u32,  root_node_id))
 //
-//     AEROGEL_MESSAGE(scan_result, FIELDS_scan_result)
-//
-// aerogel.h includes schema.h twice (declarations, then definitions), the same
-// double-include idiom exported.h already uses.
+// schema.h is included several times, each time with F, M, A and AS meaning
+// something else, so it takes no include guard.
 
 #ifndef AEROGEL_H
 #define AEROGEL_H
@@ -96,22 +91,15 @@ struct ag_msg {
 // message declaration macros
 // ---------------------------------------------------------------------------
 //
-// A FIELDS macro takes four callbacks:
+// A message's fields are written with four macros:
 //
 //   F(type, name)        scalar / str / bytes / blob
 //   M(MsgType, name)     nested message, stored inline
 //   A(MsgType, name)     array of messages
 //   AS(scalar, name)     array of scalars
 //
-// Offsets are computed in a generated registration function rather than with
-// offsetof(), because the field callbacks receive only (type, name) and have no
-// way to name the struct they belong to. Taking &_self.field inside a function
-// that *does* know the type gets the same answer from the same compiler.
-
-#define AG_DECL_F(t, n)     aerogel_##t n;
-#define AG_DECL_M(t, n)     t n;
-#define AG_DECL_A(t, n)     aerogel_array n;
-#define AG_DECL_AS(t, n)    aerogel_array n;
+// Each inclusion of schema.h defines them to mean struct members or descriptor
+// entries, so the compiler works out every offset.
 
 #define AG_TYPEID_bool  AG_BOOL
 #define AG_TYPEID_i32   AG_I32
@@ -125,45 +113,37 @@ struct ag_msg {
 #define AG_TYPEID_blob  AG_BLOB
 
 // Pass 1 — struct definition plus the descriptor's forward declaration.
-#define AEROGEL_MESSAGE_DECL(Name, FIELDS)                                          \
-    typedef struct Name {                                                           \
-        FIELDS(AG_DECL_F, AG_DECL_M, AG_DECL_A, AG_DECL_AS)                          \
-    } Name;                                                                         \
+#define AG_DECL_F(t, n)     aerogel_##t n;
+#define AG_DECL_M(t, n)     t n;
+#define AG_DECL_A(t, n)     aerogel_array n;
+#define AG_DECL_AS(t, n)    aerogel_array n;
+
+#define AEROGEL_MESSAGE_DECL(Name, ...)                                             \
+    typedef struct Name { __VA_ARGS__ } Name;                                       \
     extern ag_msg Name##__desc;                                                     \
     void Name##__register(void);
 
-// Field count as a compile-time constant, so the descriptor array is exactly sized.
-#define AG_ONE(a, b) 1,
-#define AG_NFIELDS(FIELDS) \
-    (sizeof((int[]){ FIELDS(AG_ONE, AG_ONE, AG_ONE, AG_ONE) 0 }) / sizeof(int) - 1)
-
-#define AG_SET_COMMON(n) \
-    _f->name = #n; _f->offset = (uint32_t)((char *)&_self.n - (char *)&_self)
-
-#define AG_INIT_F(t, n)  { ag_field *_f = &_fields[_i++]; AG_SET_COMMON(n); \
-                           _f->type = AG_TYPEID_##t; _f->elem_type = 0; _f->msg = NULL; }
-#define AG_INIT_M(t, n)  { ag_field *_f = &_fields[_i++]; AG_SET_COMMON(n); \
-                           _f->type = AG_MSG; _f->elem_type = 0; _f->msg = &t##__desc; }
-#define AG_INIT_A(t, n)  { ag_field *_f = &_fields[_i++]; AG_SET_COMMON(n); \
-                           _f->type = AG_ARRAY; _f->elem_type = AG_MSG; _f->msg = &t##__desc; }
-#define AG_INIT_AS(t, n) { ag_field *_f = &_fields[_i++]; AG_SET_COMMON(n); \
-                           _f->type = AG_ARRAY; _f->elem_type = AG_TYPEID_##t; _f->msg = NULL; }
-
 // Pass 2 — the descriptor itself. Emitted in exactly one translation unit.
-#define AEROGEL_MESSAGE_DEF(Name, FIELDS)                                           \
-    static ag_field Name##__fields[AG_NFIELDS(FIELDS)];                             \
+// AG_SELF is the struct being described.
+#define AG_FIELD(n, type_id, elem_id, message)                                      \
+    { .name = #n, .type = (type_id), .elem_type = (elem_id),                        \
+      .offset = offsetof(AG_SELF, n), .msg = (message) },
+
+#define AG_INIT_F(t, n)     AG_FIELD(n, AG_TYPEID_##t, 0, NULL)
+#define AG_INIT_M(t, n)     AG_FIELD(n, AG_MSG, 0, &t##__desc)
+#define AG_INIT_A(t, n)     AG_FIELD(n, AG_ARRAY, AG_MSG, &t##__desc)
+#define AG_INIT_AS(t, n)    AG_FIELD(n, AG_ARRAY, AG_TYPEID_##t, NULL)
+
+#define AEROGEL_MESSAGE_DEF(Name, ...)                                              \
     ag_msg Name##__desc;                                                            \
     void Name##__register(void) {                                                   \
-        Name _self;                                                                 \
-        ag_field *_fields = Name##__fields;                                         \
-        unsigned _i = 0;                                                            \
-        FIELDS(AG_INIT_F, AG_INIT_M, AG_INIT_A, AG_INIT_AS)                          \
+        typedef Name AG_SELF;                                                       \
+        static ag_field fields[] = { __VA_ARGS__ };                                 \
         Name##__desc.name     = #Name;                                              \
         Name##__desc.size     = (uint32_t)sizeof(Name);                             \
         Name##__desc.align    = (uint32_t)_Alignof(Name);                           \
-        Name##__desc.n_fields = _i;                                                 \
-        Name##__desc.fields   = Name##__fields;                                     \
-        (void)_self;                                                                \
+        Name##__desc.n_fields = (uint32_t)(sizeof fields / sizeof fields[0]);       \
+        Name##__desc.fields   = fields;                                             \
     }
 
 // ---------------------------------------------------------------------------
@@ -442,8 +422,16 @@ static inline bool ag_read_str(const uint8_t *buf, aerogel_str s, char *dst, siz
 
 // Every translation unit gets the struct definitions; the descriptors themselves
 // are emitted once, by aerogel_export.h.
-#define AEROGEL_MESSAGE(Name, FIELDS) AEROGEL_MESSAGE_DECL(Name, FIELDS)
+#define F  AG_DECL_F
+#define M  AG_DECL_M
+#define A  AG_DECL_A
+#define AS AG_DECL_AS
+#define AEROGEL_MESSAGE(Name, ...) AEROGEL_MESSAGE_DECL(Name, __VA_ARGS__)
 #include "schema.h"
 #undef AEROGEL_MESSAGE
+#undef F
+#undef M
+#undef A
+#undef AS
 
 #endif // AEROGEL_H

@@ -28,7 +28,7 @@ my-microapp/
 ## 2. Obtaining Aerogel Headers
 
 Native Aerogel microapps require two core header files located in the `runtime/` directory:
-- **`aerogel.h`**: The flat memory arena allocator, wire types, and `FIELDS` macro expansions.
+- **`aerogel.h`**: The flat memory arena allocator, wire types, and the `AEROGEL_MESSAGE` macros.
 - **`aerogel_export.h`**: The export table dispatcher and host ABI glue.
 
 When compiling your native library, add the `runtime/` path to your compiler include directories:
@@ -100,33 +100,25 @@ Create `aerogel.cfg.json` in the root of your microapp:
 Define input and output message structures:
 
 ```c
-#ifndef SCHEMA_H
-#define SCHEMA_H
-
 #include "aerogel.h"
 
 // Define a request struct
-#define FIELDS_calc_request(F, M, A, AS) \
-    F(u32, count) \
-    F(f64, multiplier)
+AEROGEL_MESSAGE(calc_request,
+    F(u32, count)
+    F(f64, multiplier))
 
 // Define an item struct
-#define FIELDS_data_item(F, M, A, AS) \
-    F(u32, id) \
-    F(str, label) \
-    F(f64, value)
+AEROGEL_MESSAGE(data_item,
+    F(u32, id)
+    F(str, label)
+    F(f64, value))
 
 // Define a response struct
-#define FIELDS_calc_response(F, M, A, AS) \
-    F(bool, ok) \
-    F(str,  message) \
-    A(data_item, items)
+AEROGEL_MESSAGE(calc_response,
+    F(bool, ok)
+    F(str,  message)
+    A(data_item, items))
 
-AEROGEL_MESSAGE(calc_request, FIELDS_calc_request)
-AEROGEL_MESSAGE(data_item, FIELDS_data_item)
-AEROGEL_MESSAGE(calc_response, FIELDS_calc_response)
-
-#endif
 ```
 
 ---
@@ -137,7 +129,6 @@ Implement exported functions using the monotonic arena:
 
 ```c
 #include "aerogel.h"
-#include "schema.h"
 #include "exported.h"
 
 void calculate_stats(aerogel_arena *a, const calc_request *in, calc_response *out) {

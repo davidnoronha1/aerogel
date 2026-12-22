@@ -154,38 +154,33 @@ Traditional foreign function interfaces (FFI) and RPC libraries suffer from seve
 
 Aerogel solves these challenges by storing entire messages inside a **single contiguous memory buffer**:
 - **Offset-Based References**: Strings (`aerogel_str`), byte slices (`aerogel_bytes`), and arrays (`aerogel_array`) are represented as `{ uint32_t off; uint32_t len; }` offsets relative to the start of the message buffer—never raw memory pointers.
-- **Double-Expansion `FIELDS` Macro**: A single schema macro in `schema.h` defines both the standard C `struct` layout and automatically extracts byte offsets using the C compiler's `offsetof()`. The C compiler remains the sole authority on layout and struct padding.
+- **One Field List per Message**: `AEROGEL_MESSAGE(name, fields...)` in `schema.h` defines both the standard C `struct` layout and automatically extracts byte offsets using the C compiler's `offsetof()`. The C compiler remains the sole authority on layout and struct padding.
 - **Zero-Decode Frontend Access**: When the browser receives the message buffer, JavaScript views are instantiated directly over `ArrayBuffer` and `DataView`. Reading a string or array computes `buffer.slice(off, off + len)` on access with zero upfront deserialization.
 - **Single-Reset Cleanup**: When the function finishes, the entire response buffer is reclaimed in a single free (`__aerogel_free_ptr`), guaranteeing zero memory leaks.
 
 ### Schema Definition (`schema.h`)
 
 ```c
-#ifndef SCHEMA_H
-#define SCHEMA_H
+AEROGEL_MESSAGE(node_request,
+    F(u32, node_id))
 
-#define FIELDS_node_request(F, M, A, AS) \
-    F(u32, node_id)
+AEROGEL_MESSAGE(node_child,
+    F(u32,  node_id)
+    F(str,  name)
+    F(u64,  size)
+    F(bool, is_dir))
 
-#define FIELDS_node_child(F, M, A, AS) \
-    F(u32,  node_id) \
-    F(str,  name) \
-    F(u64,  size) \
-    F(bool, is_dir)
+AEROGEL_MESSAGE(node_response,
+    F(bool, ok)
+    F(str,  error)
+    A(node_child, children))
 
-#define FIELDS_node_response(F, M, A, AS) \
-    F(bool, ok) \
-    F(str,  error) \
-    A(node_child, children)
-
-#endif
 ```
 
 ### Native Implementation (`native/src/api.c`)
 
 ```c
 #include "aerogel.h"
-#include "schema.h"
 #include "exported.h"
 
 void get_tree_node(aerogel_arena *a, const node_request *in, node_response *out) {
@@ -231,7 +226,7 @@ Comprehensive guides and specifications:
 - **[Front-End-Only Web Apps (`aerogel app`)](docs/web_app.md)**: Serve a plain web folder in a window or install it and open a file in it, with no bridge, shim or secret.
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
 - **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware/routes to `HTTPServer`, and package/install custom host executables.
-- **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, `FIELDS` macro expansions, wire types, and export dispatchers.
+- **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, the `AEROGEL_MESSAGE` macros, wire types, and export dispatchers.
 - **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
 
 ---
