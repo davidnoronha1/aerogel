@@ -72,7 +72,7 @@ pub const BridgeMount = struct {
             }
             break :blk std.fmt.bufPrint(&url_buf, "ws://localhost:{d}{s}", .{ server.port, bridge_mod.WsPath }) catch "";
         };
-        const js = try js_api.buildJSApiSource(self.allocator, url, server.origin, null);
+        const js = try js_api.buildJSApiSourceWithLaunch(self.allocator, url, server.origin, null, self.bridge.launch_args_json);
         errdefer self.allocator.free(js);
         const origin = try self.allocator.dupe(u8, server.origin);
 

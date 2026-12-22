@@ -23,6 +23,7 @@ const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const sandbox_mod = @import("../security/sandbox.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
+const launch_args = @import("launch_args.zig");
 const BuiltinFs = builtin_fs_mod.BuiltinFs;
 const js_api = @import("../browser/js_api.zig");
 const files_mod = @import("../files/grants.zig");
@@ -202,91 +203,6 @@ const PendingLaunch = struct {
     }
 };
 
-/// One granted launch-argument file, exposed to the page in `launchArgs.files`.
-const LaunchFileGrant = struct {
-    path: []const u8,
-    token: []const u8,
-    etag: []const u8,
-    size: u64,
-    mtimeMs: i64,
-    mode: u32,
-    read: bool,
-    write: bool,
-};
-
-const LaunchPayloadJson = struct {
-    launchId: u64,
-    argv: []const []const u8,
-    cwd: ?[]const u8 = null,
-    env: ?std.json.ArrayHashMap([]const u8) = null,
-    reused: bool = false,
-    instanceKey: ?[]const u8 = null,
-    /// File grants for launcher-resolved file arguments. Omitted when empty.
-    /// Each token resolves at `<origin>/_aerogel/file/<token>`.
-    files: ?[]const LaunchFileGrant = null,
-};
-
-/// Grant `entries` into `registry` under `scope`. Failures (missing file, not
-/// a regular file, unreadable, OOM) are logged and skipped; launch-argument
-/// grants are best-effort and must never prevent a window from opening.
-/// Strings in the returned slice are allocated from `allocator` (typically a
-/// per-launch arena).
-fn grantLaunchFiles(
-    allocator: std.mem.Allocator,
-    slug: []const u8,
-    registry: *FileGrants,
-    entries: []const protocol.LaunchFile,
-    scope: u64,
-) []LaunchFileGrant {
-    var out: std.ArrayList(LaunchFileGrant) = .empty;
-    for (entries) |entry| {
-        if (entry.path.len == 0) continue;
-        if (!std.fs.path.isAbsolute(entry.path)) {
-            log_mod.logger.warn("[daemon:{s}] Skipping non-absolute launch file path '{s}'", .{ slug, entry.path });
-            continue;
-        }
-        if (entry.read == false and entry.write == false) continue;
-
-        const info = registry.grantWithInfoScoped(entry.path, .{
-            .read = entry.read,
-            .write = entry.write,
-        }, scope) catch |err| {
-            log_mod.logger.warn("[daemon:{s}] Refusing to grant launch file '{s}': {any}", .{ slug, entry.path, err });
-            continue;
-        };
-        const path_copy = allocator.dupe(u8, info.path) catch {
-            registry.allocator.free(info.path);
-            continue;
-        };
-        registry.allocator.free(info.path);
-        const token_copy = allocator.dupe(u8, &info.token) catch {
-            allocator.free(path_copy);
-            continue;
-        };
-        var etag_buf: [96]u8 = undefined;
-        const etag_copy = allocator.dupe(u8, info.identity.formatTag(&etag_buf)) catch {
-            allocator.free(path_copy);
-            allocator.free(token_copy);
-            continue;
-        };
-        out.append(allocator, .{
-            .path = path_copy,
-            .token = token_copy,
-            .etag = etag_copy,
-            .size = info.identity.size,
-            .mtimeMs = info.identity.mtimeMs(),
-            .mode = info.mode,
-            .read = entry.read,
-            .write = entry.write,
-        }) catch {
-            allocator.free(path_copy);
-            allocator.free(token_copy);
-            allocator.free(etag_copy);
-            continue;
-        };
-    }
-    return out.toOwnedSlice(allocator) catch &.{};
-}
 
 /// Append positional `argv` files when the app config opts in via
 /// `"launch": { "grantArgFiles": "read" | "read_write" }`. Default is `none`.
@@ -1558,9 +1474,9 @@ pub const Daemon = struct {
             _ = app.files.revokeScope(grant_scope);
         };
 
-        const granted_files = grantLaunchFiles(a, app.slug, app.files, launch_file_entries.items, grant_scope);
+        const granted_files = launch_args.grantFiles(a, app.slug, app.files, launch_file_entries.items, grant_scope);
 
-        const launch_payload = LaunchPayloadJson{
+        const launch_payload = launch_args.LaunchPayload{
             .launchId = launch_id,
             .argv = argv_slice,
             .cwd = req.cwd,
@@ -2076,7 +1992,7 @@ test "daemon: launch-argument files are granted and exposed in launchArgs" {
         .{ .path = "doc.pdf", .read = true }, // relative -> skipped
         .{ .path = dir_abs, .read = true }, // directory -> skipped
     };
-    const grants = grantLaunchFiles(a, app_a.slug, app_a.files, &requested, 9);
+    const grants = launch_args.grantFiles(a, app_a.slug, app_a.files, &requested, 9);
     try std.testing.expectEqual(@as(usize, 1), grants.len);
     try std.testing.expectEqualStrings(file_abs, grants[0].path);
     try std.testing.expectEqual(@as(u64, "%PDF-1.4 launch arg".len), grants[0].size);
@@ -2084,7 +2000,7 @@ test "daemon: launch-argument files are granted and exposed in launchArgs" {
     try std.testing.expect(grants[0].read and grants[0].write);
 
     // Serialized launchArgs.files carries the token/etag metadata.
-    const payload = LaunchPayloadJson{
+    const payload = launch_args.LaunchPayload{
         .launchId = 1,
         .argv = &.{file_abs},
         .cwd = dir_abs,

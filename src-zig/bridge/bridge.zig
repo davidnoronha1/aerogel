@@ -360,6 +360,10 @@ pub const BridgeServer = struct {
     io: std.Io,
     native: ?*NativeCapability,
     files: ?*FileGrants = null,
+    /// `launchArgs` JSON for the page, set before the first page loads.
+    /// Null outside a launch that carries files. Borrowed: the caller keeps it
+    /// alive until the server stops.
+    launch_args_json: ?[]const u8 = null,
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
     /// follow the native library's, see `functionList`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,

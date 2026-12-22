@@ -21,6 +21,7 @@ const protocol = @import("protocol.zig");
 const socket_util = @import("socket_util.zig");
 const app_mod = @import("../app.zig");
 const files_mod = @import("../files/grants.zig");
+const launch_args = @import("launch_args.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 
@@ -345,14 +346,51 @@ fn ensureDaemonRunning(
     return error.DaemonStartTimeout;
 }
 
+/// Grants the launcher's explicit files in this process and sets `launchArgs`
+/// for the page, the same JSON a daemon window receives, so a page works
+/// unchanged in standalone mode. Files are resolved against `options.cwd`.
+fn attachStandaloneFiles(
+    arena: std.mem.Allocator,
+    init: std.process.Init,
+    app: *app_mod.App,
+    options: LaunchOptions,
+) !void {
+    const cwd: []const u8 = if (options.cwd) |c|
+        c
+    else
+        try std.process.currentPathAlloc(init.io, arena);
+    const resolved = try resolveLaunchFiles(arena, options.files, cwd);
+    const entries = try arena.alloc(protocol.LaunchFile, resolved.len);
+    for (resolved, 0..) |f, i| entries[i] = .{ .path = f.path, .read = true, .write = f.granted == .read_write };
+
+    const registry = app.files orelse return error.FileGrantsUnavailable;
+    const granted = launch_args.grantFiles(arena, app.config.appId orelse "app", registry, entries, 0);
+    const payload = launch_args.LaunchPayload{
+        .launchId = 1,
+        .argv = options.argv,
+        .cwd = cwd,
+        .files = if (granted.len > 0) granted else null,
+    };
+    const json = try std.fmt.allocPrint(arena, "{f}", .{
+        std.json.fmt(payload, .{ .emit_null_optional_fields = false }),
+    });
+    if (app.bridge) |b| b.launch_args_json = json;
+}
+
 fn runStandaloneFallback(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     const allocator = init.gpa;
+    // Declared before the app so it outlives it: the page reads the launch JSON
+    // while the server runs.
+    var args_arena = std.heap.ArenaAllocator.init(allocator);
+    defer args_arena.deinit();
+
     const app = try app_mod.App.init(init, .{
         .config_path = options.config_path,
         .variant = options.variant,
         .working_dir = options.app_dir,
     });
     defer app.deinit();
+    if (options.files.len > 0) try attachStandaloneFiles(args_arena.allocator(), init, app, options);
     try app.run();
 
     return .{
