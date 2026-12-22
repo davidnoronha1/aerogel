@@ -11,6 +11,8 @@ const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
 const daemon_mod = @import("daemon.zig");
 const Daemon = daemon_mod.Daemon;
+const apps_mod = @import("hosted_app.zig");
+const DaemonApp = apps_mod.DaemonApp;
 
 pub const LaunchStage = enum {
     pwa_launch_try,
@@ -51,6 +53,33 @@ pub const PendingLaunch = struct {
     stage: LaunchStage,
     pending_cdp_id: u32 = 0,
     deadline_ms: i64,
+
+    /// A launch of `app` waiting on the browser, with no client or window yet.
+    /// Takes over `shim_source` only if it succeeds.
+    pub fn create(allocator: std.mem.Allocator, app: *const DaemonApp, app_url: []const u8, shim_source: []u8) !*PendingLaunch {
+        const app_slug = try allocator.dupe(u8, app.slug);
+        errdefer allocator.free(app_slug);
+        const app_id = try allocator.dupe(u8, app.app_id);
+        errdefer allocator.free(app_id);
+        const origin = try allocator.dupe(u8, app.origin);
+        errdefer allocator.free(origin);
+        const url = try allocator.dupe(u8, app_url);
+        errdefer allocator.free(url);
+
+        const self = try allocator.create(PendingLaunch);
+        self.* = .{
+            .allocator = allocator,
+            .client_fd = platform.invalid_handle,
+            .app_slug = app_slug,
+            .app_id = app_id,
+            .origin = origin,
+            .app_url = url,
+            .shim_source = shim_source,
+            .stage = .create_target,
+            .deadline_ms = time_mod.milliTimestamp() + 15_000,
+        };
+        return self;
+    }
 
     pub fn closeClient(self: *PendingLaunch) void {
         if (platform.handle.isValid(self.client_fd)) {
@@ -733,53 +762,20 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
         return false;
     };
 
-    const pl = self.allocator.create(PendingLaunch) catch {
+    const pl = PendingLaunch.create(self.allocator, app, app_url, shim_source) catch {
         self.allocator.free(shim_source);
         self.writeError(fd, "oom", "OutOfMemory");
         return false;
     };
-    pl.* = .{
-        .allocator = self.allocator,
-        .client_fd = fd,
-        .app_slug = self.allocator.dupe(u8, app.slug) catch {
-            self.allocator.free(shim_source);
-            self.allocator.destroy(pl);
-            self.writeError(fd, "oom", "OutOfMemory");
-            return false;
-        },
-        .app_id = self.allocator.dupe(u8, app.app_id) catch {
-            self.allocator.free(pl.app_slug);
-            self.allocator.free(shim_source);
-            self.allocator.destroy(pl);
-            self.writeError(fd, "oom", "OutOfMemory");
-            return false;
-        },
-        .origin = self.allocator.dupe(u8, app.origin) catch {
-            self.allocator.free(pl.app_id);
-            self.allocator.free(pl.app_slug);
-            self.allocator.free(shim_source);
-            self.allocator.destroy(pl);
-            self.writeError(fd, "oom", "OutOfMemory");
-            return false;
-        },
-        .app_url = self.allocator.dupe(u8, app_url) catch {
-            self.allocator.free(pl.origin);
-            self.allocator.free(pl.app_id);
-            self.allocator.free(pl.app_slug);
-            self.allocator.free(shim_source);
-            self.allocator.destroy(pl);
-            self.writeError(fd, "oom", "OutOfMemory");
-            return false;
-        },
-        .shim_source = shim_source,
-        .instance_key = if (req.instanceKey) |ik|
-            (if (ik.len > 0) (self.allocator.dupe(u8, ik) catch null) else null)
-        else
-            null,
-        .grant_scope = grant_scope,
-        .stage = if (app.config.pwa) .pwa_launch_try else .create_target,
-        .deadline_ms = time_mod.milliTimestamp() + 15_000,
-    };
+    // Until the launch is queued, `fd` stays the caller's: `pl` does not have it.
+    var queued = false;
+    defer if (!queued) pl.deinit();
+
+    if (req.instanceKey) |ik| {
+        if (ik.len > 0) pl.instance_key = self.allocator.dupe(u8, ik) catch null;
+    }
+    pl.grant_scope = grant_scope;
+    if (app.config.pwa) pl.stage = .pwa_launch_try;
 
     const CreateParams = struct { url: []const u8, newWindow: bool = true };
     const send_res = blk: {
@@ -800,19 +796,16 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
         });
     };
 
-    const cdp_id = send_res catch |err| {
-        pl.client_fd = platform.invalid_handle;
-        pl.deinit();
+    pl.pending_cdp_id = send_res catch |err| {
         self.writeError(fd, "window_open_failed", @errorName(err));
         return false;
     };
-    pl.pending_cdp_id = cdp_id;
     self.pending_launches.append(self.allocator, pl) catch {
-        pl.client_fd = platform.invalid_handle;
-        pl.deinit();
         self.writeError(fd, "oom", "OutOfMemory");
         return false;
     };
+    pl.client_fd = fd;
+    queued = true;
     scope_owned = true;
     return true;
 }
