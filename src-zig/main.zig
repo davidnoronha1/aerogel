@@ -433,4 +433,5 @@ test {
     _ = @import("daemon/http_parse.zig");
     _ = @import("daemon/http_conn.zig");
     _ = @import("daemon/worker.zig");
+    _ = @import("utils.zig");
 }

@@ -93,3 +93,6 @@ pub const installer = installer_mod;
 pub const daemon = daemon_mod;
 pub const client = client_mod;
 pub const daemon_protocol = daemon_protocol_mod;
+
+/// Path, asset-directory and port helpers for launchers.
+pub const utils = @import("utils.zig");
