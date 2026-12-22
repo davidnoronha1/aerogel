@@ -22,6 +22,8 @@ const bridge_mount = @import("../bridge/http_mount.zig");
 const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const sandbox_mod = @import("../security/sandbox.zig");
+const builtin_fs_mod = @import("../files/builtin_fs.zig");
+const BuiltinFs = builtin_fs_mod.BuiltinFs;
 const js_api = @import("../browser/js_api.zig");
 const files_mod = @import("../files/grants.zig");
 const FileGrants = files_mod.FileGrants;
@@ -71,6 +73,9 @@ const DaemonApp = struct {
     config: Config,
 
     native_cap: ?NativeCapability = null,
+    /// Built-in `fs_*` functions, if the config opts in. Runs on `worker_thread`,
+    /// inside the worker's Landlock sandbox when that is enabled.
+    builtin_fs: ?*BuiltinFs = null,
     /// Per-app file-grant registry. Created with the app, wired into the app's
     /// bridge (native `grant_file` callbacks and `/_aerogel/file/<token>` on
     /// this app's origin), and freed on unload. Tokens never resolve on another
@@ -85,12 +90,19 @@ const DaemonApp = struct {
 
     fn workerMain(self: *DaemonApp) void {
         if (self.config.permissions.sandbox.enabled) {
+            const extra = if (self.builtin_fs) |b| b.sandboxPaths(self.allocator) catch null else null;
+            defer if (extra) |e| {
+                self.allocator.free(e.read);
+                self.allocator.free(e.write);
+            };
             sandbox_mod.applySandbox(
                 self.allocator,
                 self.io,
                 self.config.permissions.sandbox,
                 self.config.allowedPaths,
                 self.working_dir,
+                if (extra) |e| e.read else @as([]const []const u8, &.{}),
+                if (extra) |e| e.write else @as([]const []const u8, &.{}),
             ) catch |err| {
                 log_mod.logger.warn("[daemon:{s}] Failed to apply Landlock sandbox: {any}", .{ self.slug, err });
             };
@@ -101,7 +113,7 @@ const DaemonApp = struct {
     }
 
     fn startWorker(self: *DaemonApp) !void {
-        if (self.native_cap == null or self.worker_thread != null) return;
+        if ((self.native_cap == null and self.builtin_fs == null) or self.worker_thread != null) return;
         self.bridge.managed_lifecycle = true;
         self.bridge.stopping.store(false, .release);
         self.worker_thread = try std.Thread.spawn(.{ .stack_size = WORKER_STACK_SIZE }, workerMain, .{self});
@@ -124,6 +136,7 @@ const DaemonApp = struct {
 
         self.sub_server.deinit();
         self.bridge.deinit();
+        if (self.builtin_fs) |b| b.deinit();
         self.files.deinit();
         if (self.native_cap) |*nc| nc.deinit();
         self.config.deinit();
@@ -1379,6 +1392,14 @@ pub const Daemon = struct {
         const app = try self.allocator.create(DaemonApp);
         errdefer self.allocator.destroy(app);
 
+        var builtin_fs: ?*BuiltinFs = null;
+        if (cfg.builtinFs) |bc| {
+            builtin_fs = BuiltinFs.init(self.allocator, abs_wd, bc, app_files) catch |err| blk: {
+                log_mod.logger.err("[daemon:{s}] builtinFs disabled: {any}", .{ slug, err });
+                break :blk null;
+            };
+        }
+
         app.* = .{
             .allocator = self.allocator,
             .io = self.io,
@@ -1390,6 +1411,7 @@ pub const Daemon = struct {
             .working_dir = abs_wd,
             .config = cfg,
             .native_cap = native_cap,
+            .builtin_fs = builtin_fs,
             .files = app_files,
             .bridge = undefined,
             .sub_server = undefined,
@@ -1408,6 +1430,13 @@ pub const Daemon = struct {
         // Native `grant_file`/`revoke_file` callbacks and `/_aerogel/file/*`
         // on this app's origin both route through this app's own registry.
         br.files = app_files;
+        if (app.builtin_fs) |b| {
+            br.attachBuiltinFs(b) catch |err| {
+                log_mod.logger.err("[daemon:{s}] builtinFs disabled: {any}", .{ slug, err });
+                b.deinit();
+                app.builtin_fs = null;
+            };
+        }
         br.secret = socket_util.secureRandomHex16();
         br.managed_lifecycle = true;
         br.setEventLoopNotifier(self, onWorkerNotify);

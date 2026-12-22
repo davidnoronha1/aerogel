@@ -72,6 +72,8 @@ pub fn applySandbox(
     config: SandboxConfig,
     base_allowed_paths: ?[]const []const u8,
     working_dir: ?[]const u8,
+    extra_read: []const []const u8,
+    extra_write: []const []const u8,
 ) !void {
     _ = io;
     if (!config.enabled) return;
@@ -110,6 +112,9 @@ pub fn applySandbox(
     if (config.filesystem.allowWrite) |paths| {
         for (paths) |p| try appendResolved(allocator, &write_paths, working_dir, p);
     }
+    // Absolute, already-canonical roots of the built-in filesystem capability.
+    for (extra_read) |p| try read_paths.append(try allocator.dupe(u8, p));
+    for (extra_write) |p| try write_paths.append(try allocator.dupe(u8, p));
 
     const outcome = try platform.sandbox.apply(.{
         .allow_subprocess = config.allowSubprocess,

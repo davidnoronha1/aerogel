@@ -10,6 +10,8 @@ const sync = @import("../util/sync.zig");
 const random_mod = @import("../util/random.zig");
 const compress_mod = @import("../util/compress.zig");
 const files_mod = @import("../files/grants.zig");
+const builtin_fs_mod = @import("../files/builtin_fs.zig");
+const FunctionInfo = native_mod.FunctionInfo;
 pub const FileGrants = files_mod.FileGrants;
 
 pub const WsPath = "/_aerogel/ws";
@@ -358,6 +360,9 @@ pub const BridgeServer = struct {
     io: std.Io,
     native: ?*NativeCapability,
     files: ?*FileGrants = null,
+    /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
+    /// follow the native library's, see `functionList`.
+    builtin: ?*builtin_fs_mod.BuiltinFs = null,
     origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
@@ -593,13 +598,13 @@ pub const BridgeServer = struct {
             return;
         }
 
-        const nat = self.native orelse {
+        if (!self.hasFunctions()) {
             self.sendErrorEventLoop(conn_id, token, "No native capabilities loaded");
             self.allocator.free(msg_data);
             return;
-        };
+        }
 
-        const fns_list = nat.allFunctions(self.allocator) catch {
+        const fns_list = self.functionList(self.allocator) catch {
             self.sendErrorEventLoop(conn_id, token, "Failed to enumerate functions");
             self.allocator.free(msg_data);
             return;
@@ -612,7 +617,7 @@ pub const BridgeServer = struct {
             return;
         }
         const target_fn = fns_list[fn_id];
-        if (!self.permissions.isFunctionAllowed(target_fn.name)) {
+        if (!self.functionAllowed(target_fn.name)) {
             log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{target_fn.name});
             self.sendErrorEventLoop(conn_id, token, "Permission denied for function");
             self.allocator.free(msg_data);
@@ -769,13 +774,17 @@ pub const BridgeServer = struct {
             }
         }.send;
 
-        if (self.native == null) {
+        if (!self.hasFunctions()) {
             reply_err(self, req, use_ev, "No native capabilities loaded");
             return;
         }
-        const nat = self.native.?;
+        const native_count = self.nativeFunctionCount();
 
         if (req.is_async) {
+            const nat = self.native orelse {
+                reply_err(self, req, use_ev, "Async function not found");
+                return;
+            };
             const async_offset = nat.functions.items.len;
             if (req.fn_id < async_offset) {
                 reply_err(self, req, use_ev, "Invalid async function id");
@@ -790,6 +799,34 @@ pub const BridgeServer = struct {
             const in_ptr: [*]const u8 = if (req.payload.len > 0) req.payload.ptr else @ptrFromInt(0x1);
             af.func(in_ptr, @intCast(req.payload.len), req.token);
         } else {
+            if (req.fn_id >= native_count) {
+                // Built-in filesystem function; its id is after every native one.
+                const b = self.builtin orelse {
+                    reply_err(self, req, use_ev, "Unknown function id");
+                    return;
+                };
+                const bi = req.fn_id - native_count;
+                if (bi >= builtin_fs_mod.function_names.len) {
+                    reply_err(self, req, use_ev, "Unknown function id");
+                    return;
+                }
+                const out = b.call(builtin_fs_mod.function_names[bi], req.payload, self.allocator) catch |err| {
+                    reply_err(self, req, use_ev, @errorName(err));
+                    return;
+                };
+                defer self.allocator.free(out);
+                if (use_ev) {
+                    self.sendResultEventLoop(req.conn_id, req.token, StatusOk, out);
+                } else if (req.ws) |w| {
+                    self.sendResult(w, req.token, StatusOk, out) catch {};
+                }
+                return;
+            }
+
+            const nat = self.native orelse {
+                reply_err(self, req, use_ev, "No native capabilities loaded");
+                return;
+            };
             const fns_list = nat.allFunctions(self.allocator) catch {
                 reply_err(self, req, use_ev, "Failed to enumerate functions");
                 return;
@@ -942,6 +979,65 @@ pub const BridgeServer = struct {
         self.allocator.destroy(self);
     }
 
+    /// Attach the built-in filesystem functions. Fails, and attaches nothing, if
+    /// the native library already exports a function with one of their names.
+    pub fn attachBuiltinFs(self: *BridgeServer, b: *builtin_fs_mod.BuiltinFs) !void {
+        if (self.native) |nat| {
+            for (builtin_fs_mod.function_names) |name| {
+                for (nat.functions.items) |f| if (std.mem.eql(u8, f.name, name)) return error.BuiltinNameCollision;
+                for (nat.async_functions.items) |f| if (std.mem.eql(u8, f.name, name)) return error.BuiltinNameCollision;
+            }
+        }
+        self.builtin = b;
+    }
+
+    fn nativeFunctionCount(self: *const BridgeServer) usize {
+        const nat = self.native orelse return 0;
+        return nat.functions.items.len + nat.async_functions.items.len;
+    }
+
+    fn hasFunctions(self: *const BridgeServer) bool {
+        return self.native != null or self.builtin != null;
+    }
+
+    /// Every callable function, in id order: the native library's (sync, then
+    /// async) and then the built-in ones. Caller frees the slice.
+    pub fn functionList(self: *const BridgeServer, allocator: std.mem.Allocator) ![]FunctionInfo {
+        var list = std.array_list.Managed(FunctionInfo).init(allocator);
+        errdefer list.deinit();
+        if (self.native) |nat| {
+            const native_list = try nat.allFunctions(allocator);
+            defer allocator.free(native_list);
+            try list.appendSlice(native_list);
+        }
+        if (self.builtin != null) {
+            for (builtin_fs_mod.function_names) |name| {
+                try list.append(.{
+                    .id = @intCast(list.items.len),
+                    .name = name,
+                    .inputType = "json",
+                    .outputType = "json",
+                    .is_async = false,
+                });
+            }
+        }
+        return list.toOwnedSlice();
+    }
+
+    /// Permission for one function. Built-in functions are never implied by a
+    /// missing or wildcard-free list: each must be named (or `*` listed) in
+    /// `permissions.functions`.
+    pub fn functionAllowed(self: *const BridgeServer, name: []const u8) bool {
+        if (!builtin_fs_mod.isBuiltinName(name) or self.builtin == null) {
+            return self.permissions.isFunctionAllowed(name);
+        }
+        const list = self.permissions.functions orelse return false;
+        for (list) |p| {
+            if (std.mem.eql(u8, p, "*") or std.mem.eql(u8, p, name)) return true;
+        }
+        return false;
+    }
+
     pub fn buildManifest(self: *BridgeServer) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -950,19 +1046,19 @@ pub const BridgeServer = struct {
         var fn_manifests = std.array_list.Managed(FunctionManifest).init(arena_alloc);
         var msg_manifests = std.array_list.Managed(MessageManifest).init(arena_alloc);
 
-        if (self.native) |nat| {
-            const fns_list = try nat.allFunctions(arena_alloc);
-            for (fns_list) |f| {
-                if (!self.permissions.isFunctionAllowed(f.name)) continue;
-                try fn_manifests.append(.{
-                    .id = @intCast(f.id),
-                    .name = f.name,
-                    .inputType = f.inputType,
-                    .outputType = f.outputType,
-                    .async = f.is_async,
-                });
-            }
+        const fns_list = try self.functionList(arena_alloc);
+        for (fns_list) |f| {
+            if (!self.functionAllowed(f.name)) continue;
+            try fn_manifests.append(.{
+                .id = @intCast(f.id),
+                .name = f.name,
+                .inputType = f.inputType,
+                .outputType = f.outputType,
+                .async = f.is_async,
+            });
+        }
 
+        if (self.native) |nat| {
             for (nat.messages.items) |m| {
                 var field_manifests = std.array_list.Managed(FieldManifest).init(arena_alloc);
                 for (m.fields) |f| {
@@ -1273,14 +1369,13 @@ pub const BridgeServer = struct {
                 continue;
             }
 
-            if (self.native == null) {
+            if (!self.hasFunctions()) {
                 self.sendError(ws, token, "No native capabilities loaded") catch {};
                 self.allocator.free(msg.data);
                 continue;
             }
 
-            const nat = self.native.?;
-            const fns_list = nat.allFunctions(self.allocator) catch {
+            const fns_list = self.functionList(self.allocator) catch {
                 self.sendError(ws, token, "Failed to enumerate functions") catch {};
                 self.allocator.free(msg.data);
                 continue;
@@ -1295,7 +1390,7 @@ pub const BridgeServer = struct {
 
             const target_fn = fns_list[fn_id];
 
-            if (!self.permissions.isFunctionAllowed(target_fn.name)) {
+            if (!self.functionAllowed(target_fn.name)) {
                 log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{target_fn.name});
                 self.sendError(ws, token, "Permission denied for function") catch {};
                 self.allocator.free(msg.data);
@@ -1540,4 +1635,46 @@ test "bridge: a browser exit ends the wait after the first-connect grace, with n
     try std.testing.expect(took >= ExitWatch.first_connect_grace_ms - 100);
     try std.testing.expect(took < ExitWatch.first_connect_grace_ms + 5_000);
     try std.testing.expect(br.browser_exited.load(.acquire));
+}
+
+test "bridge: built-in fs functions need an attached capability and an explicit permission" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const files = try FileGrants.init(alloc, io);
+    defer files.deinit();
+    const roots = [_]builtin_fs_mod.Root{.{ .path = "." }};
+    const b = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &roots }, files)).?;
+    // Owned by the test: the bridge only borrows it.
+    defer b.deinit();
+
+    // Permissions that allow everything else (`functions` null) do not imply fs_*.
+    var bridge = try BridgeServer.init(alloc, io, null, "http://localhost:8080", .{});
+    defer bridge.deinit();
+    try bridge.attachBuiltinFs(b);
+    try std.testing.expect(!bridge.functionAllowed("fs_open"));
+
+    const only_stat = [_][]const u8{"fs_stat"};
+    bridge.permissions.functions = &only_stat;
+    try std.testing.expect(bridge.functionAllowed("fs_stat"));
+    try std.testing.expect(!bridge.functionAllowed("fs_open"));
+    try std.testing.expect(!bridge.functionAllowed("fs_save_as"));
+
+    const wildcard = [_][]const u8{"*"};
+    bridge.permissions.functions = &wildcard;
+    try std.testing.expect(bridge.functionAllowed("fs_save_as"));
+
+    // The manifest lists exactly the permitted built-ins, with ids after natives.
+    bridge.permissions.functions = &only_stat;
+    const list = try bridge.functionList(alloc);
+    defer alloc.free(list);
+    try std.testing.expectEqual(@as(usize, builtin_fs_mod.function_names.len), list.len);
+    try std.testing.expectEqualStrings("fs_roots", list[0].name);
+    const manifest = try bridge.buildManifest();
+    defer alloc.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_stat\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_open\"") == null);
 }

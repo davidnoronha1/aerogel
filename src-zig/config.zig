@@ -1,6 +1,7 @@
 const std = @import("std");
 const platform = @import("platform/platform.zig");
 const sandbox_mod = @import("security/sandbox.zig");
+const builtin_fs_mod = @import("files/builtin_fs.zig");
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
 
@@ -63,6 +64,8 @@ pub const Disk = struct {
     singleInstance: ?bool = null,
     unloadOnClose: ?bool = null,
     allowedPaths: ?[][]const u8 = null,
+    /// Opt-in built-in filesystem functions. Absent means off.
+    builtinFs: ?builtin_fs_mod.Config = null,
     launch: ?LaunchDisk = null,
     permissions: ?PermissionsDisk = null,
     variants: ?std.json.ArrayHashMap(Disk) = null,
@@ -88,6 +91,8 @@ pub const Config = struct {
     singleInstance: bool = false,
     unloadOnClose: bool = false,
     allowedPaths: ?[]const []const u8 = null,
+    /// Built-in filesystem capability; null (the default) leaves it off.
+    builtinFs: ?builtin_fs_mod.Config = null,
     launch: LaunchConfig = .{},
     permissions: PermissionsConfig = .{},
 
@@ -461,6 +466,25 @@ test "config: autoRun forbidden in package variant" {
         var cfg = try Config.fromSlice(alloc, null, json_ok, null, "package");
         defer cfg.deinit();
         try std.testing.expect(cfg.autoRun == null);
+    }
+}
+
+test "config: builtinFs is off by default and parses roots" {
+    const alloc = std.testing.allocator;
+    {
+        var cfg = try Config.fromSlice(alloc, null, "{\"appId\":\"x\"}", null, null);
+        defer cfg.deinit();
+        try std.testing.expect(cfg.builtinFs == null);
+    }
+    {
+        var cfg = try Config.fromSlice(alloc, null,
+            \\{"appId":"x","builtinFs":{"roots":[{"path":"docs"},{"path":"/tmp/out","access":"read_write"}]}}
+        , null, null);
+        defer cfg.deinit();
+        const roots = cfg.builtinFs.?.roots.?;
+        try std.testing.expectEqual(@as(usize, 2), roots.len);
+        try std.testing.expectEqual(@import("files/builtin_fs.zig").Access.read, roots[0].access);
+        try std.testing.expectEqual(@import("files/builtin_fs.zig").Access.read_write, roots[1].access);
     }
 }
 

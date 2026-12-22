@@ -18,6 +18,7 @@ const time_mod = @import("util/time.zig");
 const path_util = @import("util/path.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 const files_mod = @import("files/grants.zig");
+const builtin_fs_mod = @import("files/builtin_fs.zig");
 pub const FileGrants = files_mod.FileGrants;
 
 pub const Config = config_mod.Config;
@@ -56,6 +57,7 @@ pub const App = struct {
     package: ?PackageReader = null,
     native_cap: ?NativeCapability = null,
     files: ?*FileGrants = null,
+    builtin_fs: ?*builtin_fs_mod.BuiltinFs = null,
     bridge: ?*BridgeServer = null,
     server: ?*HTTPServer = null,
     server_future: ?std.Io.Future(void) = null,
@@ -239,6 +241,19 @@ pub const App = struct {
             self.config.permissions,
         );
         self.bridge.?.files = self.files;
+        if (self.config.builtinFs) |bc| {
+            self.builtin_fs = builtin_fs_mod.BuiltinFs.init(allocator, self.working_dir orelse ".", bc, self.files.?) catch |err| blk: {
+                log_mod.logger.err("builtinFs disabled: {any}", .{err});
+                break :blk null;
+            };
+            if (self.builtin_fs) |b| {
+                self.bridge.?.attachBuiltinFs(b) catch |err| {
+                    log_mod.logger.err("builtinFs disabled: {any}", .{err});
+                    b.deinit();
+                    self.builtin_fs = null;
+                };
+            }
+        }
         self.bridge.?.installHostApi();
         if (options.default_installer) {
             self.bridge.?.setInstallHandler(self, handleInstallHook);
@@ -450,12 +465,19 @@ pub const App = struct {
         if (!self.sandbox_applied) {
             self.sandbox_applied = true;
             if (self.config.permissions.sandbox.enabled) {
+                const extra = if (self.builtin_fs) |b| b.sandboxPaths(self.allocator) catch null else null;
+                defer if (extra) |e| {
+                    self.allocator.free(e.read);
+                    self.allocator.free(e.write);
+                };
                 sandbox_mod.applySandbox(
                     self.allocator,
                     self.io,
                     self.config.permissions.sandbox,
                     self.config.allowedPaths,
                     self.working_dir,
+                    if (extra) |e| e.read else @as([]const []const u8, &.{}),
+                    if (extra) |e| e.write else @as([]const []const u8, &.{}),
                 ) catch |err| {
                     log_mod.logger.warn("Failed to apply sandbox: {any}", .{err});
                 };
@@ -495,6 +517,10 @@ pub const App = struct {
         if (self.bridge) |br| {
             br.deinit();
             self.bridge = null;
+        }
+        if (self.builtin_fs) |b| {
+            b.deinit();
+            self.builtin_fs = null;
         }
         if (self.files) |fg| {
             fg.deinit();

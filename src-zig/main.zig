@@ -424,6 +424,7 @@ test {
     _ = @import("server/http_server.zig");
     _ = @import("installer.zig");
     _ = @import("security/sandbox.zig");
+    _ = @import("files/builtin_fs.zig");
     _ = @import("daemon/protocol.zig");
     _ = @import("daemon/origin.zig");
     _ = @import("daemon/idle.zig");
