@@ -285,7 +285,7 @@ pub const WsConn = struct {
                 return;
             };
             self.authenticated = true;
-            self.bridge.sweepExpiredBlobs();
+            self.bridge.blobs.sweepExpired();
             return;
         }
 
@@ -294,12 +294,12 @@ pub const WsConn = struct {
             return;
         }
         // Delegate binary bridge frame handling to BridgeServer (takes ownership of `data`).
-        self.bridge.handleEventLoopFrame(self.id, data);
+        self.bridge.handleFrame(.{ .loop = self.id }, data);
     }
 
     pub fn deinit(self: *WsConn) void {
         if (self.authenticated) {
-            self.bridge.removeEventLoopConn(self.id);
+            self.bridge.removePeer(.{ .loop = self.id });
         }
         if (platform.handle.isValid(self.fd)) {
             platform.handle.close(self.fd);

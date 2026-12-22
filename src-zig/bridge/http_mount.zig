@@ -224,7 +224,7 @@ pub const BridgeMount = struct {
         if (is_blob) {
             const id_str = req.path[bridge_mod.BlobPathPrefix.len..];
             log_mod.logger.debug("[HTTP] 200 OK: Blob {s}", .{req.raw_url});
-            return self.bridge.serveBlob(res, id_str, req.acceptsGzip());
+            return self.bridge.blobs.serve(res, id_str, req.acceptsGzip());
         }
         return self.handleShim(req, res);
     }

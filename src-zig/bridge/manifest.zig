@@ -1,0 +1,84 @@
+//! The function and message manifest.
+
+const std = @import("std");
+const BridgeServer = @import("bridge.zig").BridgeServer;
+
+pub const FunctionManifest = struct {
+    id: u16,
+    name: []const u8,
+    inputType: []const u8,
+    outputType: []const u8,
+    async: bool,
+};
+
+pub const FieldManifest = struct {
+    name: []const u8,
+    type: u16,
+    elem: u16,
+    offset: u32,
+    msg: ?[]const u8 = null,
+};
+
+pub const MessageManifest = struct {
+    name: []const u8,
+    size: u32,
+    align_: u32,
+    fields: []const FieldManifest,
+};
+
+pub const Manifest = struct {
+    functions: []const FunctionManifest,
+    messages: []const MessageManifest,
+};
+
+/// The JSON sent to a page after it authenticates: the functions it may call and
+/// the layout of their messages. Caller frees.
+pub fn build(self: *BridgeServer) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    var fn_manifests = std.array_list.Managed(FunctionManifest).init(arena_alloc);
+    var msg_manifests = std.array_list.Managed(MessageManifest).init(arena_alloc);
+
+    const fns_list = try self.functionList(arena_alloc);
+    for (fns_list) |f| {
+        if (!self.functionAllowed(f.name)) continue;
+        try fn_manifests.append(.{
+            .id = @intCast(f.id),
+            .name = f.name,
+            .inputType = f.inputType,
+            .outputType = f.outputType,
+            .async = f.is_async,
+        });
+    }
+
+    if (self.native) |nat| {
+        for (nat.messages.items) |m| {
+            var field_manifests = std.array_list.Managed(FieldManifest).init(arena_alloc);
+            for (m.fields) |f| {
+                try field_manifests.append(.{
+                    .name = f.name,
+                    .type = f.type,
+                    .elem = f.elem_type,
+                    .offset = f.offset,
+                    .msg = f.msg,
+                });
+            }
+            try msg_manifests.append(.{
+                .name = m.name,
+                .size = m.size,
+                .align_ = m.align_,
+                .fields = field_manifests.items,
+            });
+        }
+    }
+
+    const manifest = Manifest{
+        .functions = fn_manifests.items,
+        .messages = msg_manifests.items,
+    };
+
+    const json_str = try std.fmt.allocPrint(arena_alloc, "{f}", .{std.json.fmt(manifest, .{})});
+    return try self.allocator.dupe(u8, json_str);
+}

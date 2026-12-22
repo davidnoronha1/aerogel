@@ -19,6 +19,7 @@ const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const bridge_mount = @import("../bridge/http_mount.zig");
+const bridge_wire = @import("../bridge/wire.zig");
 const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const sandbox_mod = @import("../security/sandbox.zig");
@@ -124,8 +125,7 @@ const DaemonApp = struct {
 
     fn startWorker(self: *DaemonApp) !void {
         if ((self.native_cap == null and self.builtin_fs == null) or self.worker_thread != null) return;
-        self.bridge.managed_lifecycle = true;
-        self.bridge.stopping.store(false, .release);
+        self.bridge.queue.stopping.store(false, .release);
         self.worker_thread = try std.Thread.spawn(.{ .stack_size = WORKER_STACK_SIZE }, workerMain, .{self});
     }
 
@@ -223,7 +223,6 @@ const PendingLaunch = struct {
         self.allocator.destroy(self);
     }
 };
-
 
 const PendingWindowStage = enum {
     get_targets,
@@ -659,15 +658,13 @@ pub const Daemon = struct {
         defer msgs.deinit(self.allocator);
         var enc_buf: std.ArrayList(u8) = .empty;
         defer enc_buf.deinit(self.allocator);
-        var raw_msg: std.ArrayList(u8) = .empty;
-        defer raw_msg.deinit(self.allocator);
 
         var it = self.apps_by_slug.valueIterator();
         while (it.next()) |app_ptr| {
             const br = app_ptr.*.bridge;
 
             frames.clearRetainingCapacity();
-            br.drainOutboundFrames(&frames);
+            br.outbox.drainFrames(&frames);
             for (frames.items) |f| {
                 defer self.allocator.free(f.data);
                 for (self.ws_conns.items) |conn| {
@@ -681,24 +678,14 @@ pub const Daemon = struct {
             }
 
             msgs.clearRetainingCapacity();
-            br.drainQueuedMessages(&msgs);
+            br.outbox.drainMessages(&msgs);
             for (msgs.items) |m| {
-                defer {
-                    self.allocator.free(m.topic);
-                    self.allocator.free(m.data);
-                }
-                const frame_len = 10 + m.topic.len + m.data.len;
-                raw_msg.resize(self.allocator, frame_len) catch continue;
-                const buf = raw_msg.items;
-                std.mem.writeInt(u32, buf[0..4], 0, .little);
-                std.mem.writeInt(u16, buf[4..6], bridge_mod.StatusMessage, .little);
-                std.mem.writeInt(u16, buf[6..8], 0, .little);
-                std.mem.writeInt(u16, buf[8..10], @intCast(m.topic.len), .little);
-                @memcpy(buf[10 .. 10 + m.topic.len], m.topic);
-                if (m.data.len > 0) @memcpy(buf[10 + m.topic.len ..], m.data);
+                defer br.outbox.freeMessage(m);
+                const frame = bridge_wire.encodeMessage(self.allocator, m.topic, m.data) catch continue;
+                defer self.allocator.free(frame);
 
                 enc_buf.clearRetainingCapacity();
-                ws_conn_mod.appendEncodedFrame(self.allocator, &enc_buf, .binary, buf) catch continue;
+                ws_conn_mod.appendEncodedFrame(self.allocator, &enc_buf, .binary, frame) catch continue;
                 for (self.ws_conns.items) |conn| {
                     if (conn.closed or !conn.authenticated or conn.bridge != br) continue;
                     conn.queueRawEncoded(enc_buf.items) catch {
@@ -1996,8 +1983,8 @@ pub const Daemon = struct {
             };
         }
         br.secret = socket_util.secureRandomHex16();
-        br.managed_lifecycle = true;
-        br.setEventLoopNotifier(self, onWorkerNotify);
+        br.outbox.notify_ctx = self;
+        br.outbox.notify_fn = onWorkerNotify;
         br.installHostApi();
         app.bridge = br;
 
