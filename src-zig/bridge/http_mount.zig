@@ -725,7 +725,7 @@ test "served bridge shim carries no launch args, tokens or paths" {
     defer alloc.free(r);
     try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     const body = responseBody(r);
-    try std.testing.expect(std.mem.indexOf(u8, body, "let _launchArgs = null;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "launchArgs:null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, fx.token) == null);
     try std.testing.expect(std.mem.indexOf(u8, body, fx.file_abs) == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "secret-notes.txt") == null);
