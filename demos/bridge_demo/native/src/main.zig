@@ -101,9 +101,9 @@ fn onMessage(topic: [:0]const u8, data: []const u8) void {
 // (pub usingnamespace was removed in Zig 0.14+; use comptime { _ = X; } instead.)
 const _aerogel_exports = aerogel.exportLibrary(.{
     .functions = .{
-        aerogel.fnDef("test_packing", testPacking),
-        aerogel.fnDef("test_unpacking", testUnpacking),
-        aerogel.fnDef("hello", hello),
+        .test_packing = testPacking,
+        .test_unpacking = testUnpacking,
+        .hello = hello,
     },
     .on_message = onMessage,
 });

@@ -828,17 +828,16 @@ pub const FnDef = struct {
     // Instead we store a comptime-known wrapper generator.
 };
 
-// Helper to create a FnDef; user calls aero def with func value.
-// We need to capture the function's type at comptime.
+// An explicit name for a function, for `exportLibrary`'s tuple form. The named
+// form (`.functions = .{ .hello = hello }`) needs no such helper.
 pub fn fnDef(comptime name: []const u8, comptime func: anytype) FnDefSpec(name, func) {
     return .{};
 }
 
 fn FnDefSpec(comptime name: []const u8, comptime func: anytype) type {
     const FT = @TypeOf(func);
-    const info = @typeInfo(FT);
-    if (info != .@"fn") @compileError("fnDef expects function, got " ++ @typeName(FT));
-    const fn_info = info.@"fn";
+    checkExport(name, FT);
+    const fn_info = @typeInfo(FT).@"fn";
     // Zig 0.17: Type.Fn uses param_types ([]const ?type) instead of params.
     // Expected signatures:
     // fn(arena: *Arena, input: *const In, raw: []const u8) !Out
@@ -863,6 +862,36 @@ fn FnDefSpec(comptime name: []const u8, comptime func: anytype) type {
 }
 
 
+/// Fail the build with a readable message unless `FT` is a function the glue
+/// can call.
+fn checkExport(comptime name: []const u8, comptime FT: type) void {
+    const shapes = "; expected fn () !Out, fn (*aerogel.Arena) !Out, " ++
+        "fn (*aerogel.Arena, *const In) !Out or fn (*aerogel.Arena, *const In, []const u8) !Out";
+    const prefix = "exported function '" ++ name ++ "': ";
+    const info = @typeInfo(FT);
+    if (info != .@"fn") @compileError(prefix ++ "not a function, got " ++ @typeName(FT) ++ shapes);
+    const params = info.@"fn".param_types;
+    if (params.len > 3) @compileError(prefix ++ "too many parameters" ++ shapes);
+    for (params) |param| {
+        if (param == null) @compileError(prefix ++ "generic parameters are not supported" ++ shapes);
+    }
+    if (params.len >= 1 and params[0].? != *Arena)
+        @compileError(prefix ++ "first parameter must be *aerogel.Arena, got " ++ @typeName(params[0].?) ++ shapes);
+    if (params.len >= 2) {
+        const In = @typeInfo(params[1].?);
+        if (In != .pointer or !In.pointer.attrs.@"const" or @typeInfo(In.pointer.child) != .@"struct")
+            @compileError(prefix ++ "input must be a *const struct, got " ++ @typeName(params[1].?) ++ shapes);
+    }
+    if (params.len == 3 and params[2].? != []const u8)
+        @compileError(prefix ++ "third parameter must be []const u8, got " ++ @typeName(params[2].?) ++ shapes);
+    const Ret = info.@"fn".return_type orelse @compileError(prefix ++ "needs a concrete return type" ++ shapes);
+    if (@typeInfo(Ret) != .error_union)
+        @compileError(prefix ++ "must return an error union, got " ++ @typeName(Ret) ++ shapes);
+    const Out = @typeInfo(Ret).error_union.payload;
+    if (Out != void and @typeInfo(Out) != .@"struct")
+        @compileError(prefix ++ "output must be a struct or void, got " ++ @typeName(Out) ++ shapes);
+}
+
 // For onMessage
 pub const OnMessageFn = *const fn (topic: [:0]const u8, data: []const u8) void;
 
@@ -872,9 +901,7 @@ pub const OnMessageFn = *const fn (topic: [:0]const u8, data: []const u8) void;
 //
 // Usage (Zig 0.17+):
 //   const _aerogel_exports = aerogel.exportLibrary(.{
-//       .functions = .{
-//           aerogel.fnDef("hello", hello),
-//       },
+//       .functions = .{ .hello = hello }, // exported under the field name
 //       .on_message = onMessage,
 //   });
 //   comptime { _ = _aerogel_exports; }
@@ -1017,10 +1044,23 @@ pub fn exportLibrary(comptime opts: anytype) type {
     const has_on_message = @hasField(@TypeOf(opts), "on_message");
 
     const FuncsInfo = @TypeOf(funcs_tuple);
-    const funcs_len = @typeInfo(FuncsInfo).@"struct".field_names.len;
-    const N = funcs_len;
+    if (@typeInfo(FuncsInfo) != .@"struct")
+        @compileError("exportLibrary: .functions must be .{ .name = function, ... }, got " ++ @typeName(FuncsInfo));
+    const funcs = @typeInfo(FuncsInfo).@"struct";
+    const N = funcs.field_names.len;
 
     return struct {
+        /// The spec of the function at `idx`, from either form of `.functions`.
+        fn Spec(comptime idx: usize) type {
+            const field = funcs.field_names[idx];
+            const value = @field(funcs_tuple, field);
+            if (!funcs.is_tuple) return FnDefSpec(field, value);
+            const Def = @TypeOf(value);
+            if (@typeInfo(Def) != .@"struct" or !@hasDecl(Def, "func_ptr"))
+                @compileError("exportLibrary: functions need a name: write .functions = .{ .name = function }");
+            return Def;
+        }
+
         // ---------------------------------------------------------------
         // Lazily initialized export tables (global to this generated type)
         // ---------------------------------------------------------------
@@ -1037,8 +1077,7 @@ pub fn exportLibrary(comptime opts: anytype) type {
             if (fn_defs_inited) return;
             fn_defs_inited = true;
             inline for (0..N) |idx| {
-                const f = @field(funcs_tuple, @typeInfo(FuncsInfo).@"struct".field_names[idx]);
-                const F = @TypeOf(f);
+                const F = Spec(idx);
                 fn_defs[idx] = .{
                     .funcPtr = @ptrCast(&makeGlue(idx).call),
                     .name = mallocDupeZ(F.name_str),
@@ -1053,8 +1092,8 @@ pub fn exportLibrary(comptime opts: anytype) type {
         // Per-function glue thunk: comptime idx -> runtime C thunk
         // ---------------------------------------------------------------
         fn makeGlue(comptime idx: usize) type {
-            const f = @field(funcs_tuple, @typeInfo(FuncsInfo).@"struct".field_names[idx]);
-            const F = @TypeOf(f);
+            const F = Spec(idx);
+            const f: F = .{};
             return struct {
                 pub fn call(
                     in_ptr: [*]const u8,
@@ -1142,8 +1181,7 @@ pub fn exportLibrary(comptime opts: anytype) type {
             // Intentionally not deinitialized — memory lives for library lifetime
             var count: usize = 0;
             inline for (0..N) |idx| {
-                const f = @field(funcs_tuple, @typeInfo(FuncsInfo).@"struct".field_names[idx]);
-                const F = @TypeOf(f);
+                const F = Spec(idx);
                 if (F.InputDeref != void and F.InputDeref != VoidMsg) {
                     collectMsgTypes(F.InputDeref, &built_map, &msg_ptrs, &count);
                 }
@@ -1187,3 +1225,29 @@ pub fn exportLibrary(comptime opts: anytype) type {
     };
 }
 
+
+const TestOut = extern struct { value: i32 };
+
+fn testAnswer(arena: *Arena) !TestOut {
+    _ = arena;
+    return .{ .value = 42 };
+}
+
+fn testNothing() !void {}
+
+test "exportLibrary takes function names from the fields" {
+    const exports = exportLibrary(.{ .functions = .{ .answer = testAnswer, .nothing = testNothing } });
+    const defs = exports.__aerogel_export_functions().?;
+    try std.testing.expectEqualStrings("answer", std.mem.span(defs[0].name.?));
+    try std.testing.expectEqualStrings("nothing", std.mem.span(defs[1].name.?));
+    try std.testing.expect(defs[2].name == null);
+    try std.testing.expectEqualStrings("TestOut", std.mem.span(defs[0].outputType.?));
+
+    var out: ?*anyopaque = null;
+    var len: u32 = 0;
+    const call: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(@alignCast(defs[0].funcPtr.?));
+    call("", 0, &out, &len);
+    defer __aerogel_free_ptr(out);
+    const got: *const TestOut = @ptrCast(@alignCast(out.?));
+    try std.testing.expectEqual(@as(i32, 42), got.value);
+}
