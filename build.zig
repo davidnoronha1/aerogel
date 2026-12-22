@@ -47,13 +47,16 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe_debug);
 
-    // Standard aerogel executable alias (with libc)
+    // Standard aerogel executable (defaults to ReleaseSmall stripped so launchers
+    // stay thin; pass -Daerogel-optimize=debug to override, or use aerogel-debug).
+    const aerogel_opt = b.option(std.builtin.OptimizeMode, "aerogel-optimize", "Optimize mode for the plain aerogel binary") orelse .small;
     const exe_libc = b.addExecutable(.{
         .name = "aerogel",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src-zig/main.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = aerogel_opt,
+            .strip = (aerogel_opt != .debug),
             .link_libc = true,
         }),
     });
@@ -160,7 +163,8 @@ pub fn build(b: *std.Build) void {
     const bridge_demo_mod = b.createModule(.{
         .root_source_file = b.path("demos/bridge_demo/native/src/main.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
+        .strip = true,
         .link_libc = true,
     });
     bridge_demo_mod.addImport("aerogel", bridge_demo_aerogel_mod);

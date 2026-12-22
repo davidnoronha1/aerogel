@@ -1,6 +1,10 @@
 const std = @import("std");
 const aerogel = @import("aerogel");
 
+/// Disable Zig's per-thread 256 KB signal-stack TLS buffer. In a shared
+/// library this becomes a 256 KB .tdata/TLS block copied per thread.
+pub const std_options: std.Options = .{ .signal_stack_size = null };
+
 pub const ParentInfo = extern struct {
     first_name: aerogel.String,
     last_name: aerogel.String,
