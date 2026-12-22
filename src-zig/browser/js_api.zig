@@ -3,15 +3,6 @@ const runtime_js = @embedFile("aerogel_js");
 
 const shim_js = @embedFile("shim.js");
 
-pub fn buildJSApiSource(
-    allocator: std.mem.Allocator,
-    bridge_url: []const u8,
-    bridge_origin: []const u8,
-    bridge_token: ?[]const u8,
-) ![]u8 {
-    return buildJSApiSourceWithLaunch(allocator, bridge_url, bridge_origin, bridge_token, null);
-}
-
 pub fn buildJSApiSourceWithLaunch(
     allocator: std.mem.Allocator,
     bridge_url: []const u8,
@@ -31,7 +22,7 @@ pub fn buildJSApiSourceWithLaunch(
 
 test "browser: buildJSApiSource generates valid JS" {
     const alloc = std.testing.allocator;
-    const js = try buildJSApiSource(alloc, "ws://localhost:8080/_aerogel/ws", "http://localhost:8080", "test_secret_123");
+    const js = try buildJSApiSourceWithLaunch(alloc, "ws://localhost:8080/_aerogel/ws", "http://localhost:8080", "test_secret_123", null);
     defer alloc.free(js);
 
     try std.testing.expect(js.len > 100);

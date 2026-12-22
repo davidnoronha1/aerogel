@@ -315,7 +315,7 @@ bun run dev
 bun run build
 
 # 2. Package into a single standalone binary (~500 KB)
-./zig-out/bin/aerogel-packager \
+./zig-out/bin/aerogel-tool package \
   --config aerogel.cfg.json \
   --variant package \
   --buildPackage my-app-package \

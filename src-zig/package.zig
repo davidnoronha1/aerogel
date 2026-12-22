@@ -163,11 +163,6 @@ pub const PackageReader = struct {
         return null;
     }
 
-    pub fn tryGetAsset(self: *PackageReader, rel_path: []const u8) !?[]u8 {
-        const entry = self.find(rel_path) orelse return null;
-        return try self.allocator.dupe(u8, entry.content);
-    }
-
     pub fn getEmbeddedConfigJson(self: *PackageReader) !?[]u8 {
         const entry = self.find("config") orelse return null;
         return try self.allocator.dupe(u8, entry.content);

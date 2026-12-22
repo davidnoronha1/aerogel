@@ -40,13 +40,6 @@ pub const IdleTimer = struct {
         }
     }
 
-    /// Reset the idle clock when no windows are open (e.g. after a control ping/launch attempt).
-    pub fn touch(self: *IdleTimer, now_ms: i64) void {
-        if (self.active_windows == 0) {
-            self.idle_since_ms = now_ms;
-        }
-    }
-
     pub fn shouldExit(self: *const IdleTimer, now_ms: i64) bool {
         if (self.timeout_ms == 0) return false;
         if (self.active_windows > 0) return false;
@@ -112,14 +105,12 @@ test "idle timer: timeout 0 disables auto exit and extra closes saturate" {
     try std.testing.expectEqual(@as(?u64, null), t.remainingMs(999_999));
 }
 
-test "idle timer: onAllWindowsLost restarts clock and touch delays exit" {
+test "idle timer: onAllWindowsLost restarts the clock" {
     var t = IdleTimer.init(1000, 0);
     t.onWindowOpened();
     t.onWindowOpened();
     t.onAllWindowsLost(2000);
     try std.testing.expectEqual(@as(usize, 0), t.active_windows);
     try std.testing.expect(!t.shouldExit(2999));
-    t.touch(2500);
-    try std.testing.expect(!t.shouldExit(3499));
-    try std.testing.expect(t.shouldExit(3500));
+    try std.testing.expect(t.shouldExit(3000));
 }

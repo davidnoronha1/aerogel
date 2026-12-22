@@ -40,14 +40,6 @@ pub const SandboxConfig = struct {
     network: SandboxNetConfig = .{},
 };
 
-pub fn isLandlockSupported() bool {
-    return platform.sandbox.isSupported();
-}
-
-pub fn getLandlockAbiVersion() i32 {
-    return platform.sandbox.abiVersion();
-}
-
 fn appendResolved(
     allocator: std.mem.Allocator,
     list: *std.array_list.Managed([]const u8),

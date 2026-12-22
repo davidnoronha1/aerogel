@@ -93,25 +93,7 @@ pub fn build(b: *std.Build) void {
         b.getInstallStep().dependOn(&install_nolibc.step);
     }
 
-    // 4. Pure static aerogel-packager tool (without libc, debug build)
-    const exe_packager = b.addExecutable(.{
-        .name = "aerogel-packager",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src-zig/packager.zig"),
-            .target = target,
-            .optimize = .Debug,
-            .link_libc = false,
-        }),
-    });
-    b.installArtifact(exe_packager);
-
-    const run_packager = b.addRunArtifact(exe_packager);
-    run_packager.step.dependOn(b.getInstallStep());
-    run_packager.addPassthruArgs();
-    const package_step = b.step("package", "Run aerogel packager");
-    package_step.dependOn(&run_packager.step);
-
-    // 4b. aerogel-tool (renamed + expanded from aerogel-packager, with libc)
+    // 4. aerogel-tool: packaging and TypeScript type generation
     const exe_tool = b.addExecutable(.{
         .name = "aerogel-tool",
         .root_module = b.createModule(.{
@@ -122,6 +104,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe_tool);
+
+    const run_tool = b.addRunArtifact(exe_tool);
+    run_tool.step.dependOn(b.getInstallStep());
+    run_tool.addArg("package");
+    run_tool.addPassthruArgs();
+    const package_step = b.step("package", "Build a package with aerogel-tool");
+    package_step.dependOn(&run_tool.step);
 
     // ==========================================
     // Native Microapp C Libraries (Zig Build)

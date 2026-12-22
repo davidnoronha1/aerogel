@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
             log_mod.logger.err("Config missing appDirectory for packaging", .{});
             return error.MissingConfig;
         };
-        const packager_mod = @import("packager.zig");
+        const pack = @import("pack.zig");
         const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
         if (lib == null) {
             log_mod.logger.err("Config missing loadLibrary for packaging", .{});
@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
         else
             app_dir;
 
-        try packager_mod.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
+        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }

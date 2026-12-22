@@ -28,12 +28,6 @@ pub const DisplayMode = enum {
     standalone,
     browser,
 
-    pub fn toString(self: DisplayMode) []const u8 {
-        return switch (self) {
-            .standalone => "standalone",
-            .browser => "browser",
-        };
-    }
 };
 
 // ---- Params / Results (match PWA.pdl) ----
@@ -399,104 +393,6 @@ pub fn performHeadlessInstall(
 }
 
 // ============================================================
-// Manifest generation — host-controlled PWA identity
-// ============================================================
-
-pub const PwaManifestOptions = struct {
-    name: []const u8 = "Aerogel App",
-    short_name: ?[]const u8 = null,
-    description: ?[]const u8 = null,
-    id: ?[]const u8 = null, // e.g. "/" or "/?homescreen=1"
-    start_url: []const u8 = "/",
-    scope: ?[]const u8 = null,
-    display: []const u8 = "standalone",
-    orientation: ?[]const u8 = null,
-    background_color: []const u8 = "#ffffff",
-    theme_color: []const u8 = "#0d6efd",
-    icons: ?[]const u8 = null, // raw JSON fragments if custom
-};
-
-/// Generate a minimal valid Web App Manifest JSON with the given options.
-/// Returned slice owned by caller; origin is substituted into start_url/scope/id if they
-/// contain the placeholder `http://localhost:8080`.
-pub fn generateManifest(allocator: std.mem.Allocator, origin: []const u8, opts: PwaManifestOptions) ![]u8 {
-    // Resolve start_url/scope/id against origin for absolute manifest
-    const resolved_start = try resolveManifestId(allocator, origin, opts.start_url);
-    defer allocator.free(resolved_start);
-    const resolved_scope = if (opts.scope) |s| try resolveManifestId(allocator, origin, s) else null;
-    defer if (resolved_scope) |v| allocator.free(v);
-    const resolved_id = if (opts.id) |i| try resolveManifestId(allocator, origin, i) else null;
-    defer if (resolved_id) |v| allocator.free(v);
-
-    var buf = std.array_list.Managed(u8).init(allocator);
-    defer buf.deinit();
-
-    try buf.appendSlice("{\n");
-    if (resolved_id) |id| {
-        try buf.appendSlice("  \"id\": \"");
-        try appendJsonEscaped(&buf, id);
-        try buf.appendSlice("\",\n");
-    }
-    try buf.appendSlice("  \"name\": \"");
-    try appendJsonEscaped(&buf, opts.name);
-    try buf.appendSlice("\",\n");
-    const short = opts.short_name orelse opts.name;
-    try buf.appendSlice("  \"short_name\": \"");
-    try appendJsonEscaped(&buf, short);
-    try buf.appendSlice("\",\n");
-    if (opts.description) |d| {
-        try buf.appendSlice("  \"description\": \"");
-        try appendJsonEscaped(&buf, d);
-        try buf.appendSlice("\",\n");
-    }
-    try buf.appendSlice("  \"start_url\": \"");
-    try appendJsonEscaped(&buf, resolved_start);
-    try buf.appendSlice("\",\n");
-    const scope_val = resolved_scope orelse resolved_start;
-    try buf.appendSlice("  \"scope\": \"");
-    try appendJsonEscaped(&buf, scope_val);
-    try buf.appendSlice("\",\n");
-    try buf.appendSlice("  \"display\": \"");
-    try appendJsonEscaped(&buf, opts.display);
-    try buf.appendSlice("\",\n");
-    if (opts.orientation) |o| {
-        try buf.appendSlice("  \"orientation\": \"");
-        try appendJsonEscaped(&buf, o);
-        try buf.appendSlice("\",\n");
-    }
-    try buf.appendSlice("  \"background_color\": \"");
-    try appendJsonEscaped(&buf, opts.background_color);
-    try buf.appendSlice("\",\n");
-    try buf.appendSlice("  \"theme_color\": \"");
-    try appendJsonEscaped(&buf, opts.theme_color);
-    try buf.appendSlice("\"");
-    // icons
-    if (opts.icons) |ic| {
-        try buf.appendSlice(",\n  \"icons\": ");
-        try buf.appendSlice(ic);
-        try buf.appendSlice("\n");
-    } else {
-        // default minimal icon — host should override with real asset
-        try buf.appendSlice(",\n  \"icons\": [{\"src\": \"/icon.svg\", \"sizes\": \"any\", \"type\": \"image/svg+xml\"}]\n");
-    }
-    try buf.appendSlice("}\n");
-    return try buf.toOwnedSlice();
-}
-
-fn appendJsonEscaped(buf: *std.array_list.Managed(u8), s: []const u8) !void {
-    for (s) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice("\\\""),
-            '\\' => try buf.appendSlice("\\\\"),
-            '\n' => try buf.appendSlice("\\n"),
-            '\r' => try buf.appendSlice("\\r"),
-            '\t' => try buf.appendSlice("\\t"),
-            else => try buf.append(c),
-        }
-    }
-}
-
-// ============================================================
 // Tests — pwa_test
 // ============================================================
 
@@ -670,46 +566,6 @@ test "pwa: GetOsAppStateResult parsing" {
     const parsed = try std.json.parseFromSlice(cdp.CdpResponse(GetOsAppStateResult), alloc, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i32, 3), parsed.value.result.?.badgeCount);
-}
-
-test "pwa: DisplayMode toString" {
-    try std.testing.expectEqualStrings("standalone", DisplayMode.standalone.toString());
-    try std.testing.expectEqualStrings("browser", DisplayMode.browser.toString());
-}
-
-test "pwa: generateManifest minimal contains required fields" {
-    const alloc = std.testing.allocator;
-    const js = try generateManifest(alloc, "http://localhost:5183", .{
-        .name = "My App",
-        .short_name = "MyApp",
-        .id = "/",
-        .start_url = "/",
-        .display = "standalone",
-    });
-    defer alloc.free(js);
-    try std.testing.expect(std.mem.indexOf(u8, js, "\"name\": \"My App\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "\"id\": \"http://localhost:5183/\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "\"start_url\": \"http://localhost:5183/\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "\"display\": \"standalone\"") != null);
-    // valid JSON
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, js, .{});
-    defer parsed.deinit();
-}
-
-test "pwa: generateManifest with window-controls-overlay style display_override would be added by caller but defaults still valid json" {
-    const alloc = std.testing.allocator;
-    const js = try generateManifest(alloc, "http://localhost:9000", .{
-        .name = "Aerogel Demo",
-        .description = "Demo PWA",
-        .id = "/?homescreen=1",
-        .start_url = "/?homescreen=1",
-        .display = "standalone",
-        .theme_color = "#0d6efd",
-    });
-    defer alloc.free(js);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, js, .{});
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.contains("icons"));
 }
 
 test "pwa: UninstallParams json" {
