@@ -76,6 +76,48 @@ pub const Deferred = union(enum) {
     file: DeferredFile,
     /// A file-grant PUT: the loop feeds the body and sends the reply later.
     upload: *files_mod.UploadJob,
+    /// A static file not yet gzipped: compress off the loop, then dispatch the
+    /// request again with the result in `Response.gzipped`.
+    gzip: *GzipJob,
+};
+
+/// First-time gzip of a static file, run on the daemon's worker thread. It
+/// holds no pointer to the server, so the app may unload meanwhile; the
+/// server's cache is filled on the loop thread when the request is replayed.
+pub const GzipJob = struct {
+    allocator: std.mem.Allocator,
+    path: []u8,
+    mtime_ns: i96,
+    size: u64,
+    /// Markup to insert after `<head>` (HTML pages).
+    injection: ?[]u8,
+    /// Null until run, or if compression failed or did not shrink the file.
+    gz: ?[]u8 = null,
+
+    pub fn run(self: *GzipJob, io: std.Io) void {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, self.path, self.allocator, .limited(gzip_cache_max_entry_bytes + 1)) catch return;
+        defer self.allocator.free(data);
+        if (data.len != self.size) return;
+        if (self.injection) |tag| {
+            const split = splitForShim(data);
+            const slices = [_][]const u8{ split.prefix, tag, split.suffix };
+            self.gz = compress_mod.tryCompressGzipSlices(self.allocator, &slices);
+        } else {
+            self.gz = compress_mod.tryCompressGzip(self.allocator, data);
+        }
+    }
+
+    fn isFor(self: *const GzipJob, path: []const u8, mtime_ns: i96, size: u64) bool {
+        return self.mtime_ns == mtime_ns and self.size == size and std.mem.eql(u8, self.path, path);
+    }
+
+    pub fn destroy(self: *GzipJob) void {
+        const a = self.allocator;
+        a.free(self.path);
+        if (self.injection) |i| a.free(i);
+        if (self.gz) |g| a.free(g);
+        a.destroy(self);
+    }
 };
 
 pub const Response = struct {
@@ -94,6 +136,10 @@ pub const Response = struct {
     /// Set by the daemon loop when this request's connection may be reused.
     /// Error responses still close it.
     keep_alive: bool = false,
+    /// The daemon loop allows `deferred = .gzip`.
+    can_defer_gzip: bool = false,
+    /// The finished job when such a request is replayed.
+    gzipped: ?*const GzipJob = null,
 
     /// Send a response with already-parsed headers (no allocation).
     pub fn sendWithHeaderSlice(self: *Response, status: u16, body: []const u8, extra_headers: []const std.http.Header) !void {
@@ -867,6 +913,40 @@ pub const HTTPServer = struct {
         return self.handleStatic(req, res, next);
     }
 
+    /// Serve `path` gzipped without compressing on the event loop: from the
+    /// cache, from a finished job, or by deferring a new job. `.inline_` means
+    /// the caller compresses itself (standalone mode); `.plain` means send it
+    /// uncompressed.
+    fn serveGzipped(self: *HTTPServer, res: *Response, content_type: []const u8, path: []const u8, mtime_ns: i96, size: u64, injection: ?[]const u8) !enum { served, plain, inline_ } {
+        if (self.lookupGzipCache(path, mtime_ns, size)) |cached_gz| {
+            defer self.allocator.free(cached_gz);
+            try self.sendWithSecurityHeaders(res, content_type, cached_gz, "gzip");
+            return .served;
+        }
+        if (res.gzipped) |job| {
+            if (!job.isFor(path, mtime_ns, size)) return .plain;
+            const gz = job.gz orelse return .plain;
+            self.storeGzipCache(path, mtime_ns, size, gz);
+            try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
+            return .served;
+        }
+        if (!res.can_defer_gzip) return .inline_;
+        const a = self.allocator;
+        const job = try a.create(GzipJob);
+        errdefer a.destroy(job);
+        const owned_path = try a.dupe(u8, path);
+        errdefer a.free(owned_path);
+        job.* = .{
+            .allocator = a,
+            .path = owned_path,
+            .mtime_ns = mtime_ns,
+            .size = size,
+            .injection = if (injection) |i| try a.dupe(u8, i) else null,
+        };
+        res.deferred = .{ .gzip = job };
+        return .served;
+    }
+
     fn tryServeDiskFile(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, rel_path: []const u8, accept_gzip: bool, is_head: bool, label: []const u8) !bool {
         var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
         // A deferred response (daemon event loop) takes ownership of the handle.
@@ -875,10 +955,13 @@ pub const HTTPServer = struct {
         const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
         log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s}{s} ({s}, {d} bytes)", .{ req.raw_url, label, abs_path, content_type, st.size });
         if (accept_gzip and !is_head and compress_mod.isCompressibleMime(content_type) and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
-            if (self.lookupGzipCache(abs_path, st.mtime.nanoseconds, st.size)) |cached_gz| {
-                defer self.allocator.free(cached_gz);
-                try self.sendWithSecurityHeaders(res, content_type, cached_gz, "gzip");
-                return true;
+            switch (try self.serveGzipped(res, content_type, abs_path, st.mtime.nanoseconds, st.size, null)) {
+                .served => return true,
+                .plain => {
+                    try self.streamFile(res, content_type, &file, st.size, false, is_head);
+                    return true;
+                },
+                .inline_ => {},
             }
             const buf = self.allocator.alloc(u8, @intCast(st.size)) catch null;
             if (buf) |data| {
@@ -1037,11 +1120,12 @@ pub const HTTPServer = struct {
         defer file.close(self.io);
         const st = file.stat(self.io) catch return false;
         if (st.size > 10 * 1024 * 1024) return false;
-        if (accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
-            if (self.lookupGzipCache(abs_path, st.mtime.nanoseconds, st.size)) |cached_gz| {
-                defer self.allocator.free(cached_gz);
-                try self.sendWithSecurityHeaders(res, "text/html", cached_gz, "gzip");
-                return true;
+        var compress = accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes;
+        if (compress) {
+            switch (try self.serveGzipped(res, "text/html", abs_path, st.mtime.nanoseconds, st.size, self.html_injection)) {
+                .served => return true,
+                .plain => compress = false,
+                .inline_ => {},
             }
         }
         const html_data = self.allocator.alloc(u8, @intCast(st.size)) catch return false;
@@ -1049,7 +1133,7 @@ pub const HTTPServer = struct {
         const n = file.readPositionalAll(self.io, html_data, 0) catch return false;
         if (n != st.size) return false;
 
-        if (accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
+        if (compress) {
             if (self.html_injection) |tag| {
                 const split = splitForShim(html_data);
                 const slices = [_][]const u8{ split.prefix, tag, split.suffix };

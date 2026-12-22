@@ -7,8 +7,9 @@
 //!              between requests on a kept-alive connection, the idle timeout).
 //! - `body`:    read a small request body (≤ 8 MiB) into memory.
 //! - `upload`:  feed a file-grant PUT body into its temp file as it arrives.
-//! - `saving`:  the save worker runs the blocking part (base hash and copy,
-//!              fsync, atomic replace); no reads, no deadline.
+//! - `working`: the worker thread has the connection: an upload chunk write,
+//!              the blocking part of a save (base hash and copy, fsync, atomic
+//!              replace) or a first-time gzip; no reads, no deadline.
 //! - `respond`: write the response; a deferred file is sent in 256 KiB
 //!              `platform.fs.sendFileSlice` slices, one per POLLOUT.
 //!
@@ -19,15 +20,16 @@
 //! `Response.can_defer` and return their work in `Response.deferred`.
 //!
 //! Memory per connection is the record plus the 8 KiB head buffer, plus the
-//! response head; file bodies are never buffered.
+//! response head; file bodies are never buffered (an upload holds at most one
+//! `write_chunk_bytes` chunk, and its socket is not read while that is being
+//! written).
 //!
 //! HTTP/1.1 connections are reused when the response is self-delimiting and not
 //! an error, and the request body (never chunked) was read completely. Every
 //! request is parsed and dispatched afresh, so Host routing, Origin and grant
 //! checks apply to each one. At the connection cap the longest-idle connection
 //! is dropped to make room.
-//! Threads: none here, plus at
-//! most one save worker while a save is in progress (`save_worker.zig`).
+//! Threads: none here, plus at most one on-demand worker (`worker.zig`).
 //! Only `platform.handle`, `platform.event` and `platform.fs` are used for I/O.
 
 const std = @import("std");
@@ -36,9 +38,10 @@ const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const files_mod = @import("../files/grants.zig");
 const socket_mod = @import("../net/socket.zig");
+const compress_mod = @import("../util/compress.zig");
 const log_mod = @import("../util/log.zig");
 const http_parse = @import("http_parse.zig");
-const save_worker = @import("save_worker.zig");
+const worker_mod = @import("worker.zig");
 
 pub const default_header_timeout_ms: i64 = 30 * 1000;
 pub const default_transfer_timeout_ms: i64 = 60 * 1000;
@@ -57,6 +60,8 @@ const scratch_bytes: usize = 64 * 1024;
 /// Most body bytes read from one connection per readiness event, so one fast
 /// uploader cannot starve the others.
 const max_read_per_event: usize = 256 * 1024;
+/// Upload bytes gathered before they are handed to the worker.
+pub const write_chunk_bytes: usize = 128 * 1024;
 
 const continue_100 = "HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -65,19 +70,33 @@ const continue_100 = "HTTP/1.1 100 Continue\r\n\r\n";
 /// send before anything else.
 pub const ReleasedFn = *const fn (ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void;
 
-const Phase = enum { head, body, upload, saving, respond, linger };
+const Phase = enum { head, body, upload, working, respond, linger };
 
 /// After replying without reading the whole request (errors), keep reading
 /// and discarding input this long so the reply is not lost to a reset.
 const linger_ms: i64 = 2 * 1000;
 
-const SaveTask = struct {
-    job: save_worker.Job = .{ .run = run },
+const Task = struct {
+    job: worker_mod.Job = .{ .run = run },
     conn: *Conn,
+    io: std.Io,
+    kind: enum { upload_step, upload_write, gzip },
 
-    fn run(job: *save_worker.Job, scratch: []u8) void {
-        const self: *SaveTask = @fieldParentPtr("job", job);
-        self.conn.upload.?.runBlocking(scratch);
+    fn run(job: *worker_mod.Job, scratch: []u8) void {
+        const self: *Task = @fieldParentPtr("job", job);
+        const c = self.conn;
+        switch (self.kind) {
+            .upload_step => c.upload.?.runBlocking(scratch),
+            .upload_write => {
+                const up = c.upload.?;
+                up.writeBody(c.pending.items);
+                if (c.body_ended) {
+                    up.finishBody();
+                    up.runBlocking(scratch);
+                }
+            },
+            .gzip => c.gzip.?.run(self.io),
+        }
     }
 };
 
@@ -113,7 +132,12 @@ const Conn = struct {
     out_pos: usize = 0,
     file: ?server_mod.DeferredFile = null,
     upload: ?*files_mod.UploadJob = null,
-    task: SaveTask = undefined,
+    task: Task = undefined,
+    /// Upload bytes for the worker's next write.
+    pending: std.ArrayList(u8) = .empty,
+    /// The upload's whole body has been read.
+    body_ended: bool = false,
+    gzip: ?*server_mod.GzipJob = null,
 
     /// The response being sent leaves the connection open.
     reuse: bool = false,
@@ -136,7 +160,7 @@ pub const Engine = struct {
     poll_start: usize = 0,
     polled: usize = 0,
     scratch: []u8,
-    saver: save_worker.SaveWorker,
+    worker: worker_mod.Worker,
 
     released_ctx: ?*anyopaque = null,
     released_fn: ?ReleasedFn = null,
@@ -156,22 +180,22 @@ pub const Engine = struct {
         notify_ctx: ?*anyopaque,
         notify_fn: ?*const fn (ctx: ?*anyopaque) void,
     ) !Engine {
-        var saver = save_worker.SaveWorker.init(allocator, io);
-        saver.notify_ctx = notify_ctx;
-        saver.notify_fn = notify_fn;
+        var worker = worker_mod.Worker.init(allocator, io);
+        worker.notify_ctx = notify_ctx;
+        worker.notify_fn = notify_fn;
         return .{
             .allocator = allocator,
             .io = io,
             .server = server,
             .scratch = try allocator.alloc(u8, scratch_bytes),
-            .saver = saver,
+            .worker = worker,
         };
     }
 
     pub fn deinit(self: *Engine) void {
-        // Let an in-flight save finish (its temp file is renamed or removed).
-        self.saver.deinit();
-        _ = self.saver.takeDone();
+        // Let queued work finish (an upload's temp file is renamed or removed).
+        self.worker.deinit();
+        _ = self.worker.takeDone();
         for (self.conns.items) |c| self.destroyConn(c);
         self.conns.deinit(self.allocator);
         self.allocator.free(self.scratch);
@@ -201,7 +225,7 @@ pub const Engine = struct {
                 .head => if (hasPipelined(c)) POLL.IN | POLL.OUT else POLL.IN,
                 .body, .upload, .linger => POLL.IN,
                 .respond => POLL.OUT,
-                .saving => {
+                .working => {
                     // Not polled at all while the worker owns it, so a peer
                     // that hangs up mid-save cannot make poll spin on HUP.
                     try list.append(a, platform.event.pollFd(platform.invalid_handle, 0));
@@ -221,7 +245,7 @@ pub const Engine = struct {
             const rev = fds[self.poll_start + i].revents;
             if (rev == 0) continue;
             const c = self.conns.items[i];
-            if (c.closed or c.phase == .saving) continue;
+            if (c.closed or c.phase == .working) continue;
             if ((rev & (POLL.ERR | POLL.NVAL)) != 0) {
                 self.closeConn(c);
                 continue;
@@ -239,7 +263,7 @@ pub const Engine = struct {
                     .head, .body, .upload => self.onReadable(c),
                     .linger => self.drainLinger(c),
                     .respond => if ((rev & POLL.OUT) == 0) self.closeConn(c),
-                    .saving => {},
+                    .working => {},
                 }
             }
         }
@@ -288,20 +312,33 @@ pub const Engine = struct {
         return true;
     }
 
-    /// Collect finished save-worker steps (call when the wake handle fires).
+    /// Collect finished worker jobs (call when the wake handle fires).
     pub fn onWake(self: *Engine) void {
-        var job = self.saver.takeDone();
+        var job = self.worker.takeDone();
         while (job) |j| {
             job = j.next;
-            const task: *SaveTask = @fieldParentPtr("job", j);
+            const task: *Task = @fieldParentPtr("job", j);
             const c = task.conn;
-            const up = c.upload.?;
-            switch (up.stage) {
+            if (task.kind == .gzip) {
+                self.dispatch(c);
+                continue;
+            }
+            c.pending.clearRetainingCapacity();
+            switch (c.upload.?.stage) {
                 .receive => self.beginReceive(c),
                 .finished => self.finishUpload(c),
                 .prepare, .commit => self.finishUpload(c), // not reached: the worker always advances the stage
             }
         }
+    }
+
+    /// Hand the connection to the worker until `onWake`.
+    fn startWork(self: *Engine, c: *Conn, kind: @FieldType(Task, "kind"), urgent: bool) !void {
+        c.task = .{ .conn = c, .io = self.io, .kind = kind };
+        c.task.job.urgent = urgent;
+        c.phase = .working;
+        c.deadline_ms = std.math.maxInt(i64);
+        try self.worker.submit(&c.task.job);
     }
 
     /// An app's grant registry is going away: uploads into it still finish
@@ -318,7 +355,7 @@ pub const Engine = struct {
     pub fn sweep(self: *Engine) void {
         const now = self.nowMs();
         for (self.conns.items) |c| {
-            if (!c.closed and c.phase != .saving and now > c.deadline_ms) {
+            if (!c.closed and c.phase != .working and now > c.deadline_ms) {
                 log_mod.logger.debug("[HTTP] closing stalled connection (phase={s})", .{@tagName(c.phase)});
                 self.closeConn(c);
             }
@@ -352,6 +389,8 @@ pub const Engine = struct {
         if (c.served > 0) log_mod.logger.debug("[HTTP] connection closed after {d} reused requests", .{c.served});
         if (c.file) |f| platform.handle.close(f.handle);
         if (c.upload) |up| up.destroy();
+        if (c.gzip) |g| g.destroy();
+        c.pending.deinit(self.allocator);
         if (!c.released) platform.handle.close(c.fd);
         c.body.deinit(self.allocator);
         c.out.deinit(self.allocator);
@@ -361,18 +400,33 @@ pub const Engine = struct {
     fn onReadable(self: *Engine, c: *Conn) void {
         if (c.phase == .head) return self.readHead(c);
         var total: usize = 0;
-        while (total < max_read_per_event and !c.closed and (c.phase == .body or c.phase == .upload)) {
+        while (total < max_read_per_event and !c.closed and (c.phase == .body or c.phase == .upload) and c.pending.items.len < write_chunk_bytes) {
             // Never read past a counted body: what follows is the next request.
-            const want: usize = if (c.head.chunked) self.scratch.len else @intCast(@min(c.body_remaining, self.scratch.len));
+            var want: usize = if (c.head.chunked) self.scratch.len else @intCast(@min(c.body_remaining, self.scratch.len));
+            if (c.phase == .upload) want = @min(want, write_chunk_bytes - c.pending.items.len);
+            if (want == 0) break;
             const n = platform.handle.read(c.fd, self.scratch[0..want]) catch |err| {
-                if (err != error.WouldBlock) self.closeConn(c);
-                return;
+                if (err != error.WouldBlock) return self.closeConn(c);
+                break;
             };
             if (n == 0) return self.closeConn(c);
             total += n;
             self.progress(c);
             self.feedBody(c, self.scratch[0..n]);
         }
+        self.writeUpload(c);
+    }
+
+    /// Give the worker what has been gathered. The socket is not read again
+    /// until it is written.
+    fn writeUpload(self: *Engine, c: *Conn) void {
+        if (c.closed or c.phase != .upload) return;
+        if (c.pending.items.len == 0 and !c.body_ended) return;
+        const up = c.upload.?;
+        self.startWork(c, .upload_write, !c.body_ended) catch {
+            up.fail(500, "Worker unavailable");
+            self.finishUpload(c);
+        };
     }
 
     /// Discard input until the peer closes (or the linger deadline passes).
@@ -476,11 +530,7 @@ pub const Engine = struct {
                 if (c.body.items.len + data.len > max_body_bytes) return self.replyStatus(c, 413);
                 c.body.appendSlice(self.allocator, data) catch return self.closeConn(c);
             },
-            .upload => {
-                const up = c.upload.?;
-                up.writeBody(data);
-                if (up.stage == .finished) self.finishUpload(c);
-            },
+            .upload => c.pending.appendSlice(self.allocator, data) catch return self.closeConn(c),
             else => {},
         }
     }
@@ -492,11 +542,7 @@ pub const Engine = struct {
                 c.body_done = true;
                 self.dispatch(c);
             },
-            .upload => {
-                const up = c.upload.?;
-                up.finishBody();
-                self.runOnWorker(c);
-            },
+            .upload => c.body_ended = true,
             else => {},
         }
     }
@@ -548,6 +594,8 @@ pub const Engine = struct {
             .sock = c.sock,
             .can_defer = true,
             .keep_alive = c.head.reusable() and c.input_done,
+            .can_defer_gzip = c.gzip == null,
+            .gzipped = c.gzip,
         };
         // The body was consumed here, not by std: tell it there is nothing to
         // discard, or it would mark the connection for closing.
@@ -561,6 +609,17 @@ pub const Engine = struct {
         };
         if (!res.sent and res.deferred == .none) {
             res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
+        }
+
+        if (res.deferred == .gzip) {
+            c.gzip = res.deferred.gzip;
+            // On failure the replay finds no result and sends the file plain.
+            self.startWork(c, .gzip, true) catch self.dispatch(c);
+            return;
+        }
+        if (c.gzip) |g| {
+            g.destroy();
+            c.gzip = null;
         }
 
         if (res.socket_released) {
@@ -580,9 +639,9 @@ pub const Engine = struct {
                 c.phase = .respond;
                 platform.fs.adviseWillNeed(f.handle, f.offset, @min(f.length, self.slice_bytes));
             },
+            .gzip => unreachable, // handled above
             .upload => |up| {
                 c.upload = up;
-                c.task = .{ .conn = c };
                 // A body already buffered (the path was spelled so that the
                 // PUT was not recognised before dispatch) is written in
                 // `beginReceive`, after any base copy.
@@ -591,7 +650,7 @@ pub const Engine = struct {
                     self.flush(c);
                     if (c.closed) return;
                 }
-                if (up.needsWorker()) return self.runOnWorker(c);
+                if (up.needsWorker()) return self.runStep(c);
                 return self.beginReceive(c);
             },
         }
@@ -599,13 +658,11 @@ pub const Engine = struct {
         self.flush(c);
     }
 
-    fn runOnWorker(self: *Engine, c: *Conn) void {
+    /// The upload's base check and copy, before its body.
+    fn runStep(self: *Engine, c: *Conn) void {
         const up = c.upload.?;
-        if (up.stage == .finished) return self.finishUpload(c);
-        c.phase = .saving;
-        c.deadline_ms = std.math.maxInt(i64);
-        self.saver.submit(&c.task.job) catch {
-            up.fail(500, "Save worker unavailable");
+        self.startWork(c, .upload_step, false) catch {
+            up.fail(500, "Worker unavailable");
             self.finishUpload(c);
         };
     }
@@ -613,20 +670,20 @@ pub const Engine = struct {
     /// The upload is ready for body bytes (after dispatch, or after the
     /// worker verified and copied the append base).
     fn beginReceive(self: *Engine, c: *Conn) void {
-        const up = c.upload.?;
         c.phase = .upload;
         self.progress(c);
         if (c.body_done) {
-            up.writeBody(c.body.items);
+            c.pending.appendSlice(self.allocator, c.body.items) catch return self.closeConn(c);
             c.body.clearRetainingCapacity();
-            if (up.stage == .finished) return self.finishUpload(c);
-            up.finishBody();
-            return self.runOnWorker(c);
+            c.body_done = false;
+            c.body_ended = true;
+            return self.writeUpload(c);
         }
         if (!c.head_extra_fed) {
             c.head_extra_fed = true;
             self.feedBody(c, c.head_buf[c.head_len..c.head_fill]);
         }
+        self.writeUpload(c);
         if (!c.closed and c.phase == .upload) self.flush(c);
     }
 
@@ -637,6 +694,7 @@ pub const Engine = struct {
         up.writeResponse(&aw.writer, c.head.reusable() and c.input_done) catch return self.closeConn(c);
         up.destroy();
         c.upload = null;
+        c.pending.clearAndFree(self.allocator);
         // Drop any unsent "100 Continue"; the final status replaces it.
         if (c.out_pos == 0) c.out.clearRetainingCapacity();
         c.reuse = c.head.reusable() and c.input_done and responseAllowsReuse(aw.written());
@@ -725,6 +783,7 @@ pub const Engine = struct {
         c.body_remaining = 0;
         c.chunked = .{};
         c.reuse = false;
+        c.body_ended = false;
         if (c.body.capacity > retain_buffer_bytes) c.body.clearAndFree(self.allocator) else c.body.clearRetainingCapacity();
         if (c.out.capacity > retain_buffer_bytes) c.out.clearAndFree(self.allocator);
         c.served += 1;
@@ -777,7 +836,7 @@ pub const TestLoop = struct {
         errdefer allocator.destroy(self);
         self.* = .{ .engine = undefined, .wake = try platform.event.WakeSignal.init() };
         self.engine = try Engine.init(allocator, io, server, self, notify);
-        self.engine.saver.stack_size = save_worker.test_stack_size;
+        self.engine.worker.stack_size = worker_mod.test_stack_size;
         platform.handle.setNonBlocking(self.engine.listenHandle());
         return self;
     }
@@ -1070,7 +1129,7 @@ fn headerValue(resp: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-test "http_conn: streamed chunked PUT with 100-continue saves during a stalled transfer; save worker exits when idle" {
+test "http_conn: streamed chunked PUT with 100-continue saves during a stalled transfer; worker exits when idle" {
     const alloc = testing.allocator;
     const io = testing.io;
 
@@ -1100,7 +1159,7 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     try srv.use(&route, GrantRoute.handle);
     const loop = try TestLoop.start(alloc, io, srv);
     defer loop.stopAndDestroy();
-    loop.engine.saver.idle_exit_ms = 150;
+    loop.engine.worker.idle_exit_ms = 150;
     try loop.run();
     const port = srv.port;
 
@@ -1173,12 +1232,12 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     try tmp.dir.writeFile(io, .{ .sub_path = "doc.bin", .data = expected });
 
     // The save used the worker, which exits once idle; only ever one thread.
-    try testing.expectEqual(@as(u32, 1), loop.engine.saver.starts);
+    try testing.expectEqual(@as(u32, 1), loop.engine.worker.starts);
     var waited: u32 = 0;
-    while (loop.engine.saver.isRunning() and waited < 200) : (waited += 1) {
+    while (loop.engine.worker.isRunning() and waited < 200) : (waited += 1) {
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     }
-    try testing.expect(!loop.engine.saver.isRunning());
+    try testing.expect(!loop.engine.worker.isRunning());
 
     // A stale If-Match is refused with 412 before the body is read.
     {
@@ -1326,4 +1385,87 @@ test "http_conn: at the cap the longest-idle connection makes room" {
     // The newer one survived.
     try testSend(io, &newer, request);
     alloc.free(try testReadResponse(alloc, &newer_reader.interface, false));
+}
+
+test "http_conn: first-time gzip runs on the worker, and twice at once is safe" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    var text_buf: [80_000]u8 = undefined;
+    for (&text_buf, 0..) |*b, i| b.* = "compress me please. "[i % 20];
+    const text: []const u8 = &text_buf;
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.js", .data = text });
+    const page = try std.mem.concat(alloc, u8, &.{ "<html><head></head><body>", text, "</body></html>" });
+    defer alloc.free(page);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "page.html", .data = page });
+    try fx.srv.setHtmlInjection("<script>injected()</script>");
+    try fx.loop.run();
+
+    const request = "GET /a.js HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n";
+    var one = try testConnect(io, fx.port);
+    defer one.close(io);
+    var two = try testConnect(io, fx.port);
+    defer two.close(io);
+    try testSend(io, &one, request);
+    try testSend(io, &two, request);
+    for ([_]*std.Io.net.Stream{ &one, &two }) |s| {
+        const resp = try testReadAll(alloc, io, s);
+        defer alloc.free(resp);
+        try testing.expect(std.mem.indexOf(u8, resp, "content-encoding: gzip\r\n") != null or std.mem.indexOf(u8, resp, "Content-Encoding: gzip\r\n") != null);
+        const plain = try compress_mod.decompressGzip(alloc, bodyOf(resp));
+        defer alloc.free(plain);
+        try testing.expectEqualStrings(text, plain);
+    }
+    try testing.expect(fx.loop.engine.worker.starts >= 1);
+
+    const html = try testExchange(alloc, io, fx.port, "GET /page.html HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
+    defer alloc.free(html);
+    const plain = try compress_mod.decompressGzip(alloc, bodyOf(html));
+    defer alloc.free(plain);
+    try testing.expect(std.mem.startsWith(u8, plain, "<html><head><script>injected()</script></head>"));
+}
+
+test "http_conn: a client vanishing mid-upload leaves the file alone and no temp file" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.bin", .data = "original" });
+    const doc_path = try std.fs.path.join(alloc, &.{ root, "doc.bin" });
+    defer alloc.free(doc_path);
+    const fg = try files_mod.FileGrants.init(alloc, io);
+    defer fg.deinit();
+    const token = try fg.grant(doc_path, .{ .read = true, .write = true });
+    const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    defer srv.deinit();
+    var route: GrantRoute = .{ .fg = fg };
+    try srv.use(&route, GrantRoute.handle);
+    const loop = try TestLoop.start(alloc, io, srv);
+    defer loop.stopAndDestroy();
+    try loop.run();
+
+    const chunk = try alloc.alloc(u8, 3 * write_chunk_bytes + 5);
+    defer alloc.free(chunk);
+    @memset(chunk, 'x');
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        var s = try testConnect(io, srv.port);
+        defer s.close(io);
+        const head = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nX-Aerogel-Force: 1\r\nContent-Length: 10000000\r\n\r\n", .{token});
+        defer alloc.free(head);
+        try testSend(io, &s, head);
+        // Sometimes leave at once, sometimes after several chunks.
+        if (round % 2 == 0) try testSend(io, &s, chunk);
+    }
+    try waitForConnections(io, &loop.engine, 0);
+    var it = tmp.dir.iterate();
+    var entries: usize = 0;
+    while (try it.next(io)) |_| entries += 1;
+    try testing.expectEqual(@as(usize, 1), entries);
+    const disk = try tmp.dir.readFileAlloc(io, "doc.bin", alloc, .limited(64));
+    defer alloc.free(disk);
+    try testing.expectEqualStrings("original", disk);
 }
