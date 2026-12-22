@@ -9,18 +9,13 @@
 //!     arrives, dispatching any interleaved events without dropping them.
 
 const std = @import("std");
+const browser_flags = @import("../browser/flags.zig");
 const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const pwa = @import("../protocol/pwa.zig");
 const cdp = @import("../protocol/cdp.zig");
 const wrapper_mod = @import("../browser/wrapper.zig");
-
-pub const OpenWindowResult = struct {
-    target_id: []u8,
-    session_id: []u8,
-    used_pwa: bool,
-};
 
 pub const EventHandler = struct {
     ctx: *anyopaque,
@@ -114,15 +109,11 @@ pub const CdpHost = struct {
             browser_path,
             "--remote-debugging-pipe",
             udir_arg,
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-features=OutdatedBuildDetector",
-            "--enable-features=WindowControlsOverlay",
-            "--enable-devtools-pwa-handler",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--no-startup-window",
         });
+        try browser_argv.appendSlice(a, &browser_flags.app_windows);
         if (browser_args) |extra| {
             try browser_argv.appendSlice(a, extra);
         }
@@ -395,186 +386,6 @@ pub const CdpHost = struct {
                 try self.read_buf.appendSlice(self.allocator, temp[0..@intCast(n)]);
             }
         }
-    }
-
-    pub fn sendTyped(
-        self: *CdpHost,
-        comptime P: type,
-        comptime R: type,
-        method: []const u8,
-        session_id: ?[]const u8,
-        params: ?P,
-        timeout_ms: u32,
-    ) !std.json.Parsed(cdp.CdpResponse(R)) {
-        const params_json: ?[]u8 = if (params) |p|
-            try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(p, .{ .emit_null_optional_fields = false })})
-        else
-            null;
-        defer if (params_json) |pj| self.allocator.free(pj);
-
-        const raw = try self.sendJson(method, session_id, params_json, timeout_ms);
-        defer self.allocator.free(raw);
-
-        var parsed = try std.json.parseFromSlice(cdp.CdpResponse(R), self.allocator, raw, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
-        if (parsed.value.@"error") |e| {
-            log_mod.logger.warn("CDP error for {s}: code={?d} message={s}", .{ method, e.code, e.message orelse "unknown" });
-            parsed.deinit();
-            return error.CdpFailed;
-        }
-        return parsed;
-    }
-
-    /// Open a new window for `url` and inject `shim_source` BEFORE any page script runs.
-    pub fn openWindow(
-        self: *CdpHost,
-        origin: []const u8,
-        url: []const u8,
-        shim_source: []const u8,
-        use_pwa: bool,
-    ) !OpenWindowResult {
-        if (use_pwa) {
-            if (self.openPwaWindow(origin, url, shim_source)) |res| {
-                return res;
-            } else |err| {
-                log_mod.logger.warn("PWA.launch failed for {s}: {any} — falling back to Target.createTarget", .{ origin, err });
-            }
-        }
-        return self.openStandardWindow(url, shim_source);
-    }
-
-    fn openStandardWindow(self: *CdpHost, url: []const u8, shim_source: []const u8) !OpenWindowResult {
-        const CreateParams = struct {
-            url: []const u8,
-            newWindow: bool = true,
-        };
-        const CreateResult = struct {
-            targetId: []const u8 = "",
-        };
-
-        const created = try self.sendTyped(CreateParams, CreateResult, "Target.createTarget", null, .{
-            .url = "about:blank",
-            .newWindow = true,
-        }, 10_000);
-        defer created.deinit();
-
-        const tid_raw = if (created.value.result) |r| r.targetId else "";
-        if (tid_raw.len == 0) return error.TargetNotFound;
-        const target_id = try self.allocator.dupe(u8, tid_raw);
-        errdefer self.allocator.free(target_id);
-
-        const attach = try self.sendTyped(cdp.AttachToTargetParams, cdp.AttachToTargetResult, "Target.attachToTarget", null, .{
-            .targetId = target_id,
-            .flatten = true,
-        }, 10_000);
-        defer attach.deinit();
-
-        const sid_raw = if (attach.value.result) |r| r.sessionId else "";
-        if (sid_raw.len == 0) return error.TargetNotFound;
-        const session_id = try self.allocator.dupe(u8, sid_raw);
-        errdefer self.allocator.free(session_id);
-
-        if (self.sendJson("Page.enable", session_id, null, 5_000)) |r| self.allocator.free(r) else |_| {}
-        if (self.sendJson("Runtime.enable", session_id, null, 5_000)) |r| self.allocator.free(r) else |_| {}
-
-        const add_script = try self.sendTyped(cdp.AddScriptParams, cdp.AddScriptResult, "Page.addScriptToEvaluateOnNewDocument", session_id, .{
-            .source = shim_source,
-        }, 10_000);
-        add_script.deinit();
-
-        const NavigateParams = struct { url: []const u8 };
-        const nav = try self.sendTyped(NavigateParams, cdp.EmptyResult, "Page.navigate", session_id, .{
-            .url = url,
-        }, 10_000);
-        nav.deinit();
-
-        return .{
-            .target_id = target_id,
-            .session_id = session_id,
-            .used_pwa = false,
-        };
-    }
-
-    fn openPwaWindow(self: *CdpHost, origin: []const u8, url: []const u8, shim_source: []const u8) !OpenWindowResult {
-        const manifest_id = try pwa.resolveManifestId(self.allocator, origin, "/");
-        defer self.allocator.free(manifest_id);
-        const install_url = try std.fmt.allocPrint(self.allocator, "{s}/", .{std.mem.trimEnd(u8, origin, "/")});
-        defer self.allocator.free(install_url);
-
-        var launched_tid = self.tryPwaLaunch(manifest_id, url) catch null;
-        if (launched_tid == null) {
-            const inst = try self.sendTyped(pwa.InstallParams, cdp.EmptyResult, "PWA.install", null, .{
-                .manifestId = manifest_id,
-                .installUrlOrBundleUrl = install_url,
-            }, 15_000);
-            inst.deinit();
-
-            const cfg_resp = self.sendTyped(pwa.ChangeAppUserSettingsParams, cdp.EmptyResult, "PWA.changeAppUserSettings", null, .{
-                .manifestId = manifest_id,
-                .displayMode = .standalone,
-            }, 10_000) catch null;
-            if (cfg_resp) |r| r.deinit();
-
-            launched_tid = try self.tryPwaLaunch(manifest_id, url);
-        }
-
-        const target_id = launched_tid.?;
-        errdefer self.allocator.free(target_id);
-
-        const attach = try self.sendTyped(cdp.AttachToTargetParams, cdp.AttachToTargetResult, "Target.attachToTarget", null, .{
-            .targetId = target_id,
-            .flatten = true,
-        }, 10_000);
-        defer attach.deinit();
-
-        const sid_raw = if (attach.value.result) |r| r.sessionId else "";
-        if (sid_raw.len == 0) return error.TargetNotFound;
-        const session_id = try self.allocator.dupe(u8, sid_raw);
-        errdefer self.allocator.free(session_id);
-
-        if (self.sendJson("Page.enable", session_id, null, 5_000)) |r| self.allocator.free(r) else |_| {}
-        if (self.sendJson("Runtime.enable", session_id, null, 5_000)) |r| self.allocator.free(r) else |_| {}
-
-        const add_script = try self.sendTyped(cdp.AddScriptParams, cdp.AddScriptResult, "Page.addScriptToEvaluateOnNewDocument", session_id, .{
-            .source = shim_source,
-        }, 10_000);
-        add_script.deinit();
-
-        if (self.sendJson("Page.reload", session_id, null, 5_000)) |r| self.allocator.free(r) else |_| {}
-
-        return .{
-            .target_id = target_id,
-            .session_id = session_id,
-            .used_pwa = true,
-        };
-    }
-
-    fn tryPwaLaunch(self: *CdpHost, manifest_id: []const u8, url: []const u8) ![]u8 {
-        const resp = try self.sendTyped(pwa.LaunchParams, pwa.LaunchResult, "PWA.launch", null, .{
-            .manifestId = manifest_id,
-            .url = url,
-        }, 10_000);
-        defer resp.deinit();
-        const tid = if (resp.value.result) |r| r.targetId else "";
-        if (tid.len == 0) return error.TargetNotFound;
-        return try self.allocator.dupe(u8, tid);
-    }
-
-    pub fn focusTarget(self: *CdpHost, target_id: []const u8) !void {
-        const Params = struct { targetId: []const u8 };
-        const resp = try self.sendTyped(Params, cdp.EmptyResult, "Target.activateTarget", null, .{
-            .targetId = target_id,
-        }, 5_000);
-        resp.deinit();
-    }
-
-    pub fn closeTarget(self: *CdpHost, target_id: []const u8) void {
-        const resp = self.sendTyped(cdp.CloseTargetParams, cdp.CloseTargetResult, "Target.closeTarget", null, .{
-            .targetId = target_id,
-        }, 5_000) catch return;
-        resp.deinit();
     }
 
     pub fn shutdown(self: *CdpHost) void {

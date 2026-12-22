@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
             log_mod.logger.err("Config missing appDirectory for packaging", .{});
             return error.MissingConfig;
         };
-        const packager_mod = @import("packager.zig");
+        const pack = @import("packager/pack.zig");
         const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
         if (lib == null) {
             log_mod.logger.err("Config missing loadLibrary for packaging", .{});
@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
         else
             app_dir;
 
-        try packager_mod.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
+        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }
@@ -518,14 +518,13 @@ test {
     _ = @import("config.zig");
     _ = @import("util/mime.zig");
     _ = @import("util/ignore.zig");
-    _ = @import("util/random.zig");
     _ = @import("platform/platform.zig");
     _ = @import("util/path.zig");
     _ = @import("bridge/http_mount.zig");
-    _ = @import("package.zig");
+    _ = @import("packager/package.zig");
     _ = @import("net/socket.zig");
-    _ = @import("net/raw_http.zig");
     _ = @import("net/websocket.zig");
+    _ = @import("net/ws_frame.zig");
     _ = @import("protocol/cdp.zig");
     _ = @import("protocol/bidi.zig");
     _ = @import("protocol/pwa.zig");
@@ -546,7 +545,6 @@ test {
     _ = @import("daemon/window_url.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/daemon.zig");
-    _ = @import("daemon/http_parse.zig");
     _ = @import("daemon/http_conn.zig");
     _ = @import("daemon/worker.zig");
     _ = @import("utils.zig");

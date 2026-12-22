@@ -1,6 +1,6 @@
 const std = @import("std");
-const platform = @import("platform/platform.zig");
-const compress_mod = @import("util/compress.zig");
+const platform = @import("../platform/platform.zig");
+const compress_mod = @import("../util/compress.zig");
 
 // Tar + Gzip package — solid archive compressed with gzip/deflate.
 // Self-extracting: aerogel binary + appended gzip(tar) + [u64 payload_len] + ["AEROGEL\x00"].
@@ -163,11 +163,6 @@ pub const PackageReader = struct {
         return null;
     }
 
-    pub fn tryGetAsset(self: *PackageReader, rel_path: []const u8) !?[]u8 {
-        const entry = self.find(rel_path) orelse return null;
-        return try self.allocator.dupe(u8, entry.content);
-    }
-
     pub fn getEmbeddedConfigJson(self: *PackageReader) !?[]u8 {
         const entry = self.find("config") orelse return null;
         return try self.allocator.dupe(u8, entry.content);
@@ -202,8 +197,7 @@ pub const PackageReader = struct {
         environ: *const std.process.Environ.Map,
     ) ![]const u8 {
         const tmp_dir = platform.process.getTempDir(environ);
-        const random_mod = @import("util/random.zig");
-        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, random_mod.randomU64(), std.fs.path.extension(entry.name) });
+        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, platform.random.int(u64), std.fs.path.extension(entry.name) });
         errdefer self.allocator.free(out_path);
         var out = try std.Io.Dir.cwd().createFile(io, out_path, .{});
         errdefer {

@@ -22,6 +22,13 @@ pub fn fill(buf: []u8) error{RandomFailed}!void {
     return impl.fill(buf);
 }
 
+/// A random integer. Panics without a CSPRNG, like `hex16`.
+pub fn int(comptime T: type) T {
+    var value: T = undefined;
+    fill(std.mem.asBytes(&value)) catch @panic("CSPRNG unavailable");
+    return value;
+}
+
 /// 128 random bits as 32 lowercase hex characters. Panics if the OS has no
 /// CSPRNG (secrets must never be predictable).
 pub fn hex16() [32]u8 {

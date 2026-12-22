@@ -1,5 +1,5 @@
 const std = @import("std");
-const package_mod = @import("../package.zig");
+const package_mod = @import("../packager/package.zig");
 const PackageReader = package_mod.PackageReader;
 const mime = @import("../util/mime.zig");
 const socket_mod = @import("../net/socket.zig");
@@ -7,11 +7,11 @@ const Socket = socket_mod.Socket;
 const Listener = socket_mod.Listener;
 const log_mod = @import("../util/log.zig");
 const compress_mod = @import("../util/compress.zig");
-const sync = @import("../util/sync.zig");
 const platform = @import("../platform/platform.zig");
 const files_mod = @import("../files/grants.zig");
 
 const arena_retain_limit: usize = 32 * 1024;
+const upload_chunk_bytes: usize = 256 * 1024;
 const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
 const gzip_cache_max_entry_bytes: usize = 2 * 1024 * 1024;
 
@@ -60,24 +60,25 @@ pub const Request = struct {
     }
 };
 
-/// An open file range whose bytes the daemon's event loop sends after the
-/// response head (see `Response.can_defer`). The loop owns and closes `handle`.
+/// An open file range to send after the response head. Whoever sends it closes
+/// `handle`.
 pub const DeferredFile = struct {
     handle: platform.Handle,
     offset: u64,
     length: u64,
 };
 
-/// Work a handler handed back to the daemon's event loop instead of finishing
-/// inline. Only produced when `Response.can_defer` is set.
+/// Slow work a handler leaves for the server to finish. The daemon's event loop
+/// runs it without blocking other connections; standalone mode runs it in place
+/// on the connection's thread.
 pub const Deferred = union(enum) {
     none,
     /// The head is written; send this file range as the body.
     file: DeferredFile,
-    /// A file-grant PUT: the loop feeds the body and sends the reply later.
+    /// A file-grant PUT: the server feeds the body and sends the reply.
     upload: *files_mod.UploadJob,
-    /// A static file not yet gzipped: compress off the loop, then dispatch the
-    /// request again with the result in `Response.gzipped`.
+    /// A static file not yet gzipped: run the job, then dispatch the request
+    /// again with the result in `Response.gzipped`.
     gzip: *GzipJob,
 };
 
@@ -127,17 +128,10 @@ pub const Response = struct {
     sock: Socket,
     sent: bool = false,
     socket_released: bool = false,
-    /// Set by the daemon's non-blocking connection loop (`daemon/http_conn.zig`).
-    /// Handlers with large bodies (file grants, static files) then return the
-    /// work in `deferred` instead of blocking on the socket. Standalone mode
-    /// leaves it false and keeps the blocking path.
-    can_defer: bool = false,
     deferred: Deferred = .none,
     /// Set by the daemon loop when this request's connection may be reused.
     /// Error responses still close it.
     keep_alive: bool = false,
-    /// The daemon loop allows `deferred = .gzip`.
-    can_defer_gzip: bool = false,
     /// The finished job when such a request is replayed.
     gzipped: ?*const GzipJob = null,
 
@@ -307,9 +301,9 @@ pub const HTTPServer = struct {
     html_injection: ?[]u8 = null,
     /// Content-Security-Policy applied to every response. Owned.
     csp: ?[]u8 = null,
-    arena_lock: sync.Mutex = .{},
+    arena_lock: std.Io.Mutex = .init,
     cached_arena: ?std.heap.ArenaAllocator = null,
-    gzip_cache_lock: sync.Mutex = .{},
+    gzip_cache_lock: std.Io.Mutex = .init,
     gzip_cache: std.StringHashMap(GzipCacheEntry),
     gzip_cache_bytes: usize = 0,
 
@@ -704,8 +698,8 @@ pub const HTTPServer = struct {
     }
 
     fn acquireRequestArena(self: *HTTPServer) std.heap.ArenaAllocator {
-        self.arena_lock.lock();
-        defer self.arena_lock.unlock();
+        self.arena_lock.lockUncancelable(self.io);
+        defer self.arena_lock.unlock(self.io);
         if (self.cached_arena) |arena| {
             self.cached_arena = null;
             return arena;
@@ -716,18 +710,18 @@ pub const HTTPServer = struct {
     fn releaseRequestArena(self: *HTTPServer, arena: *std.heap.ArenaAllocator) void {
         if (arena.queryCapacity() == 0) return;
         _ = arena.reset(.{ .retain_with_limit = arena_retain_limit });
-        self.arena_lock.lock();
+        self.arena_lock.lockUncancelable(self.io);
         const stored = if (self.cached_arena == null) blk: {
             self.cached_arena = arena.*;
             break :blk true;
         } else false;
-        self.arena_lock.unlock();
+        self.arena_lock.unlock(self.io);
         if (!stored) arena.deinit();
     }
 
     fn clearGzipCache(self: *HTTPServer) void {
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         var it = self.gzip_cache.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -738,8 +732,8 @@ pub const HTTPServer = struct {
     }
 
     fn lookupGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64) ?[]u8 {
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         const entry = self.gzip_cache.get(abs_path) orelse return null;
         if (entry.mtime_ns != mtime_ns or entry.orig_size != orig_size) return null;
         return self.allocator.dupe(u8, entry.gz) catch null;
@@ -747,8 +741,8 @@ pub const HTTPServer = struct {
 
     fn storeGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64, gz: []const u8) void {
         if (gz.len > gzip_cache_max_entry_bytes or gz.len > gzip_cache_max_bytes) return;
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         if (self.gzip_cache.fetchRemove(abs_path)) |old| {
             self.gzip_cache_bytes -= old.value.gz.len;
             self.allocator.free(old.key);
@@ -889,15 +883,19 @@ pub const HTTPServer = struct {
             .sock = sock,
         };
 
-        self.dispatchFrom(0, &req, &res) catch |err| {
-            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
-            if (!res.sent) {
-                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
-            }
-        };
-        if (!res.sent) {
-            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
+        self.handle(&req, &res);
+        var gzip: ?*GzipJob = null;
+        defer if (gzip) |job| job.destroy();
+        if (res.deferred == .gzip) {
+            const job = res.deferred.gzip;
+            gzip = job;
+            job.run(self.io);
+            res = .{ .server = self, .arena = req_arena, .http = &http_req, .sock = sock, .gzipped = job };
+            self.handle(&req, &res);
         }
+        self.finishDeferred(&req, &res) catch |err| {
+            log_mod.logger.debug("[HTTP] transfer failed: {any}", .{err});
+        };
         if (res.socket_released) {
             close_socket = false;
         }
@@ -913,11 +911,9 @@ pub const HTTPServer = struct {
         return self.handleStatic(req, res, next);
     }
 
-    /// Serve `path` gzipped without compressing on the event loop: from the
-    /// cache, from a finished job, or by deferring a new job. `.inline_` means
-    /// the caller compresses itself (standalone mode); `.plain` means send it
-    /// uncompressed.
-    fn serveGzipped(self: *HTTPServer, res: *Response, content_type: []const u8, path: []const u8, mtime_ns: i96, size: u64, injection: ?[]const u8) !enum { served, plain, inline_ } {
+    /// Serve `path` gzipped: from the cache or a finished job, else by leaving a
+    /// job for the server. `.plain` means send the file uncompressed.
+    fn serveGzipped(self: *HTTPServer, res: *Response, content_type: []const u8, path: []const u8, mtime_ns: i96, size: u64, injection: ?[]const u8) !enum { served, plain } {
         if (self.lookupGzipCache(path, mtime_ns, size)) |cached_gz| {
             defer self.allocator.free(cached_gz);
             try self.sendWithSecurityHeaders(res, content_type, cached_gz, "gzip");
@@ -930,7 +926,6 @@ pub const HTTPServer = struct {
             try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
             return .served;
         }
-        if (!res.can_defer_gzip) return .inline_;
         const a = self.allocator;
         const job = try a.create(GzipJob);
         errdefer a.destroy(job);
@@ -957,29 +952,10 @@ pub const HTTPServer = struct {
         if (accept_gzip and !is_head and compress_mod.isCompressibleMime(content_type) and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
             switch (try self.serveGzipped(res, content_type, abs_path, st.mtime.nanoseconds, st.size, null)) {
                 .served => return true,
-                .plain => {
-                    try self.streamFile(res, content_type, &file, st.size, false, is_head);
-                    return true;
-                },
-                .inline_ => {},
-            }
-            const buf = self.allocator.alloc(u8, @intCast(st.size)) catch null;
-            if (buf) |data| {
-                defer self.allocator.free(data);
-                const n = file.readPositionalAll(self.io, data, 0) catch 0;
-                if (n == st.size) {
-                    if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
-                        defer self.allocator.free(gz);
-                        self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
-                        try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
-                        return true;
-                    }
-                    try self.sendWithSecurityHeaders(res, content_type, data, null);
-                    return true;
-                }
+                .plain => {},
             }
         }
-        try self.streamFile(res, content_type, &file, st.size, false, is_head);
+        try self.sendFile(res, content_type, &file, st.size, is_head);
         return true;
     }
 
@@ -1125,7 +1101,6 @@ pub const HTTPServer = struct {
             switch (try self.serveGzipped(res, "text/html", abs_path, st.mtime.nanoseconds, st.size, self.html_injection)) {
                 .served => return true,
                 .plain => compress = false,
-                .inline_ => {},
             }
         }
         const html_data = self.allocator.alloc(u8, @intCast(st.size)) catch return false;
@@ -1245,65 +1220,82 @@ pub const HTTPServer = struct {
         try self.sendWithSecurityHeaders(res, content_type, data, null);
     }
 
-    fn streamFile(self: *HTTPServer, res: *Response, content_type: []const u8, file: *std.Io.File, file_size: u64, accept_gzip: bool, is_head: bool) !void {
-        const is_compressible = compress_mod.isCompressibleMime(content_type) and file_size > 256;
-        if (is_compressible and accept_gzip and !is_head and file_size <= 4 * 1024 * 1024) {
-            const buf = self.allocator.alloc(u8, @intCast(file_size)) catch null;
-            if (buf) |data| {
-                defer self.allocator.free(data);
-                const n = file.readPositionalAll(self.io, data, 0) catch 0;
-                if (n == file_size) {
-                    try self.sendBuffer(res, content_type, data, accept_gzip, false);
-                    return;
-                }
-            }
-        }
-
+    /// Write the head for an open file; the server sends its bytes. Takes the
+    /// handle over unless `is_head`.
+    fn sendFile(self: *HTTPServer, res: *Response, content_type: []const u8, file: *std.Io.File, file_size: u64, is_head: bool) !void {
         if (res.sent) return error.ResponseAlreadySent;
         res.sent = true;
 
         var headers_buf: [5]std.http.Header = undefined;
-        const hdrs = self.buildContentHeaders(&headers_buf, content_type, null);
         var empty_buf: [0]u8 = .{};
-
-        if (res.can_defer and !is_head) {
-            // Daemon event loop: write the head only; the loop sends the file
-            // in slices so a large asset never blocks other connections.
-            _ = try res.http.respondStreaming(&empty_buf, .{
-                .content_length = file_size,
-                .respond_options = .{ .keep_alive = res.keep_alive, .extra_headers = hdrs },
-            });
-            res.deferred = .{ .file = .{ .handle = file.handle, .offset = 0, .length = file_size } };
-            return;
-        }
-
-        var body_buf: [16 * 1024]u8 = undefined;
-        var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
+        var body = try res.http.respondStreaming(&empty_buf, .{
             .content_length = file_size,
             .respond_options = .{
                 .keep_alive = res.keep_alive,
-                .extra_headers = hdrs,
+                .extra_headers = self.buildContentHeaders(&headers_buf, content_type, null),
             },
         });
-
         if (is_head) {
             var pattern = [_][]const u8{&.{0}};
             try body.writer.writeSplatAll(&pattern, @intCast(file_size));
-            try body.end();
-            return;
+            return body.end();
         }
+        res.deferred = .{ .file = .{ .handle = file.handle, .offset = 0, .length = file_size } };
+    }
 
-        var chunk: [16 * 1024]u8 = undefined;
-        var offset: u64 = 0;
-        while (offset < file_size) {
-            const to_read = @min(chunk.len, file_size - offset);
-            const n = try file.readPositionalAll(self.io, chunk[0..to_read], offset);
-            if (n == 0) break;
-            try body.writer.writeAll(chunk[0..n]);
-            offset += n;
+    /// Run the middleware stack, answering 500 or 404 if it sent nothing.
+    pub fn handle(self: *HTTPServer, req: *Request, res: *Response) void {
+        self.dispatchFrom(0, req, res) catch |err| {
+            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
+            if (!res.sent and res.deferred == .none) {
+                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
+            }
+        };
+        if (!res.sent and res.deferred == .none) {
+            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
         }
-        if (offset != file_size) return error.UnexpectedEof;
-        try body.end();
+    }
+
+    /// Standalone mode: finish `res.deferred` on this thread.
+    fn finishDeferred(self: *HTTPServer, req: *Request, res: *Response) !void {
+        const out = req.http.server.out;
+        switch (res.deferred) {
+            .none => {},
+            .gzip => unreachable, // run and replayed by the caller
+            .file => |f| {
+                const file: std.Io.File = .{ .handle = f.handle, .flags = .{ .nonblocking = false } };
+                defer file.close(self.io);
+                var buf: [16 * 1024]u8 = undefined;
+                var reader = file.reader(self.io, &buf);
+                try reader.seekTo(f.offset);
+                const sent = try out.sendFileAll(&reader, .limited64(f.length));
+                if (sent != f.length) return error.UnexpectedEof;
+                try out.flush();
+            },
+            .upload => |up| {
+                defer up.destroy();
+                const scratch = try self.allocator.alloc(u8, upload_chunk_bytes);
+                defer self.allocator.free(scratch);
+                if (up.needsWorker()) up.runBlocking(scratch);
+                if (up.stage == .receive) {
+                    if (!req.body_deferred) {
+                        up.writeBody(req.body);
+                    } else if (req.http.head.transfer_encoding != .none or (req.http.head.content_length orelse 0) > 0) {
+                        var transfer_buf: [16 * 1024]u8 = undefined;
+                        const body = try req.http.readerExpectContinue(&transfer_buf);
+                        while (up.stage == .receive) {
+                            const n = try body.readSliceShort(scratch);
+                            if (n == 0) break;
+                            up.writeBody(scratch[0..n]);
+                        }
+                    }
+                    up.finishBody();
+                    up.runBlocking(scratch);
+                }
+                try up.writeResponse(out, false);
+                try out.flush();
+            },
+        }
     }
 };
 

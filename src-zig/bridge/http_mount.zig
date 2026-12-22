@@ -22,7 +22,6 @@ const js_api = @import("../browser/js_api.zig");
 const compress_mod = @import("../util/compress.zig");
 const files_mod = @import("../files/grants.zig");
 const log_mod = @import("../util/log.zig");
-const sync = @import("../util/sync.zig");
 
 const shim_paths = [_][]const u8{ "/_aerogel/aerogel.js", "/_aerogel/shim.js" };
 
@@ -36,7 +35,7 @@ pub const BridgeMount = struct {
     ws_upgrade_cb: ?WsUpgradeCallback = null,
 
     /// Guards the shim cache below. Requests build it lazily on first use.
-    lock: sync.Mutex = .{},
+    lock: std.Io.Mutex = .init,
     shim_js: ?[]u8 = null,
     shim_js_gz: ?[]u8 = null,
     /// The origin/port the cached shim was built for. The cache is rebuilt if
@@ -51,8 +50,8 @@ pub const BridgeMount = struct {
     /// origin. The returned slices stay valid until the origin changes, which
     /// cannot happen once the server is running.
     fn shim(self: *BridgeMount) !Shim {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.server.io);
+        defer self.lock.unlock(self.server.io);
 
         const server = self.server;
         if (self.shim_js) |js| {
@@ -178,8 +177,8 @@ pub const BridgeMount = struct {
             cb(self.ws_upgrade_ctx, self.bridge, res.sock.stream.socket.handle, leftover);
             return;
         }
-        var ws = WebSocket.fromUpgraded(self.server.io, res.sock, leftover);
-        defer ws.close();
+        var ws = try WebSocket.fromUpgraded(self.server.allocator, self.server.io, res.sock, leftover);
+        defer ws.deinit();
         try self.bridge.handleWebSocketConnection(&ws);
     }
 
@@ -285,6 +284,8 @@ pub fn mountWithOptions(allocator: std.mem.Allocator, server: *HTTPServer, bridg
     });
 }
 
+const test_http = @import("../util/test_http.zig");
+
 test "bridge mount: registers middleware and injects token into HTML" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -305,51 +306,6 @@ test "bridge mount: registers middleware and injects token into HTML" {
     defer alloc.free(injected);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
-}
-
-fn httpTestExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, raw_req: []const u8) ![]u8 {
-    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
-    var stream = try addr.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-
-    var wbuf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &wbuf);
-    // The reply is read until EOF, so ask for the connection to be closed.
-    const line_end = std.mem.indexOf(u8, raw_req, "\r\n").? + 2;
-    try writer.interface.writeAll(raw_req[0..line_end]);
-    try writer.interface.writeAll("Connection: close\r\n");
-    try writer.interface.writeAll(raw_req[line_end..]);
-    try writer.interface.flush();
-
-    var rbuf: [8192]u8 = undefined;
-    var reader = stream.reader(io, &rbuf);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        const n = reader.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        try out.appendSlice(alloc, tmp[0..n]);
-    }
-    return try out.toOwnedSlice(alloc);
-}
-
-fn extractHeaderVal(resp: []const u8, name: []const u8) ?[]const u8 {
-    const hdr_end = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse resp.len;
-    var lines = std.mem.splitSequence(u8, resp[0..hdr_end], "\r\n");
-    _ = lines.next(); // status line
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) {
-            return std.mem.trim(u8, line[colon + 1 ..], " \t");
-        }
-    }
-    return null;
-}
-
-fn responseBody(resp: []const u8) []const u8 {
-    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
-    return resp[sep + 4 ..];
 }
 
 test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, append, 1GiB sparse" {
@@ -433,12 +389,12 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
 
     // 404 unknown token & traversal
     {
-        const r = try httpTestExchange(alloc, io, srv.port, "GET /_aerogel/file/00000000000000000000000000000000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        const r = try test_http.exchangeClose(alloc, io, srv.port, "GET /_aerogel/file/00000000000000000000000000000000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
     {
-        const r = try httpTestExchange(alloc, io, srv.port, "GET /_aerogel/file/../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        const r = try test_http.exchangeClose(alloc, io, srv.port, "GET /_aerogel/file/../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
@@ -447,7 +403,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 403 "));
     }
@@ -456,10 +412,10 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "OPTIONS /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {s}\r\n\r\n", .{ rw_tok, orig });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 204 "));
-        try std.testing.expectEqualStrings(orig, extractHeaderVal(r, "Access-Control-Allow-Origin").?);
+        try std.testing.expectEqualStrings(orig, test_http.header(r, "Access-Control-Allow-Origin").?);
     }
 
     // 200 full GET (even with Accept-Encoding: gzip -> never compressed!)
@@ -468,21 +424,21 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expect(extractHeaderVal(r, "Content-Encoding") == null);
-        try std.testing.expectEqualStrings("bytes", extractHeaderVal(r, "Accept-Ranges").?);
-        try std.testing.expectEqualStrings("no-store", extractHeaderVal(r, "Cache-Control").?);
-        try std.testing.expectEqualStrings(initial, responseBody(r));
-        etag1_owned = try alloc.dupe(u8, extractHeaderVal(r, "ETag").?);
+        try std.testing.expect(test_http.header(r, "Content-Encoding") == null);
+        try std.testing.expectEqualStrings("bytes", test_http.header(r, "Accept-Ranges").?);
+        try std.testing.expectEqualStrings("no-store", test_http.header(r, "Cache-Control").?);
+        try std.testing.expectEqualStrings(initial, test_http.body(r));
+        etag1_owned = try alloc.dupe(u8, test_http.header(r, "ETag").?);
     }
 
     // 304 If-None-Match
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {s}\r\n\r\n", .{ rw_tok, etag1_owned });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 304 "));
     }
@@ -491,38 +447,38 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-19\r\nIf-Range: {s}\r\n\r\n", .{ rw_tok, etag1_owned });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 206 "));
-        try std.testing.expectEqualStrings("bytes 10-19/62", extractHeaderVal(r, "Content-Range").?);
-        try std.testing.expectEqualStrings("ABCDEFGHIJ", responseBody(r));
+        try std.testing.expectEqualStrings("bytes 10-19/62", test_http.header(r, "Content-Range").?);
+        try std.testing.expectEqualStrings("ABCDEFGHIJ", test_http.body(r));
     }
 
     // If-Range mismatch -> 200 full
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-19\r\nIf-Range: \"stale\"\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings(initial, responseBody(r));
+        try std.testing.expectEqualStrings(initial, test_http.body(r));
     }
 
     // 416 unsatisfiable
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=999-1000\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 416 "));
-        try std.testing.expectEqualStrings("bytes */62", extractHeaderVal(r, "Content-Range").?);
+        try std.testing.expectEqualStrings("bytes */62", test_http.header(r, "Content-Range").?);
     }
 
     // 403 PUT on read-only grant
     {
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\nIf-Match: {s}\r\n\r\nabc", .{ ro_tok, etag1_owned });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 403 "));
     }
@@ -531,7 +487,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\nabc", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 412 "));
     }
@@ -543,10 +499,10 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ rw_tok, etag1_owned, replaced.len, replaced });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        etag2_owned = try alloc.dupe(u8, extractHeaderVal(r, "ETag").?);
+        etag2_owned = try alloc.dupe(u8, test_http.header(r, "ETag").?);
 
         const st = try pfs.stat(file_z.ptr);
         try std.testing.expectEqual(@as(u32, 0o640), st.mode);
@@ -557,7 +513,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
         const bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: {s}\r\nX-Aerogel-Base-Length: 12\r\nX-Aerogel-Base-Sha256: {s}\r\nContent-Length: 4\r\n\r\n_END", .{ rw_tok, etag2_owned, bad_sha });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 409 "));
     }
@@ -569,7 +525,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
         const good_sha = std.fmt.bytesToHex(dig, .lower);
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: {s}\r\nX-Aerogel-Base-Length: 12\r\nX-Aerogel-Base-Sha256: {s}\r\nContent-Length: 7\r\n\r\n_APPEND", .{ rw_tok, etag2_owned, good_sha });
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
         const disk = try tmp.dir.readFileAlloc(io, "sample.txt", alloc, .limited(1024));
@@ -582,7 +538,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
         try tmp.dir.writeFile(io, .{ .sub_path = "sample.txt", .data = "EXTERNALLY_MODIFIED" });
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 412 "));
     }
@@ -591,18 +547,18 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const hreq = try std.fmt.allocPrint(alloc, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{sp_tok});
         defer alloc.free(hreq);
-        const hr = try httpTestExchange(alloc, io, srv.port, hreq);
+        const hr = try test_http.exchangeClose(alloc, io, srv.port, hreq);
         defer alloc.free(hr);
         try std.testing.expect(std.mem.startsWith(u8, hr, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings("1073741824", extractHeaderVal(hr, "Content-Length").?);
-        try std.testing.expectEqual(@as(usize, 0), responseBody(hr).len);
+        try std.testing.expectEqualStrings("1073741824", test_http.header(hr, "Content-Length").?);
+        try std.testing.expectEqual(@as(usize, 0), test_http.body(hr).len);
 
         const rreq = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={d}-{d}\r\n\r\n", .{ sp_tok, marker_off, marker_off + marker.len - 1 });
         defer alloc.free(rreq);
-        const rr = try httpTestExchange(alloc, io, srv.port, rreq);
+        const rr = try test_http.exchangeClose(alloc, io, srv.port, rreq);
         defer alloc.free(rr);
         try std.testing.expect(std.mem.startsWith(u8, rr, "HTTP/1.1 206 "));
-        try std.testing.expectEqualStrings(marker, responseBody(rr));
+        try std.testing.expectEqualStrings(marker, test_http.body(rr));
     }
 
     // Revoke -> 404
@@ -610,7 +566,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{rw_tok});
         defer alloc.free(req);
-        const r = try httpTestExchange(alloc, io, srv.port, req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
@@ -721,10 +677,10 @@ test "served bridge shim carries no launch args, tokens or paths" {
     try std.testing.expect(std.mem.indexOf(u8, fx.br.launch_args_json.?, fx.file_abs) != null);
 
     const req = "GET /_aerogel/aerogel.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-    const r = try httpTestExchange(alloc, io, srv.port, req);
+    const r = try test_http.exchangeClose(alloc, io, srv.port, req);
     defer alloc.free(r);
     try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    const body = responseBody(r);
+    const body = test_http.body(r);
     try std.testing.expect(std.mem.indexOf(u8, body, "launchArgs:null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, fx.token) == null);
     try std.testing.expect(std.mem.indexOf(u8, body, fx.file_abs) == null);
@@ -733,9 +689,9 @@ test "served bridge shim carries no launch args, tokens or paths" {
 
     // The same holds for the gzip-encoded copy.
     const greq = "GET /_aerogel/aerogel.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n";
-    const gr = try httpTestExchange(alloc, io, srv.port, greq);
+    const gr = try test_http.exchangeClose(alloc, io, srv.port, greq);
     defer alloc.free(gr);
-    try std.testing.expectEqualStrings("gzip", extractHeaderVal(gr, "Content-Encoding").?);
+    try std.testing.expectEqualStrings("gzip", test_http.header(gr, "Content-Encoding").?);
 }
 
 test "launchArgs from the CDP-injected shim survive the served shim loading (headless Chromium)" {

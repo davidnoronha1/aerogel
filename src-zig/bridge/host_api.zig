@@ -1,7 +1,6 @@
 //! The C callbacks a native library calls back into, one set per bridge.
 
 const std = @import("std");
-const sync = @import("../util/sync.zig");
 const log_mod = @import("../util/log.zig");
 const files_mod = @import("../files/grants.zig");
 const BridgeServer = @import("bridge.zig").BridgeServer;
@@ -13,15 +12,14 @@ pub const MaxBridgeSlots: usize = 64;
 /// multiple daemon-hosted apps never hijack each other's native callbacks.
 pub var global_bridge: ?*BridgeServer = null;
 
-var slot_lock: sync.Mutex = .{};
-var slot_bridges: [MaxBridgeSlots]?*BridgeServer = @splat(null);
+/// Which bridge each set of callbacks belongs to. Native libraries call them
+/// from their own threads.
+var slot_bridges: [MaxBridgeSlots]std.atomic.Value(?*BridgeServer) = @splat(.init(null));
 
 fn makePublishBlobCb(comptime slot: usize) *const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64 {
     return &struct {
         fn cb(data: ?*anyopaque, len: u32, mime_ptr: [*:0]const u8, owned: c_int) callconv(.c) u64 {
-            slot_lock.lock();
-            const bridge = slot_bridges[slot];
-            slot_lock.unlock();
+            const bridge = slot_bridges[slot].load(.acquire);
             const br = bridge orelse return 0;
             if (data == null or len == 0) return 0;
             const mime_str = std.mem.span(mime_ptr);
@@ -33,9 +31,7 @@ fn makePublishBlobCb(comptime slot: usize) *const fn (?*anyopaque, u32, [*:0]con
 fn makeSendMessageCb(comptime slot: usize) *const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void {
     return &struct {
         fn cb(topic_ptr: [*:0]const u8, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {
-            slot_lock.lock();
-            const bridge = slot_bridges[slot];
-            slot_lock.unlock();
+            const bridge = slot_bridges[slot].load(.acquire);
             const br = bridge orelse return;
             const topic_str = std.mem.span(topic_ptr);
             const data_slice: []const u8 = if (data_ptr != null and len > 0)
@@ -50,9 +46,7 @@ fn makeSendMessageCb(comptime slot: usize) *const fn ([*:0]const u8, ?*const any
 fn makeAsyncResultCb(comptime slot: usize) *const fn (u32, ?*const anyopaque, u32) callconv(.c) void {
     return &struct {
         fn cb(token: u32, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {
-            slot_lock.lock();
-            const bridge = slot_bridges[slot];
-            slot_lock.unlock();
+            const bridge = slot_bridges[slot].load(.acquire);
             const br = bridge orelse return;
             br.deliverAsyncResult(token, data_ptr, len);
         }
@@ -78,24 +72,15 @@ const slot_async_result_cbs: [MaxBridgeSlots]*const fn (u32, ?*const anyopaque, 
 };
 
 pub fn allocateBridgeSlot(bridge: *BridgeServer) ?usize {
-    slot_lock.lock();
-    defer slot_lock.unlock();
-    for (0..MaxBridgeSlots) |i| {
-        if (slot_bridges[i] == null) {
-            slot_bridges[i] = bridge;
-            return i;
-        }
+    for (&slot_bridges, 0..) |*slot, i| {
+        if (slot.cmpxchgStrong(null, bridge, .acq_rel, .monotonic) == null) return i;
     }
     return null;
 }
 
 pub fn releaseBridgeSlot(slot: ?usize, bridge: *BridgeServer) void {
     const idx = slot orelse return;
-    slot_lock.lock();
-    defer slot_lock.unlock();
-    if (slot_bridges[idx] == bridge) {
-        slot_bridges[idx] = null;
-    }
+    _ = slot_bridges[idx].cmpxchgStrong(bridge, null, .acq_rel, .monotonic);
 }
 
 export fn publishBlobCallback(data: ?*anyopaque, len: u32, mime_ptr: [*:0]const u8, owned: c_int) callconv(.c) u64 {
@@ -150,9 +135,7 @@ export fn revokeFileCallback(token_ptr: [*:0]const u8) callconv(.c) c_int {
 fn makeGrantFileCb(comptime slot: usize) *const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int {
     return &struct {
         fn cb(path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) callconv(.c) c_int {
-            slot_lock.lock();
-            const bridge = slot_bridges[slot];
-            slot_lock.unlock();
+            const bridge = slot_bridges[slot].load(.acquire);
             const br = bridge orelse return -1;
             return grantFileFor(br, path_ptr, flags, out_token, out_cap);
         }
@@ -162,9 +145,7 @@ fn makeGrantFileCb(comptime slot: usize) *const fn ([*:0]const u8, c_int, [*]u8,
 fn makeRevokeFileCb(comptime slot: usize) *const fn ([*:0]const u8) callconv(.c) c_int {
     return &struct {
         fn cb(token_ptr: [*:0]const u8) callconv(.c) c_int {
-            slot_lock.lock();
-            const bridge = slot_bridges[slot];
-            slot_lock.unlock();
+            const bridge = slot_bridges[slot].load(.acquire);
             const br = bridge orelse return -1;
             return revokeFileFor(br, token_ptr);
         }

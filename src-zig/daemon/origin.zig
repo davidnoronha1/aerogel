@@ -81,11 +81,6 @@ pub fn formatOrigin(allocator: std.mem.Allocator, slug: []const u8, port: u16) !
     return try std.fmt.allocPrint(allocator, "http://{s}.localhost:{d}", .{ slug, port });
 }
 
-/// Format `<slug>.localhost:<port>` (the expected HTTP Host header value).
-pub fn formatHostHeader(allocator: std.mem.Allocator, slug: []const u8, port: u16) ![]u8 {
-    return try std.fmt.allocPrint(allocator, "{s}.localhost:{d}", .{ slug, port });
-}
-
 /// Parse an HTTP `Host` header into hostname and optional port.
 /// Returns `null` if malformed (empty, invalid port, whitespace inside, etc.).
 pub fn parseHostHeader(raw: []const u8) ?HostParts {
@@ -129,14 +124,6 @@ pub fn extractLocalhostSlug(hostname: []const u8) ?[]const u8 {
     // Reject nested subdomains like `evil.app.localhost`
     if (std.mem.indexOfScalar(u8, slug, '.') != null) return null;
     return slug;
-}
-
-/// Strict origin check for daemon mode: matches `expected_origin` exactly
-/// (case-insensitive). Does NOT alias `localhost` ↔ `127.0.0.1` or allow
-/// sibling `<other-app>.localhost` origins.
-pub fn matchesStrictOrigin(origin_header: ?[]const u8, expected_origin: []const u8) bool {
-    const orig = origin_header orelse return false;
-    return std.ascii.eqlIgnoreCase(orig, expected_origin);
 }
 
 /// Route a raw HTTP `Host` header + daemon port to an app slug.
@@ -223,15 +210,4 @@ test "origin: routeHostToSlug enforces port and subdomain" {
     try std.testing.expect(routeHostToSlug("localhost:12345", 12345, true) == null);
     try std.testing.expect(routeHostToSlug("127.0.0.1:12345", 12345, true) == null);
     try std.testing.expect(routeHostToSlug("sub.app-a.localhost:12345", 12345, true) == null);
-}
-
-test "origin: matchesStrictOrigin isolates apps" {
-    try std.testing.expect(matchesStrictOrigin("http://app-a.localhost:5000", "http://app-a.localhost:5000"));
-    try std.testing.expect(matchesStrictOrigin("HTTP://APP-A.LOCALHOST:5000", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin("http://app-b.localhost:5000", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin("http://localhost:5000", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin("http://127.0.0.1:5000", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin("http://app-a.localhost:5001", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin("null", "http://app-a.localhost:5000"));
-    try std.testing.expect(!matchesStrictOrigin(null, "http://app-a.localhost:5000"));
 }

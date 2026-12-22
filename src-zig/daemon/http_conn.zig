@@ -16,8 +16,8 @@
 //! The request is handed to the same middleware stack standalone mode uses
 //! (`HTTPServer.dispatchFrom`) once its head (and small body) is buffered:
 //! `std.http.Server` parses the buffered head and writes the response into
-//! memory, so handlers are unchanged. Handlers with large bodies see
-//! `Response.can_defer` and return their work in `Response.deferred`.
+//! memory, so handlers are unchanged. Slow work comes back in
+//! `Response.deferred`.
 //!
 //! Memory per connection is the record plus the 8 KiB head buffer, plus the
 //! response head; file bodies are never buffered (an upload holds at most one
@@ -40,7 +40,6 @@ const files_mod = @import("../files/grants.zig");
 const socket_mod = @import("../net/socket.zig");
 const compress_mod = @import("../util/compress.zig");
 const log_mod = @import("../util/log.zig");
-const http_parse = @import("http_parse.zig");
 const worker_mod = @import("worker.zig");
 
 pub const default_header_timeout_ms: i64 = 30 * 1000;
@@ -64,6 +63,77 @@ const max_read_per_event: usize = 256 * 1024;
 pub const write_chunk_bytes: usize = 128 * 1024;
 
 const continue_100 = "HTTP/1.1 100 Continue\r\n\r\n";
+/// Largest request head accepted (request line + headers + blank line).
+pub const max_head_bytes: usize = 8 * 1024;
+const Head = std.http.Server.Request.Head;
+
+/// Length of the head at the start of `buf`, or null until the blank line has
+/// arrived.
+fn headLength(buf: []const u8) ?usize {
+    var parser: std.http.HeadParser = .{};
+    const len = parser.feed(buf);
+    return if (parser.state == .finished) len else null;
+}
+
+/// `std`'s head parser, plus the two framing checks it leaves to the caller:
+/// a request with both `Content-Length` and `Transfer-Encoding` is refused
+/// (request smuggling), as is any transfer coding other than `chunked`, whose
+/// body length we could not know.
+fn parseHead(bytes: []const u8) !Head {
+    const head = try Head.parse(bytes);
+    var headers = std.http.HeaderIterator.init(bytes);
+    while (headers.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) continue;
+        if (!std.ascii.eqlIgnoreCase(header.value, "chunked")) return error.HttpTransferEncodingUnsupported;
+        if (head.content_length != null) return error.HttpHeadersInvalid;
+    }
+    return head;
+}
+
+fn hasBody(head: Head) bool {
+    return head.transfer_encoding == .chunked or (head.content_length orelse 0) > 0;
+}
+
+/// Whether another request may follow this one. Never after a chunked body:
+/// its trailer is not read.
+fn reusable(head: Head) bool {
+    return head.version == .@"HTTP/1.1" and head.keep_alive and head.transfer_encoding != .chunked;
+}
+
+/// Incremental chunked-body reader over `std.http.ChunkParser`.
+const ChunkedBody = struct {
+    parser: std.http.ChunkParser = .init,
+    saw_digit: bool = false,
+    done: bool = false,
+
+    const Step = struct { consumed: usize, data: []const u8 };
+
+    /// Consume framing up to and including at most one run of body data.
+    fn next(self: *ChunkedBody, in: []const u8) error{BadChunk}!Step {
+        var i: usize = 0;
+        while (i < in.len and !self.done) {
+            if (self.parser.state == .data) {
+                const take: usize = @intCast(@min(self.parser.chunk_len, in.len - i));
+                self.parser.chunk_len -= take;
+                if (self.parser.chunk_len == 0) self.parser.state = .data_suffix;
+                return .{ .consumed = i + take, .data = in[i..][0..take] };
+            }
+            // `ChunkParser` reads a size line without digits as size 0, which
+            // would end a garbled upload as if it were complete.
+            if (self.parser.state == .head_size) {
+                if (std.ascii.isHex(in[i])) self.saw_digit = true else if (!self.saw_digit) return error.BadChunk;
+            }
+            _ = self.parser.feed(in[i..][0..1]);
+            i += 1;
+            if (self.parser.state == .invalid) return error.BadChunk;
+            if (self.parser.state == .data) {
+                self.saw_digit = false;
+                self.done = self.parser.chunk_len == 0;
+            }
+        }
+        return .{ .consumed = i, .data = "" };
+    }
+};
 
 /// Called when a handler took over the socket (WebSocket upgrade). `pending`
 /// is the response written so far (the 101 head), which the new owner must
@@ -111,7 +181,7 @@ const Conn = struct {
 
     head_fill: usize = 0,
     head_len: usize = 0,
-    head: http_parse.Head = undefined,
+    head: Head = undefined,
     /// Bytes after the head that arrived with it have been consumed.
     head_extra_fed: bool = false,
     upload_candidate: bool = false,
@@ -126,7 +196,7 @@ const Conn = struct {
 
     body: std.ArrayList(u8) = .empty,
     body_remaining: u64 = 0,
-    chunked: http_parse.ChunkedDecoder = .{},
+    chunked: ChunkedBody = .{},
 
     out: std.ArrayList(u8) = .empty,
     out_pos: usize = 0,
@@ -142,7 +212,7 @@ const Conn = struct {
     /// The response being sent leaves the connection open.
     reuse: bool = false,
 
-    head_buf: [http_parse.max_head_bytes]u8 = undefined,
+    head_buf: [max_head_bytes]u8 = undefined,
 
     /// Where this request ends in `head_buf` (head plus any counted body that
     /// arrived with it); later bytes belong to the next request.
@@ -402,7 +472,7 @@ pub const Engine = struct {
         var total: usize = 0;
         while (total < max_read_per_event and !c.closed and (c.phase == .body or c.phase == .upload) and c.pending.items.len < write_chunk_bytes) {
             // Never read past a counted body: what follows is the next request.
-            var want: usize = if (c.head.chunked) self.scratch.len else @intCast(@min(c.body_remaining, self.scratch.len));
+            var want: usize = if (c.head.transfer_encoding == .chunked) self.scratch.len else @intCast(@min(c.body_remaining, self.scratch.len));
             if (c.phase == .upload) want = @min(want, write_chunk_bytes - c.pending.items.len);
             if (want == 0) break;
             const n = platform.handle.read(c.fd, self.scratch[0..want]) catch |err| {
@@ -444,23 +514,21 @@ pub const Engine = struct {
 
     fn hasPipelined(c: *const Conn) bool {
         return c.served > 0 and c.phase == .head and c.head_fill > 0 and
-            http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len) != .incomplete;
+            headLength(c.head_buf[0..c.head_fill]) != null;
     }
 
     /// Act on the head bytes buffered so far.
     fn parseHeadBytes(self: *Engine, c: *Conn) void {
-        switch (http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len)) {
-            .incomplete => {},
-            .too_large => self.replyStatus(c, 431),
-            .bad => self.replyStatus(c, 400),
-            .complete => |len| self.onHead(c, len),
+        if (headLength(c.head_buf[0..c.head_fill])) |len| {
+            self.onHead(c, len);
+        } else if (c.head_fill == c.head_buf.len) {
+            self.replyStatus(c, 431);
         }
     }
 
     fn readHead(self: *Engine, c: *Conn) void {
         if (hasPipelined(c)) return self.parseHeadBytes(c);
         while (c.phase == .head and !c.closed) {
-            if (c.head_fill == c.head_buf.len) return self.replyStatus(c, 431);
             const n = platform.handle.read(c.fd, c.head_buf[c.head_fill..]) catch |err| {
                 if (err != error.WouldBlock) self.closeConn(c);
                 return;
@@ -474,26 +542,26 @@ pub const Engine = struct {
 
     fn onHead(self: *Engine, c: *Conn, len: usize) void {
         c.head_len = len;
-        c.head = http_parse.parseHead(c.head_buf[0..len]) catch |err| return self.replyStatus(c, switch (err) {
-            error.BadRequest => 400,
-            error.TooManyHeaders => 431,
-            error.UnsupportedTransferEncoding => 501,
-            error.ExpectationFailed => 417,
+        c.head = parseHead(c.head_buf[0..len]) catch |err| return self.replyStatus(c, switch (err) {
+            error.HttpTransferEncodingUnsupported => 501,
+            else => 400,
         });
+        const expect_continue = c.head.expect != null;
+        if (expect_continue and !std.ascii.eqlIgnoreCase(c.head.expect.?, "100-continue")) return self.replyStatus(c, 417);
         c.body_remaining = c.head.content_length orelse 0;
-        c.input_done = !c.head.hasBody();
+        c.input_done = !hasBody(c.head);
         c.phase = .body;
         self.progress(c);
 
         // File-grant PUTs are dispatched before their body: the handler checks
         // the grant and preconditions and returns an UploadJob to stream into.
         const path_end = std.mem.indexOfScalar(u8, c.head.target, '?') orelse c.head.target.len;
-        c.upload_candidate = std.mem.eql(u8, c.head.method, "PUT") and
+        c.upload_candidate = c.head.method == .PUT and
             std.mem.startsWith(u8, c.head.target[0..path_end], files_mod.FilePathPrefix);
-        if (c.upload_candidate or !c.head.hasBody()) return self.dispatch(c);
+        if (c.upload_candidate or !hasBody(c.head)) return self.dispatch(c);
 
         if ((c.head.content_length orelse 0) > max_body_bytes) return self.replyStatus(c, 413);
-        if (c.head.expect_continue) self.queueOut(c, continue_100);
+        if (expect_continue) self.queueOut(c, continue_100);
         c.head_extra_fed = true;
         self.feedBody(c, c.head_buf[c.head_len..c.head_fill]);
         if (c.phase == .body and !c.closed) self.flush(c);
@@ -503,16 +571,16 @@ pub const Engine = struct {
     /// consumer: the in-memory body or the upload's temp file.
     fn feedBody(self: *Engine, c: *Conn, bytes: []const u8) void {
         var rest = bytes;
-        if (c.head.chunked) {
-            while (rest.len > 0 and !c.chunked.isDone()) {
-                const step = c.chunked.feed(rest) catch return self.bodyError(c, 400, "Bad chunked body");
+        if (c.head.transfer_encoding == .chunked) {
+            while (rest.len > 0 and !c.chunked.done) {
+                const step = c.chunked.next(rest) catch return self.bodyError(c, 400, "Bad chunked body");
                 rest = rest[step.consumed..];
                 if (step.data.len > 0) {
                     self.consumeBody(c, step.data);
                     if (c.closed or (c.phase != .body and c.phase != .upload)) return;
                 }
             }
-            if (c.chunked.isDone()) self.bodyComplete(c);
+            if (c.chunked.done) self.bodyComplete(c);
         } else {
             if (c.body_remaining > 0 and rest.len > 0) {
                 const take: usize = @intCast(@min(c.body_remaining, rest.len));
@@ -592,24 +660,14 @@ pub const Engine = struct {
             .arena = arena,
             .http = &http_req,
             .sock = c.sock,
-            .can_defer = true,
-            .keep_alive = c.head.reusable() and c.input_done,
-            .can_defer_gzip = c.gzip == null,
+            .keep_alive = reusable(c.head) and c.input_done,
             .gzipped = c.gzip,
         };
         // The body was consumed here, not by std: tell it there is nothing to
         // discard, or it would mark the connection for closing.
         if (res.keep_alive and c.head.content_length != null) std_server.reader.state = .ready;
 
-        self.server.dispatchFrom(0, &req, &res) catch |err| {
-            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
-            if (!res.sent and res.deferred == .none) {
-                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
-            }
-        };
-        if (!res.sent and res.deferred == .none) {
-            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
-        }
+        self.server.handle(&req, &res);
 
         if (res.deferred == .gzip) {
             c.gzip = res.deferred.gzip;
@@ -630,7 +688,7 @@ pub const Engine = struct {
         }
 
         // For an upload this is only "100 Continue"; `finishUpload` decides.
-        c.reuse = c.head.reusable() and c.input_done and responseAllowsReuse(aw.written());
+        c.reuse = reusable(c.head) and c.input_done and responseAllowsReuse(aw.written());
         self.queueOut(c, aw.written());
         switch (res.deferred) {
             .none => c.phase = .respond,
@@ -645,7 +703,7 @@ pub const Engine = struct {
                 // A body already buffered (the path was spelled so that the
                 // PUT was not recognised before dispatch) is written in
                 // `beginReceive`, after any base copy.
-                if (c.head.expect_continue and !c.body_done) {
+                if (c.head.expect != null and !c.body_done) {
                     self.queueOut(c, continue_100);
                     self.flush(c);
                     if (c.closed) return;
@@ -691,13 +749,13 @@ pub const Engine = struct {
         const up = c.upload.?;
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         defer aw.deinit();
-        up.writeResponse(&aw.writer, c.head.reusable() and c.input_done) catch return self.closeConn(c);
+        up.writeResponse(&aw.writer, reusable(c.head) and c.input_done) catch return self.closeConn(c);
         up.destroy();
         c.upload = null;
         c.pending.clearAndFree(self.allocator);
         // Drop any unsent "100 Continue"; the final status replaces it.
         if (c.out_pos == 0) c.out.clearRetainingCapacity();
-        c.reuse = c.head.reusable() and c.input_done and responseAllowsReuse(aw.written());
+        c.reuse = reusable(c.head) and c.input_done and responseAllowsReuse(aw.written());
         self.queueOut(c, aw.written());
         c.phase = .respond;
         self.progress(c);
@@ -759,7 +817,7 @@ pub const Engine = struct {
         }
         // Response complete.
         if (c.reuse) return self.nextRequest(c);
-        if (!c.input_done or c.head_fill > c.requestEnd()) {
+        if (c.head.transfer_encoding == .chunked or !c.input_done or c.head_fill > c.requestEnd()) {
             platform.handle.shutdownWrite(c.fd);
             c.phase = .linger;
             c.deadline_ms = self.nowMs() + linger_ms;
@@ -881,45 +939,7 @@ pub const TestLoop = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-
-fn testConnect(io: std.Io, port: u16) !std.Io.net.Stream {
-    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
-    return addr.connect(io, .{ .mode = .stream });
-}
-
-fn testSend(io: std.Io, stream: *std.Io.net.Stream, bytes: []const u8) !void {
-    var wbuf: [1024]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(bytes);
-    try w.interface.flush();
-}
-
-/// Read until EOF (or reset); returns everything received.
-fn testReadAll(alloc: std.mem.Allocator, io: std.Io, stream: *std.Io.net.Stream) ![]u8 {
-    var rbuf: [64 * 1024]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var tmp: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = r.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        try out.appendSlice(alloc, tmp[0..n]);
-    }
-    return out.toOwnedSlice(alloc);
-}
-
-fn testExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, req: []const u8) ![]u8 {
-    var s = try testConnect(io, port);
-    defer s.close(io);
-    try testSend(io, &s, req);
-    return testReadAll(alloc, io, &s);
-}
-
-fn bodyOf(resp: []const u8) []const u8 {
-    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
-    return resp[sep + 4 ..];
-}
+const test_http = @import("../util/test_http.zig");
 
 fn nowMsTest(io: std.Io) i64 {
     return std.Io.Clock.awake.now(io).toMilliseconds();
@@ -970,18 +990,18 @@ test "http_conn: sliced file send is byte-identical, for native and small slices
     fx.loop.engine.slice_bytes = 100_003;
     try fx.loop.run();
 
-    const resp = try testExchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
+    const resp = try test_http.exchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
     defer alloc.free(resp);
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
     try testing.expect(std.mem.indexOf(u8, resp, "content-length: 3145745\r\n") != null);
-    try testing.expectEqual(size, bodyOf(resp).len);
-    try testing.expect(std.mem.eql(u8, data, bodyOf(resp)));
+    try testing.expectEqual(size, test_http.body(resp).len);
+    try testing.expect(std.mem.eql(u8, data, test_http.body(resp)));
 
     // HEAD: same head, no body, no deferred file.
-    const head = try testExchange(alloc, io, fx.port, "HEAD /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const head = try test_http.exchange(alloc, io, fx.port, "HEAD /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     defer alloc.free(head);
     try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 "));
-    try testing.expectEqual(@as(usize, 0), bodyOf(head).len);
+    try testing.expectEqual(@as(usize, 0), test_http.body(head).len);
 }
 
 test "http_conn: a stalled reader does not block a second request" {
@@ -1000,18 +1020,18 @@ test "http_conn: a stalled reader does not block a second request" {
     try fx.loop.run();
 
     // Client 1 asks for the huge file and never reads.
-    var stalled = try testConnect(io, fx.port);
+    var stalled = try test_http.connect(io, fx.port);
     defer stalled.close(io);
-    try testSend(io, &stalled, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+    try test_http.send(io, &stalled, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
     std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
 
     // Client 2 is served promptly.
     const t0 = nowMsTest(io);
-    const resp = try testExchange(alloc, io, fx.port, "GET /small.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const resp = try test_http.exchange(alloc, io, fx.port, "GET /small.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     defer alloc.free(resp);
     const elapsed = nowMsTest(io) - t0;
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
-    try testing.expectEqualStrings("hello from window 2", bodyOf(resp));
+    try testing.expectEqualStrings("hello from window 2", test_http.body(resp));
     try testing.expect(elapsed < 1000);
 }
 
@@ -1031,11 +1051,11 @@ test "http_conn: deadlines close slow heads and stalled transfers" {
 
     // A head that never completes is closed after the header deadline.
     {
-        var s = try testConnect(io, fx.port);
+        var s = try test_http.connect(io, fx.port);
         defer s.close(io);
-        try testSend(io, &s, "GET /never-finished HTTP/1.1\r\nHost: x\r\n");
+        try test_http.send(io, &s, "GET /never-finished HTTP/1.1\r\nHost: x\r\n");
         const t0 = nowMsTest(io);
-        const got = try testReadAll(alloc, io, &s);
+        const got = try test_http.readAll(alloc, io, &s);
         defer alloc.free(got);
         const elapsed = nowMsTest(io) - t0;
         try testing.expectEqual(@as(usize, 0), got.len);
@@ -1045,11 +1065,11 @@ test "http_conn: deadlines close slow heads and stalled transfers" {
     // A reader that stops reading mid-transfer is closed after the transfer
     // deadline: it receives what was buffered, then EOF, never the whole file.
     {
-        var s = try testConnect(io, fx.port);
+        var s = try test_http.connect(io, fx.port);
         defer s.close(io);
-        try testSend(io, &s, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+        try test_http.send(io, &s, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
         std.Io.sleep(io, .fromMilliseconds(1000), .awake) catch {};
-        const got = try testReadAll(alloc, io, &s);
+        const got = try test_http.readAll(alloc, io, &s);
         defer alloc.free(got);
         try testing.expect(got.len < 256 * 1024 * 1024);
     }
@@ -1070,39 +1090,39 @@ test "http_conn: bad, oversized and body-carrying requests" {
     try fx.loop.run();
 
     {
-        const r = try testExchange(alloc, io, fx.port, "BAD REQUEST\r\n\r\n");
+        const r = try test_http.exchange(alloc, io, fx.port, "BAD REQUEST\r\n\r\n");
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 "));
     }
     {
-        var big: [http_parse.max_head_bytes + 100]u8 = undefined;
+        var big: [max_head_bytes + 100]u8 = undefined;
         @memset(&big, 'a');
         @memcpy(big[0..20], "GET / HTTP/1.1\r\nX-A:");
-        const r = try testExchange(alloc, io, fx.port, &big);
+        const r = try test_http.exchange(alloc, io, fx.port, &big);
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 431 "));
     }
     {
-        const r = try testExchange(alloc, io, fx.port, "POST /x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n");
+        const r = try test_http.exchange(alloc, io, fx.port, "POST /x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n");
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 413 "));
     }
     {
         // Chunked body to an unknown route: body is read, then 404.
-        const r = try testExchange(alloc, io, fx.port, "POST /nothing HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        const r = try test_http.exchange(alloc, io, fx.port, "POST /nothing HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
     {
         // Head split across writes.
-        var s = try testConnect(io, fx.port);
+        var s = try test_http.connect(io, fx.port);
         defer s.close(io);
-        try testSend(io, &s, "GET /miss");
+        try test_http.send(io, &s, "GET /miss");
         std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
-        try testSend(io, &s, "ing HTTP/1.1\r\nHo");
+        try test_http.send(io, &s, "ing HTTP/1.1\r\nHo");
         std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
-        try testSend(io, &s, "st: x\r\n\r\n");
-        const r = try testReadAll(alloc, io, &s);
+        try test_http.send(io, &s, "st: x\r\n\r\n");
+        const r = try test_http.readAll(alloc, io, &s);
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
@@ -1117,17 +1137,6 @@ const GrantRoute = struct {
         return self.fg.handleRequest(req, res, req.path[files_mod.FilePathPrefix.len..], "http://localhost:1", false);
     }
 };
-
-fn headerValue(resp: []const u8, name: []const u8) ?[]const u8 {
-    const end = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse resp.len;
-    var lines = std.mem.splitSequence(u8, resp[0..end], "\r\n");
-    _ = lines.next();
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " \t");
-    }
-    return null;
-}
 
 test "http_conn: streamed chunked PUT with 100-continue saves during a stalled transfer; worker exits when idle" {
     const alloc = testing.allocator;
@@ -1164,22 +1173,22 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     const port = srv.port;
 
     // A reader that never reads holds a 256 MiB grant transfer open.
-    var stalled = try testConnect(io, port);
+    var stalled = try test_http.connect(io, port);
     defer stalled.close(io);
     {
         const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{huge_tok});
         defer alloc.free(req);
-        try testSend(io, &stalled, req);
+        try test_http.send(io, &stalled, req);
     }
 
     // Current ETag.
     const etag = blk: {
         const req = try std.fmt.allocPrint(alloc, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{doc_tok});
         defer alloc.free(req);
-        const r = try testExchange(alloc, io, port, req);
+        const r = try test_http.exchange(alloc, io, port, req);
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        break :blk try alloc.dupe(u8, headerValue(r, "ETag").?);
+        break :blk try alloc.dupe(u8, test_http.header(r, "ETag").?);
     };
     defer alloc.free(etag);
 
@@ -1191,22 +1200,22 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     var prng = std.Random.DefaultPrng.init(7);
     prng.random().bytes(expected);
 
-    var s = try testConnect(io, port);
+    var s = try test_http.connect(io, port);
     defer s.close(io);
     {
         const head = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nIf-Match: {s}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n", .{ doc_tok, etag });
         defer alloc.free(head);
-        try testSend(io, &s, head);
+        try test_http.send(io, &s, head);
         var i: usize = 0;
         while (i < chunks) : (i += 1) {
             var size_line: [16]u8 = undefined;
-            try testSend(io, &s, try std.fmt.bufPrint(&size_line, "{x}\r\n", .{chunk_len}));
-            try testSend(io, &s, expected[i * chunk_len .. (i + 1) * chunk_len]);
-            try testSend(io, &s, "\r\n");
+            try test_http.send(io, &s, try std.fmt.bufPrint(&size_line, "{x}\r\n", .{chunk_len}));
+            try test_http.send(io, &s, expected[i * chunk_len .. (i + 1) * chunk_len]);
+            try test_http.send(io, &s, "\r\n");
         }
-        try testSend(io, &s, "0\r\n\r\n");
+        try test_http.send(io, &s, "0\r\n\r\n");
     }
-    const resp = try testReadAll(alloc, io, &s);
+    const resp = try test_http.readAll(alloc, io, &s);
     defer alloc.free(resp);
     try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 "));
     const disk = try tmp.dir.readFileAlloc(io, "doc.bin", alloc, .limited(16 * 1024 * 1024));
@@ -1215,13 +1224,13 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
 
     // A counted PUT leaves the connection usable for the next request.
     {
-        var k = try testConnect(io, port);
+        var k = try test_http.connect(io, port);
         defer k.close(io);
         var kbuf: [4096]u8 = undefined;
         var kreader = k.reader(io, &kbuf);
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nX-Aerogel-Force: 1\r\nContent-Length: {d}\r\n\r\n{s}HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{ doc_tok, chunk_len, expected[0..chunk_len], doc_tok });
         defer alloc.free(req);
-        try testSend(io, &k, req);
+        try test_http.send(io, &k, req);
         const put = try testReadResponse(alloc, &kreader.interface, false);
         defer alloc.free(put);
         try testing.expect(std.mem.startsWith(u8, put, "HTTP/1.1 200 "));
@@ -1243,7 +1252,7 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     {
         const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nIf-Match: {s}\r\nContent-Length: 5\r\n\r\nhello", .{ doc_tok, etag });
         defer alloc.free(req);
-        const r = try testExchange(alloc, io, port, req);
+        const r = try test_http.exchange(alloc, io, port, req);
         defer alloc.free(r);
         try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 412 "));
     }
@@ -1291,7 +1300,7 @@ test "http_conn: keep-alive serves several requests, pipelined ones too, until c
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "second" });
     try fx.loop.run();
 
-    var s = try testConnect(io, fx.port);
+    var s = try test_http.connect(io, fx.port);
     defer s.close(io);
     var rbuf: [4096]u8 = undefined;
     var reader = s.reader(io, &rbuf);
@@ -1300,7 +1309,7 @@ test "http_conn: keep-alive serves several requests, pipelined ones too, until c
     // One after another, with a HEAD in between.
     for ([_][]const u8{ "GET /a.txt", "HEAD /a.txt", "GET /b.txt" }) |line| {
         var req: [128]u8 = undefined;
-        try testSend(io, &s, try std.fmt.bufPrint(&req, "{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{line}));
+        try test_http.send(io, &s, try std.fmt.bufPrint(&req, "{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{line}));
         const resp = try testReadResponse(alloc, r, std.mem.startsWith(u8, line, "HEAD"));
         defer alloc.free(resp);
         try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
@@ -1308,13 +1317,13 @@ test "http_conn: keep-alive serves several requests, pipelined ones too, until c
     }
 
     // Three requests in one write, the first with a body; the last one closes.
-    try testSend(io, &s, "GET /a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody" ++
+    try test_http.send(io, &s, "GET /a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody" ++
         "GET /b.txt HTTP/1.1\r\nHost: x\r\n\r\n" ++
         "GET /a.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     for ([_][]const u8{ "first", "second", "first" }) |want| {
         const resp = try testReadResponse(alloc, r, false);
         defer alloc.free(resp);
-        try testing.expectEqualStrings(want, bodyOf(resp));
+        try testing.expectEqualStrings(want, test_http.body(resp));
     }
     try expectEof(r);
     try waitForConnections(io, &fx.loop.engine, 0);
@@ -1336,7 +1345,7 @@ test "http_conn: HTTP/1.0, errors, chunked bodies and idleness end the connectio
         "GET /a.txt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
     }) |req| {
         const t0 = nowMsTest(io);
-        const got = try testExchange(alloc, io, fx.port, req);
+        const got = try test_http.exchange(alloc, io, fx.port, req);
         defer alloc.free(got);
         try testing.expect(std.mem.indexOf(u8, got, "connection: close\r\n") != null);
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "HTTP/1."));
@@ -1345,9 +1354,9 @@ test "http_conn: HTTP/1.0, errors, chunked bodies and idleness end the connectio
 
     // Kept alive, then dropped once idle.
     const t0 = nowMsTest(io);
-    const got = try testExchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n");
+    const got = try test_http.exchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n");
     defer alloc.free(got);
-    try testing.expectEqualStrings("first", bodyOf(got));
+    try testing.expectEqualStrings("first", test_http.body(got));
     const elapsed = nowMsTest(io) - t0;
     try testing.expect(elapsed >= 150 and elapsed < 3000);
 }
@@ -1362,28 +1371,28 @@ test "http_conn: at the cap the longest-idle connection makes room" {
     try fx.loop.run();
 
     const request = "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n";
-    var old = try testConnect(io, fx.port);
+    var old = try test_http.connect(io, fx.port);
     defer old.close(io);
     var old_buf: [1024]u8 = undefined;
     var old_reader = old.reader(io, &old_buf);
-    try testSend(io, &old, request);
+    try test_http.send(io, &old, request);
     alloc.free(try testReadResponse(alloc, &old_reader.interface, false));
     std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
 
-    var newer = try testConnect(io, fx.port);
+    var newer = try test_http.connect(io, fx.port);
     defer newer.close(io);
     var newer_buf: [1024]u8 = undefined;
     var newer_reader = newer.reader(io, &newer_buf);
-    try testSend(io, &newer, request);
+    try test_http.send(io, &newer, request);
     alloc.free(try testReadResponse(alloc, &newer_reader.interface, false));
     try waitForConnections(io, &fx.loop.engine, 2);
 
-    const third = try testExchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nConnection: close\r\n\r\n");
+    const third = try test_http.exchange(alloc, io, fx.port, "GET /a.txt HTTP/1.1\r\nConnection: close\r\n\r\n");
     defer alloc.free(third);
-    try testing.expectEqualStrings("first", bodyOf(third));
+    try testing.expectEqualStrings("first", test_http.body(third));
     try expectEof(&old_reader.interface);
     // The newer one survived.
-    try testSend(io, &newer, request);
+    try test_http.send(io, &newer, request);
     alloc.free(try testReadResponse(alloc, &newer_reader.interface, false));
 }
 
@@ -1403,25 +1412,25 @@ test "http_conn: first-time gzip runs on the worker, and twice at once is safe" 
     try fx.loop.run();
 
     const request = "GET /a.js HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n";
-    var one = try testConnect(io, fx.port);
+    var one = try test_http.connect(io, fx.port);
     defer one.close(io);
-    var two = try testConnect(io, fx.port);
+    var two = try test_http.connect(io, fx.port);
     defer two.close(io);
-    try testSend(io, &one, request);
-    try testSend(io, &two, request);
+    try test_http.send(io, &one, request);
+    try test_http.send(io, &two, request);
     for ([_]*std.Io.net.Stream{ &one, &two }) |s| {
-        const resp = try testReadAll(alloc, io, s);
+        const resp = try test_http.readAll(alloc, io, s);
         defer alloc.free(resp);
         try testing.expect(std.mem.indexOf(u8, resp, "content-encoding: gzip\r\n") != null or std.mem.indexOf(u8, resp, "Content-Encoding: gzip\r\n") != null);
-        const plain = try compress_mod.decompressGzip(alloc, bodyOf(resp));
+        const plain = try compress_mod.decompressGzip(alloc, test_http.body(resp));
         defer alloc.free(plain);
         try testing.expectEqualStrings(text, plain);
     }
     try testing.expect(fx.loop.engine.worker.starts >= 1);
 
-    const html = try testExchange(alloc, io, fx.port, "GET /page.html HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
+    const html = try test_http.exchange(alloc, io, fx.port, "GET /page.html HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
     defer alloc.free(html);
-    const plain = try compress_mod.decompressGzip(alloc, bodyOf(html));
+    const plain = try compress_mod.decompressGzip(alloc, test_http.body(html));
     defer alloc.free(plain);
     try testing.expect(std.mem.startsWith(u8, plain, "<html><head><script>injected()</script></head>"));
 }
@@ -1452,13 +1461,13 @@ test "http_conn: a client vanishing mid-upload leaves the file alone and no temp
     @memset(chunk, 'x');
     var round: usize = 0;
     while (round < 20) : (round += 1) {
-        var s = try testConnect(io, srv.port);
+        var s = try test_http.connect(io, srv.port);
         defer s.close(io);
         const head = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nX-Aerogel-Force: 1\r\nContent-Length: 10000000\r\n\r\n", .{token});
         defer alloc.free(head);
-        try testSend(io, &s, head);
+        try test_http.send(io, &s, head);
         // Sometimes leave at once, sometimes after several chunks.
-        if (round % 2 == 0) try testSend(io, &s, chunk);
+        if (round % 2 == 0) try test_http.send(io, &s, chunk);
     }
     try waitForConnections(io, &loop.engine, 0);
     var it = tmp.dir.iterate();
@@ -1468,4 +1477,43 @@ test "http_conn: a client vanishing mid-upload leaves the file alone and no temp
     const disk = try tmp.dir.readFileAlloc(io, "doc.bin", alloc, .limited(64));
     defer alloc.free(disk);
     try testing.expectEqualStrings("original", disk);
+}
+
+test "http_conn: framing checks on top of std's head parser" {
+    const chunked_and_length = "POST /x HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try std.testing.expectError(error.HttpHeadersInvalid, parseHead(chunked_and_length));
+    try std.testing.expectError(error.HttpTransferEncodingUnsupported, parseHead("POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"));
+    try std.testing.expectError(error.HttpHeadersInvalid, parseHead("POST /x HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), headLength("GET / HTTP/1.1\r\n"));
+    try std.testing.expectEqual(@as(?usize, 18), headLength("GET / HTTP/1.1\r\n\r\nGET"));
+}
+
+test "http_conn: chunked body across arbitrary splits" {
+    const wire = "3;ext=1\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n";
+    for (1..wire.len) |step| {
+        var body: ChunkedBody = .{};
+        var got: [13]u8 = undefined;
+        var len: usize = 0;
+        var start: usize = 0;
+        while (start < wire.len and !body.done) : (start += step) {
+            var rest: []const u8 = wire[start..@min(start + step, wire.len)];
+            while (rest.len > 0 and !body.done) {
+                const out = try body.next(rest);
+                @memcpy(got[len..][0..out.data.len], out.data);
+                len += out.data.len;
+                rest = rest[out.consumed..];
+            }
+        }
+        try std.testing.expect(body.done);
+        try std.testing.expectEqualStrings("abc0123456789", got[0..len]);
+    }
+    for ([_][]const u8{ "zz\r\n", "\r\n", "1\r\nab", "ffffffffffffffffff\r\n" }) |bad| {
+        var body: ChunkedBody = .{};
+        var rest = bad;
+        const result = while (rest.len > 0) {
+            const out = body.next(rest) catch |err| break err;
+            rest = rest[out.consumed..];
+        } else {};
+        try std.testing.expectError(error.BadChunk, result);
+    }
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const browser_flags = @import("flags.zig");
 const platform = @import("../platform/platform.zig");
 const socket_mod = @import("../net/socket.zig");
 const js_api = @import("js_api.zig");
@@ -114,13 +115,7 @@ pub fn launchWithDebugging(
 
         try argv.append("--remote-debugging-pipe");
         try argv.append(udir_arg);
-        try argv.append("--no-first-run");
-        try argv.append("--no-default-browser-check");
-        try argv.append("--disable-features=OutdatedBuildDetector");
-        // Window Controls Overlay for custom titlebar
-        try argv.append("--enable-features=WindowControlsOverlay");
-        // Enable experimental PWA CDP domain (PWA.install/launch/uninstall)
-        try argv.append("--enable-devtools-pwa-handler");
+        try argv.appendSlice(&browser_flags.app_windows);
     }
 
     {

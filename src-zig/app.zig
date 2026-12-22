@@ -6,13 +6,12 @@ const native_mod = @import("native.zig");
 const app_core = @import("app_core.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("bridge/bridge.zig");
-const bridge_mount = @import("bridge/http_mount.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const launch_mod = @import("browser/launch.zig");
 const wrapper_mod = @import("browser/wrapper.zig");
-const package_mod = @import("package.zig");
+const package_mod = @import("packager/package.zig");
 const PackageReader = package_mod.PackageReader;
 const installer_mod = @import("installer.zig");
 const socket_mod = @import("net/socket.zig");
@@ -214,42 +213,14 @@ pub const App = struct {
             if (libs.len > 0) native_lib_path = libs[0];
         }
 
-        if (native_lib_path) |nlp| {
-            if (self.working_dir) |wd| {
-                if (!std.fs.path.isAbsolute(nlp)) {
-                    native_lib_path = try std.fs.path.join(scratch, &.{ wd, nlp });
-                }
-            }
-        }
-
         const label = self.config.appId orelse "app";
         if (native_lib_path) |nlp| {
-            self.native_cap = app_core.loadNative(allocator, io, label, nlp);
+            self.native_cap = try app_core.loadNativeFrom(allocator, io, label, self.working_dir orelse ".", nlp);
         } else {
             log_mod.logger.warn("No native library specified, only launching browser.", .{});
         }
 
-        // 6. File grants registry & bridge server.
-        self.files = try FileGrants.init(allocator, io);
-        const initial_port = self.config.port;
-        self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{initial_port});
-        const bridge = try app_core.createBridge(allocator, io, .{
-            .label = label,
-            .native = if (self.native_cap) |*nc| nc else null,
-            .origin = self.origin.?,
-            .config = &self.config,
-            .base_dir = self.working_dir orelse ".",
-            .files = self.files.?,
-            .home = self.environ_map.get("HOME"),
-        });
-        self.bridge = bridge.server;
-        self.builtin_fs = bridge.builtin_fs;
-        if (options.default_installer) {
-            self.bridge.?.setInstallHandler(self, handleInstallHook);
-            self.bridge.?.setUninstallHandler(self, handleUninstallHook);
-        }
-
-        // 7. HTTP server (bridge mount + static file server middleware).
+        // 6. File grants, bridge and HTTP server.
         var preferred_port = self.config.port;
         if (!self.config.fileServer) {
             preferred_port = socket_mod.findFreePort(io);
@@ -269,20 +240,27 @@ pub const App = struct {
             break :blk .{ .disk = resolved_base_dir };
         };
 
-        self.server = try HTTPServer.init(
-            allocator,
-            io,
-            preferred_port,
-            self.origin.?,
-            asset_src,
-            self.working_dir,
-            self.config.allowedPaths,
-        );
-        // All middleware is registered here, in config setup, so `start()` and
-        // `run()` never add any. Order matters: the bridge goes first so its
-        // WS/blob/shim routes win, then the static file server is the fallback.
-        if (self.bridge) |br| try bridge_mount.mount(allocator, self.server.?, br);
-        try self.server.?.addDefaultMiddleware();
+        self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{self.config.port});
+        const services = try app_core.createServices(allocator, io, .{
+            .label = label,
+            .native = if (self.native_cap) |*nc| nc else null,
+            .origin = self.origin.?,
+            .config = &self.config,
+            .base_dir = self.working_dir orelse ".",
+            .home = self.environ_map.get("HOME"),
+            .listen = true,
+            .port = preferred_port,
+            .assets = asset_src,
+            .working_dir = self.working_dir,
+        });
+        self.files = services.files;
+        self.bridge = services.bridge;
+        self.builtin_fs = services.builtin_fs;
+        self.server = services.server;
+        if (options.default_installer) {
+            services.bridge.setInstallHandler(self, handleInstallHook);
+            services.bridge.setUninstallHandler(self, handleUninstallHook);
+        }
         const actual_port = self.server.?.port;
         if (self.config.fileServer and actual_port != preferred_port) {
             log_mod.logger.warn("Port {d} was in use; switched HTTP server to port {d}", .{ preferred_port, actual_port });
