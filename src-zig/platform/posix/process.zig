@@ -26,6 +26,18 @@ pub fn hasExited(pid: Pid) bool {
     return c.waitpid(pid, &status, WNOHANG) != 0;
 }
 
+/// True while `pid` is running. Our own exited child is reaped here, so it reads as gone
+/// rather than lingering as a zombie. For anything else, signal 0 probes it (EPERM still
+/// means it exists).
+pub fn isAlive(pid: Pid) bool {
+    var status: c_int = 0;
+    const reaped = c.waitpid(pid, &status, WNOHANG);
+    if (reaped == pid) return false;
+    if (reaped == 0) return true;
+    if (c.kill(pid, @enumFromInt(0)) == 0) return true;
+    return c.errno(-1) == .PERM;
+}
+
 /// Blocks until `pid` has exited and is reaped (returns at once if it already was).
 pub fn waitExit(pid: Pid) void {
     var status: c_int = 0;
@@ -157,4 +169,13 @@ pub fn installStopHandler(flag: *std.atomic.Value(bool)) void {
     _ = c.sigemptyset(&act.mask);
     _ = c.sigaction(.INT, &act, null);
     _ = c.sigaction(.TERM, &act, null);
+}
+
+test "isAlive: an exited child of ours reads as gone once reaped" {
+    const pid = c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) c.exit(0);
+    var spins: usize = 0;
+    while (isAlive(pid) and spins < 10_000_000) : (spins += 1) {}
+    try std.testing.expect(!isAlive(pid));
 }

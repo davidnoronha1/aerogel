@@ -45,6 +45,12 @@ pub fn hasExited(pid: Pid) bool {
     return impl.hasExited(pid);
 }
 
+/// True while `pid` is a live process (see the posix impl: an exited child of ours is reaped).
+pub fn isAlive(pid: Pid) bool {
+    if (pid == no_pid) return false;
+    return impl.isAlive(pid);
+}
+
 /// Block until the child exits.
 pub fn waitExit(pid: Pid) void {
     if (pid == no_pid) return;

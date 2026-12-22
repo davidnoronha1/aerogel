@@ -65,6 +65,10 @@ pub fn main(init: std.process.Init) !void {
             try runInstallPwaCli(init, arena, &args_iter);
             return;
         }
+        if (std.mem.eql(u8, fa, "app")) {
+            try runAppCli(init, arena, &args_iter);
+            return;
+        }
     }
 
     printBanner();
@@ -329,6 +333,41 @@ fn runInstallPwaCli(init: std.process.Init, arena: std.mem.Allocator, args_iter:
     try pwa_install.run(arena, init.io, init.environ_map, opts);
 }
 
+fn runAppCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
+    const web_app = @import("web_app.zig");
+    var opts: web_app.Options = .{};
+    while (args_iter.next()) |a| {
+        if (std.mem.eql(u8, a, "--dir")) {
+            opts.dir = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--port")) {
+            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, a, "--profile")) {
+            opts.profile = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--file")) {
+            opts.file = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--browser")) {
+            opts.browser = args_iter.next();
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            std.debug.print("{s}", .{app_usage});
+            return;
+        } else {
+            std.debug.print("app: unknown argument {s}\n{s}", .{ a, app_usage });
+            return error.UsageError;
+        }
+    }
+    try web_app.run(arena, init.io, init.environ_map, opts);
+}
+
+const app_usage =
+    \\usage: aerogel app --dir <webroot> [--port N] [--profile <dir>] [--browser <chromium>]
+    \\       aerogel app --dir <webroot> --port N --file <path> [--profile <dir>] [--browser <chromium>]
+    \\  Runs a front-end-only web app (no bridge, no shim, no secret). Without --file it serves the
+    \\  folder and opens a window for as long as the profile's browser runs. With --file it installs
+    \\  the app on localhost:N if the profile lacks it, then opens it with ?file=<real path>.
+    \\  --profile defaults to <aerogel data dir>/webapps.
+    \\
+;
+
 const install_pwa_usage =
     \\usage: aerogel install-pwa --dir <webroot> --port <fixed port> --profile <dir> [--browser <chromium>]
     \\       aerogel install-pwa --uninstall --port <fixed port> --profile <dir> [--browser <chromium>]
@@ -485,6 +524,7 @@ test {
     _ = @import("browser/js_api.zig");
     _ = @import("browser/wrapper.zig");
     _ = @import("app.zig");
+    _ = @import("web_app.zig");
     _ = @import("lib.zig");
     _ = @import("server/http_server.zig");
     _ = @import("installer.zig");

@@ -40,6 +40,12 @@ pub fn hasExited(pid: Pid) bool {
     return WaitForSingleObject(toHandle(pid), 0) == WAIT_OBJECT_0;
 }
 
+/// Not implemented on Windows yet: reports the process as gone, so `aerogel app` stops serving.
+pub fn isAlive(pid: Pid) bool {
+    _ = pid;
+    return false;
+}
+
 pub fn waitExit(pid: Pid) void {
     _ = WaitForSingleObject(toHandle(pid), INFINITE);
 }
