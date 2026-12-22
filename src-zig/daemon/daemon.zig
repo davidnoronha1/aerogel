@@ -22,7 +22,7 @@ const bridge_mount = @import("../bridge/http_mount.zig");
 const bridge_wire = @import("../bridge/wire.zig");
 const server_mod = @import("../server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
-const sandbox_mod = @import("../security/sandbox.zig");
+const app_core = @import("../app_core.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const launch_args = @import("launch_args.zig");
 const BuiltinFs = builtin_fs_mod.BuiltinFs;
@@ -100,27 +100,8 @@ const DaemonApp = struct {
     unloading: bool = false,
 
     fn workerMain(self: *DaemonApp) void {
-        if (self.config.permissions.sandbox.enabled) {
-            const extra = if (self.builtin_fs) |b| b.sandboxPaths(self.allocator) catch null else null;
-            defer if (extra) |e| {
-                self.allocator.free(e.read);
-                self.allocator.free(e.write);
-            };
-            sandbox_mod.applySandbox(
-                self.allocator,
-                self.io,
-                self.config.permissions.sandbox,
-                self.config.allowedPaths,
-                self.working_dir,
-                if (extra) |e| e.read else @as([]const []const u8, &.{}),
-                if (extra) |e| e.write else @as([]const []const u8, &.{}),
-            ) catch |err| {
-                log_mod.logger.warn("[daemon:{s}] Failed to apply Landlock sandbox: {any}", .{ self.slug, err });
-            };
-        }
-        while (self.bridge.waitForNativeCall()) |req| {
-            self.bridge.executeNativeCall(req);
-        }
+        app_core.sandboxThread(self.allocator, self.io, self.slug, &self.config, self.working_dir, self.builtin_fs);
+        app_core.serveCalls(self.bridge);
     }
 
     fn startWorker(self: *DaemonApp) !void {
@@ -1915,12 +1896,7 @@ pub const Daemon = struct {
                     try std.fs.path.resolve(self.allocator, &.{ abs_wd, libs[0] });
                 defer self.allocator.free(lib_path);
 
-                log_mod.logger.info("[daemon:{s}] Lazy-loading native library: {s}", .{ slug, lib_path });
-                if (NativeCapability.load(self.allocator, self.io, lib_path)) |cap| {
-                    native_cap = cap;
-                } else |err| {
-                    log_mod.logger.err("[daemon:{s}] Failed to load native library {s}: {any}", .{ slug, lib_path, err });
-                }
+                native_cap = app_core.loadNative(self.allocator, self.io, slug, lib_path);
             }
         }
 
@@ -1937,14 +1913,6 @@ pub const Daemon = struct {
         const app = try self.allocator.create(DaemonApp);
         errdefer self.allocator.destroy(app);
 
-        var builtin_fs: ?*BuiltinFs = null;
-        if (cfg.builtinFs) |bc| {
-            builtin_fs = BuiltinFs.init(self.allocator, abs_wd, bc, app_files, self.environ_map.get("HOME")) catch |err| blk: {
-                log_mod.logger.err("[daemon:{s}] builtinFs disabled: {any}", .{ slug, err });
-                break :blk null;
-            };
-        }
-
         app.* = .{
             .allocator = self.allocator,
             .io = self.io,
@@ -1956,7 +1924,6 @@ pub const Daemon = struct {
             .working_dir = abs_wd,
             .config = cfg,
             .native_cap = native_cap,
-            .builtin_fs = builtin_fs,
             .files = app_files,
             .bridge = undefined,
             .sub_server = undefined,
@@ -1964,28 +1931,24 @@ pub const Daemon = struct {
         cfg = .{};
         native_cap = null;
 
-        const br = try BridgeServer.init(
-            self.allocator,
-            self.io,
-            if (app.native_cap) |*nc| nc else null,
-            app.origin,
-            app.config.permissions,
-        );
+        // Native `grant_file` callbacks and `/_aerogel/file/*` on this app's
+        // origin both route through this app's own registry.
+        const bridge = try app_core.createBridge(self.allocator, self.io, .{
+            .label = slug,
+            .native = if (app.native_cap) |*nc| nc else null,
+            .origin = app.origin,
+            .config = &app.config,
+            .base_dir = abs_wd,
+            .files = app_files,
+            .home = self.environ_map.get("HOME"),
+        });
+        const br = bridge.server;
         errdefer br.deinit();
-        // Native `grant_file`/`revoke_file` callbacks and `/_aerogel/file/*`
-        // on this app's origin both route through this app's own registry.
-        br.files = app_files;
-        if (app.builtin_fs) |b| {
-            br.attachBuiltinFs(b) catch |err| {
-                log_mod.logger.err("[daemon:{s}] builtinFs disabled: {any}", .{ slug, err });
-                b.deinit();
-                app.builtin_fs = null;
-            };
-        }
+        app.builtin_fs = bridge.builtin_fs;
+        errdefer if (app.builtin_fs) |b| b.deinit();
         br.secret = socket_util.secureRandomHex16();
         br.outbox.notify_ctx = self;
         br.outbox.notify_fn = onWorkerNotify;
-        br.installHostApi();
         app.bridge = br;
 
         const sub = try HTTPServer.initUnbound(

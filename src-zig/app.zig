@@ -3,6 +3,7 @@ const config_mod = @import("config.zig");
 const log_mod = @import("util/log.zig");
 const platform = @import("platform/platform.zig");
 const native_mod = @import("native.zig");
+const app_core = @import("app_core.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("bridge/bridge.zig");
 const bridge_mount = @import("bridge/http_mount.zig");
@@ -17,7 +18,6 @@ const installer_mod = @import("installer.zig");
 const socket_mod = @import("net/socket.zig");
 const time_mod = @import("util/time.zig");
 const path_util = @import("util/path.zig");
-const sandbox_mod = @import("security/sandbox.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
 pub const FileGrants = files_mod.FileGrants;
@@ -222,17 +222,9 @@ pub const App = struct {
             }
         }
 
+        const label = self.config.appId orelse "app";
         if (native_lib_path) |nlp| {
-            log_mod.logger.info("Loading native library: {s}", .{nlp});
-            if (NativeCapability.load(allocator, io, nlp)) |cap| {
-                self.native_cap = cap;
-            } else |err| {
-                if (err == error.LibcDependencyInNolibcHost) {
-                    log_mod.logger.warn("Skipped loading '{s}' on libc-free host. Run with the standard 'aerogel' binary (with libc) to use native C/glibc libraries.", .{nlp});
-                } else {
-                    log_mod.logger.err("Failed to load native library {s}: {any}", .{ nlp, err });
-                }
-            }
+            self.native_cap = app_core.loadNative(allocator, io, label, nlp);
         } else {
             log_mod.logger.warn("No native library specified, only launching browser.", .{});
         }
@@ -241,28 +233,17 @@ pub const App = struct {
         self.files = try FileGrants.init(allocator, io);
         const initial_port = self.config.port;
         self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{initial_port});
-        self.bridge = try BridgeServer.init(
-            allocator,
-            io,
-            if (self.native_cap) |*nc| nc else null,
-            self.origin.?,
-            self.config.permissions,
-        );
-        self.bridge.?.files = self.files;
-        if (self.config.builtinFs) |bc| {
-            self.builtin_fs = builtin_fs_mod.BuiltinFs.init(allocator, self.working_dir orelse ".", bc, self.files.?, self.environ_map.get("HOME")) catch |err| blk: {
-                log_mod.logger.err("builtinFs disabled: {any}", .{err});
-                break :blk null;
-            };
-            if (self.builtin_fs) |b| {
-                self.bridge.?.attachBuiltinFs(b) catch |err| {
-                    log_mod.logger.err("builtinFs disabled: {any}", .{err});
-                    b.deinit();
-                    self.builtin_fs = null;
-                };
-            }
-        }
-        self.bridge.?.installHostApi();
+        const bridge = try app_core.createBridge(allocator, io, .{
+            .label = label,
+            .native = if (self.native_cap) |*nc| nc else null,
+            .origin = self.origin.?,
+            .config = &self.config,
+            .base_dir = self.working_dir orelse ".",
+            .files = self.files.?,
+            .home = self.environ_map.get("HOME"),
+        });
+        self.bridge = bridge.server;
+        self.builtin_fs = bridge.builtin_fs;
         if (options.default_installer) {
             self.bridge.?.setInstallHandler(self, handleInstallHook);
             self.bridge.?.setUninstallHandler(self, handleUninstallHook);
@@ -477,30 +458,11 @@ pub const App = struct {
     pub fn wait(self: *App) void {
         if (!self.sandbox_applied) {
             self.sandbox_applied = true;
-            if (self.config.permissions.sandbox.enabled) {
-                const extra = if (self.builtin_fs) |b| b.sandboxPaths(self.allocator) catch null else null;
-                defer if (extra) |e| {
-                    self.allocator.free(e.read);
-                    self.allocator.free(e.write);
-                };
-                sandbox_mod.applySandbox(
-                    self.allocator,
-                    self.io,
-                    self.config.permissions.sandbox,
-                    self.config.allowedPaths,
-                    self.working_dir,
-                    if (extra) |e| e.read else @as([]const []const u8, &.{}),
-                    if (extra) |e| e.write else @as([]const []const u8, &.{}),
-                ) catch |err| {
-                    log_mod.logger.warn("Failed to apply sandbox: {any}", .{err});
-                };
-            }
+            app_core.sandboxThread(self.allocator, self.io, self.config.appId orelse "app", &self.config, self.working_dir, self.builtin_fs);
         }
 
         if (self.bridge) |br| {
-            while (br.waitForNativeCall()) |req| {
-                br.executeNativeCall(req);
-            }
+            app_core.serveCalls(br);
         } else {
             while (true) time_mod.sleepMs(1000);
         }

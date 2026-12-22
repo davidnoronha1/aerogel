@@ -112,7 +112,9 @@ pub const CallQueue = struct {
     browser_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     exit_watch: ExitWatch = .{},
 
-    pub fn deinit(self: *CallQueue) void {
+    /// Stop the worker and the browser waiter. Call before `deinit`, while
+    /// connections that may still `push` are open.
+    pub fn shutdown(self: *CallQueue) void {
         self.stop();
         // The waiter thread holds `self`: stop it before freeing anything. A
         // browser still running here is one we launched for this window, so it
@@ -124,6 +126,10 @@ pub const CallQueue = struct {
             w.join();
             self.browser_waiter = null;
         }
+    }
+
+    /// Free the queued calls. Nothing may `push` any more.
+    pub fn deinit(self: *CallQueue) void {
         self.lock.lock(self.io) catch {};
         for (self.items.items) |req| self.allocator.free(req.msg_data);
         self.items.deinit(self.allocator);

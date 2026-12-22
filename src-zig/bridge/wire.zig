@@ -18,13 +18,6 @@ pub const BridgeFrameHeader = packed struct {
     flags: u16,
 };
 
-pub const BridgeTopicHeader = packed struct {
-    token: u32 = 0,
-    status: u16 = StatusMessage,
-    flags: u16 = 0,
-    topic_len: u16,
-};
-
 /// `header | payload`, gzipped when that is asked for, large and smaller.
 /// Caller frees.
 ///

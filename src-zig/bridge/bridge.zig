@@ -95,9 +95,10 @@ pub const BridgeServer = struct {
 
     pub fn deinit(self: *BridgeServer) void {
         // First the worker and the library, so that nothing calls in while we free.
-        self.queue.deinit();
+        self.queue.shutdown();
         host_api.uninstall(self);
         self.closeAllConnections();
+        self.queue.deinit();
 
         self.connections_lock.lock();
         self.connections.deinit();

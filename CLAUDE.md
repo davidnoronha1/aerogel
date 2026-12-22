@@ -145,7 +145,7 @@ the scan thread.
 Independent of both the above: `ag_send(topic, data, len)`
 (`runtime/aerogel.h`) lets native code push a named, un-requested message to
 every attached page (`aerogel_host_api.send_message` → `src-zig/bridge/bridge.zig`'s
-`BroadcastMessage`, `status: 5`, always token 0), and
+`enqueueMessage`, `status: 5`, always token 0), and
 `window["🦆"].send(topic, bytes)` lets JS push one to native (relayed to the
 library's *optional* `__aerogel_on_message` export via
 `NativeCapability.TrySendMessageToNative` — a library that doesn't define it
