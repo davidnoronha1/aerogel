@@ -94,3 +94,11 @@ Because the HTTP server thread is **not** Landlock-sandboxed (unlike the native 
 - Strict `Origin` validation rejects cross-origin callers with `403`, and CORS headers are echoed only for the app's own origin.
 - In daemon mode, each app has a separate registry served only on that app's `Host`/origin, so a token from one app cannot be used on another app's origin (`404`), and unloading the app drops all of its grants.
 - Native code cannot bypass the HTTP layer's Landlock rules when the worker thread is sandboxed; `grant_file` itself validates with `O_NOFOLLOW` and `realpath`. Explicit launch-file grants are resolved against the launcher's cwd/credentials (and downgraded to read-only if the launcher cannot write), then independently re-opened and re-stated by the daemon (regular file, `O_NOFOLLOW`) before minting a token. Config-opted-in positional args are validated and access-capped by the daemon (never escalated beyond `grantArgFiles`).
+
+## Built-in filesystem functions
+
+Apps that only need to open and save files can opt in to six built-in bridge
+functions (`fs_roots`, `fs_stat`, `fs_list`, `fs_open`, `fs_revoke`, `fs_save_as`)
+instead of a native library. They are off unless `builtinFs.roots` is set, and each
+must also be listed in `permissions.functions`. `fs_open` returns a grant from this
+document's registry. See `docs/builtin_fs.md`.
