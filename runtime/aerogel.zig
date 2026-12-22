@@ -1221,12 +1221,17 @@ pub fn exportLibrary(comptime opts: anytype) type {
             return &msg_ptrs;
         }
 
-        pub export fn __aerogel_on_message(
+        // Exported only with an `on_message`: without the symbol the host
+        // tells pages not to send messages at all.
+        comptime {
+            if (has_on_message) @export(&onPageMessage, .{ .name = "__aerogel_on_message" });
+        }
+
+        fn onPageMessage(
             topic: [*:0]const u8,
             data: ?*const anyopaque,
             len: u32,
         ) callconv(.c) void {
-            if (!has_on_message) return;
             const topic_slice: [:0]const u8 = std.mem.span(topic);
             const data_slice: []const u8 = if (data != null and len > 0)
                 @as([*]const u8, @ptrCast(data.?))[0..len]

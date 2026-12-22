@@ -274,8 +274,21 @@ pub const BridgeServer = struct {
         return true;
     }
 
+    /// Who receives messages sent by pages. The manifest tells the page, which
+    /// then does not send one that nobody would get.
+    pub fn listeners(self: *BridgeServer) manifest_mod.Listeners {
+        self.native_lock.lock();
+        defer self.native_lock.unlock();
+        return .{
+            .native = if (self.native) |nat| nat.listensForMessages() else false,
+            .installer = self.install_handler != null or self.uninstall_handler != null,
+        };
+    }
+
     /// `payload` is `u16 topic length | topic | body`.
     fn handlePageMessage(self: *BridgeServer, payload: []const u8) void {
+        const listening = self.listeners();
+        if (!listening.native and !listening.installer) return;
         if (payload.len < 2) return;
         const topic_len: usize = std.mem.readInt(u16, payload[0..2], .little);
         if (2 + topic_len > payload.len) return;
@@ -513,6 +526,26 @@ test "bridge: manifest filtering based on permissions" {
     const manifest_json = try bridge.buildManifest();
     defer alloc.free(manifest_json);
     try std.testing.expect(manifest_json.len > 0);
+}
+
+test "bridge: the manifest says whether page messages have a listener" {
+    const alloc = std.testing.allocator;
+    const br = try BridgeServer.init(alloc, std.testing.io, null, "http://localhost:8080", null);
+    defer br.deinit();
+
+    const silent = try br.buildManifest();
+    defer alloc.free(silent);
+    try std.testing.expect(std.mem.indexOf(u8, silent, "\"listens\":{\"native\":false,\"installer\":false}") != null);
+
+    const Hook = struct {
+        fn run(ctx: *anyopaque) void {
+            _ = ctx;
+        }
+    };
+    br.setInstallHandler(br, Hook.run);
+    const hooked = try br.buildManifest();
+    defer alloc.free(hooked);
+    try std.testing.expect(std.mem.indexOf(u8, hooked, "\"native\":false,\"installer\":true") != null);
 }
 
 test "bridge: callback slots isolate messages across multiple bridges" {

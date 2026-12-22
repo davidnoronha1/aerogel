@@ -182,6 +182,9 @@
     },
     async send(topic, data) {
       await readyPromise;
+      // Nothing is sent unless the host said something receives it.
+      const listens = _manifest.listens;
+      if (!listens.native && !(listens.installer && topic.startsWith("_aerogel/installer/"))) return;
       const body = data ? (data instanceof Uint8Array ? data : new Uint8Array(data)) : new Uint8Array(0);
       const topicBytes = new TextEncoder().encode(topic);
       const frame = new Uint8Array(8 + 2 + topicBytes.length + body.length);

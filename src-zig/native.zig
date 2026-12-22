@@ -244,12 +244,18 @@ pub const NativeCapability = struct {
         if (self._free_ptr) |fp| fp(ptr);
     }
 
-    pub fn trySendMessageToNative(self: *NativeCapability, topic: []const u8, data: []const u8) bool {
+    /// Whether the library exports `__aerogel_on_message`.
+    pub fn listensForMessages(self: *NativeCapability) bool {
         if (!self._on_message_resolved) {
             self._on_message_resolved = true;
             self._on_message = self.dll.lookup(*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void, "__aerogel_on_message");
         }
-        const handler = self._on_message orelse return false;
+        return self._on_message != null;
+    }
+
+    pub fn trySendMessageToNative(self: *NativeCapability, topic: []const u8, data: []const u8) bool {
+        if (!self.listensForMessages()) return false;
+        const handler = self._on_message.?;
         // need null-terminated topic
         var buf: [512]u8 = undefined;
         const len = @min(topic.len, buf.len - 1);

@@ -26,7 +26,15 @@ pub const MessageManifest = struct {
     fields: []const FieldManifest,
 };
 
+pub const Listeners = struct {
+    /// The native library exports `__aerogel_on_message`.
+    native: bool,
+    /// The host handles the `_aerogel/installer/*` topics.
+    installer: bool,
+};
+
 pub const Manifest = struct {
+    listens: Listeners,
     functions: []const FunctionManifest,
     messages: []const MessageManifest,
 };
@@ -75,6 +83,7 @@ pub fn build(self: *BridgeServer) ![]u8 {
     }
 
     const manifest = Manifest{
+        .listens = self.listeners(),
         .functions = fn_manifests.items,
         .messages = msg_manifests.items,
     };
