@@ -84,6 +84,10 @@ const _gpa_allocator = _debug_allocator.allocator();
 
 /// Single provided allocator for aerogel — use this for all heap allocations
 /// instead of `std.c.malloc`. Native lib controls both alloc and free.
+///
+/// Do not pass its buffers to `AG_BLOB_OWNED`: the host frees those with
+/// `__aerogel_free_ptr`, which expects the length header that only `blobBuf`
+/// and `Arena` write. Use `blobBuf` (or an `Arena` + `takeBuf`) for blob payloads.
 pub const aerogel_allocator: std.mem.Allocator = _gpa_allocator;
 
 /// Backwards-compat alias for single allocator.
@@ -117,6 +121,14 @@ fn gpaRealloc(old_ptr: [*]u8, new_cap: u32) ?[*]u8 {
     const new_slice = _gpa_allocator.realloc(old_slice, new_total) catch return null;
     @as(*usize, @ptrCast(@alignCast(new_slice.ptr))).* = new_cap;
     return @ptrCast(new_slice.ptr + @sizeOf(usize));
+}
+
+/// A buffer for an `AG_BLOB_OWNED` payload. The host frees it with `__aerogel_free_ptr`
+/// once served, so it must carry the header `gpaAlloc` writes. Memory from
+/// `aerogel_allocator` has no such header.
+pub fn blobBuf(len: u32) ?[]u8 {
+    const p = gpaAlloc(len) orelse return null;
+    return p[0..len];
 }
 
 pub export fn __aerogel_free_ptr(ptr: ?*anyopaque) callconv(.c) void {
@@ -1250,4 +1262,11 @@ test "exportLibrary takes function names from the fields" {
     defer __aerogel_free_ptr(out);
     const got: *const TestOut = @ptrCast(@alignCast(out.?));
     try std.testing.expectEqual(@as(i32, 42), got.value);
+}
+
+test "blobBuf payloads are freed by __aerogel_free_ptr" {
+    const buf = blobBuf(64) orelse return error.OutOfMemory;
+    try std.testing.expectEqual(@as(usize, 64), buf.len);
+    @memset(buf, 7);
+    __aerogel_free_ptr(buf.ptr);
 }
