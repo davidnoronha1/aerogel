@@ -2319,6 +2319,8 @@ const TestRouterCtx = struct {
     apps: std.StringHashMap(*DaemonApp),
 };
 
+const test_http = @import("../util/test_http.zig");
+
 fn testRouterHandler(
     ctx: ?*anyopaque,
     req: *server_mod.Request,
@@ -2336,29 +2338,6 @@ const TestRouterRun = struct {
     }
 };
 
-fn testHttpExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, raw_req: []const u8) ![]u8 {
-    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
-    var stream = try addr.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-
-    var wbuf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &wbuf);
-    try writer.interface.writeAll(raw_req);
-    try writer.interface.flush();
-
-    var rbuf: [8192]u8 = undefined;
-    var reader = stream.reader(io, &rbuf);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        const n = reader.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        try out.appendSlice(alloc, tmp[0..n]);
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 fn testHttpRequest(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -2368,12 +2347,7 @@ fn testHttpRequest(
 ) ![]u8 {
     const req = try std.fmt.allocPrint(alloc, fmt, args);
     defer alloc.free(req);
-    return testHttpExchange(alloc, io, port, req);
-}
-
-fn testResponseBody(resp: []const u8) []const u8 {
-    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
-    return resp[sep + 4 ..];
+    return test_http.exchange(alloc, io, port, req);
 }
 
 const RouterHarness = struct {
@@ -2463,7 +2437,7 @@ test "daemon: file grants are isolated across app origins" {
         const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nOrigin: http://app-a.localhost:{d}\r\n\r\n", .{ tok_a, h.port, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", testResponseBody(r));
+        try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", test_http.body(r));
     }
 
     // App B's origin presenting App A's valid token -> 404.
@@ -2490,7 +2464,7 @@ test "daemon: file grants are isolated across app origins" {
         const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nRange: bytes=0-4\r\n\r\n", .{ tok_a, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 206 "));
-        try std.testing.expectEqualStrings("HELLO", testResponseBody(r));
+        try std.testing.expectEqualStrings("HELLO", test_http.body(r));
     }
     {
         const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ tok_b, h.port });
@@ -2629,7 +2603,7 @@ test "daemon: launch-argument files are granted and exposed in launchArgs" {
         const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ jf[0].token, h.port });
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings("%PDF-1.4 launch arg", testResponseBody(r));
+        try std.testing.expectEqualStrings("%PDF-1.4 launch arg", test_http.body(r));
     }
 }
 

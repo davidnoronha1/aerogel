@@ -582,7 +582,7 @@ pub fn getMimeType(ext: []const u8) []const u8 {
         if (mime_map.get(lower)) |v| return v;
     } else {
         // fallback: linear scan case-insensitive (rare long ext)
-        for (mime_map.keys(), mime_map.values()) |k,v| {
+        for (mime_map.keys(), mime_map.values()) |k, v| {
             if (std.ascii.eqlIgnoreCase(k, e)) return v;
         }
     }

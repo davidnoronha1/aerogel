@@ -924,7 +924,6 @@ pub const FileGrants = struct {
         }
         return error.TempExhausted;
     }
-
 };
 
 fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {

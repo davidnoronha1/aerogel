@@ -27,7 +27,6 @@ const platform = @import("../platform/platform.zig");
 pub const DisplayMode = enum {
     standalone,
     browser,
-
 };
 
 // ---- Params / Results (match PWA.pdl) ----
