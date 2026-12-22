@@ -345,5 +345,11 @@ const AEROGEL = (function () {
     return bytes;
   }
 
-  return { T, Arena, compileSchema, camel, FRAME_HEADER, gunzip };
+  function fileUrl(base, token) {
+    if (!token) return null;
+    const prefix = base ? base.replace(/\/$/, "") : "";
+    return prefix + "/_aerogel/file/" + encodeURIComponent(String(token));
+  }
+
+  return { T, Arena, compileSchema, camel, FRAME_HEADER, gunzip, fileUrl };
 })();

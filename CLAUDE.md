@@ -79,7 +79,9 @@ CDP binding:**
 - `Origin` header is validated against the app's own origin.
 - Blob handle ids (below) are random 64-bit and one-shot, not sequential.
 
-### 3. Large payloads — blob handles (`GET /_aerogel/blob/{id}`)
+### 3. Large payloads — blob handles (`GET /_aerogel/blob/{id}`) and file grants (`/_aerogel/file/{token}`)
+
+See `docs/files.md` for the capability-based file streaming endpoint (`GET`/`HEAD` byte ranges with `pread`, `PUT` atomic streaming save, incremental `copy_file_range` append save, 128-bit CSPRNG tokens, `O_NOFOLLOW` + strong ETag checks, never compressed). Use file grants whenever reading or writing large local files; use blob handles for generated in-memory payloads.
 
 Two directions, handled differently:
 

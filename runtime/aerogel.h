@@ -283,6 +283,10 @@ static inline uint32_t ag_array_alloc(aerogel_arena *a, uint32_t elem_size,
 #define AG_BLOB_BORROWED 0
 #define AG_BLOB_OWNED    1
 
+#define AG_FILE_READ  1
+#define AG_FILE_WRITE 2
+#define AG_FILE_TOKEN_LEN 32
+
 typedef struct {
     uint64_t (*publish_blob)(void *data, uint32_t len, const char *mime, int owned);
     // Fires a named message straight to the browser, outside of any request/reply
@@ -297,6 +301,12 @@ typedef struct {
     // an arena buffer the host takes ownership of (freed the same way any other
     // call result is); NULL/0 signals an error reply with no payload.
     void (*async_result)(uint32_t token, const void *data, uint32_t len);
+    // Optional file-capability hooks (appended for ABI backwards compatibility).
+    // `grant_file` writes a 32-char lowercase hex token into `out_token` (must hold
+    // at least `out_cap` >= 32 bytes; not NUL-terminated unless out_cap >= 33).
+    // Returns 0 on success, non-zero on error.
+    int (*grant_file)(const char *path, int flags, char *out_token, uint32_t out_cap);
+    int (*revoke_file)(const char *token);
 } aerogel_host_api;
 
 extern const aerogel_host_api *__ag_host;
@@ -306,6 +316,18 @@ static inline aerogel_blob ag_blob(void *data, uint32_t len, const char *mime, i
     if (__ag_host && __ag_host->publish_blob && data && len)
         b.id = __ag_host->publish_blob(data, len, mime ? mime : "application/octet-stream", owned);
     return b;
+}
+
+static inline int ag_file_grant(const char *path, int flags, char *out_token, uint32_t out_cap) {
+    if (__ag_host && __ag_host->grant_file && path && out_token && out_cap >= AG_FILE_TOKEN_LEN)
+        return __ag_host->grant_file(path, flags, out_token, out_cap);
+    return -1;
+}
+
+static inline int ag_file_revoke(const char *token) {
+    if (__ag_host && __ag_host->revoke_file && token)
+        return __ag_host->revoke_file(token);
+    return -1;
 }
 
 // Basic message passing, JS-bound direction. Unlike a call's response this is

@@ -30,6 +30,9 @@ pub const Request = struct {
     query: []const u8,
     headers: []const u8,
     body: []const u8,
+    /// True when the server deferred body reading so a streaming middleware
+    /// (e.g. `PUT /_aerogel/file/<token>`) can consume `req.http` directly.
+    body_deferred: bool = false,
     /// Underlying std.http.Server request for advanced use.
     http: *std.http.Server.Request,
 
@@ -614,20 +617,30 @@ pub const HTTPServer = struct {
         const method = @tagName(http_req.head.method);
         log_mod.logger.debug("[HTTP] {s} {s}", .{ method, raw_url });
 
+        const path_end = std.mem.indexOfScalar(u8, raw_url, '?') orelse raw_url.len;
+        const raw_path = raw_url[0..path_end];
+        const query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "";
+        const decoded_path = try decodeUrlPath(req_arena, raw_path);
+
+        // Stream PUT /_aerogel/file/* directly in bounded chunks instead of buffering up to 8 MB.
+        const defer_body = http_req.head.method == .PUT and std.mem.startsWith(u8, decoded_path, "/_aerogel/file/");
+
         const max_body_len: usize = 8 * 1024 * 1024;
-        if (http_req.head.content_length) |len| {
-            if (len > @as(u64, max_body_len)) {
-                http_req.respond("", .{
-                    .status = .payload_too_large,
-                    .keep_alive = false,
-                }) catch {};
-                return;
+        if (!defer_body) {
+            if (http_req.head.content_length) |len| {
+                if (len > @as(u64, max_body_len)) {
+                    http_req.respond("", .{
+                        .status = .payload_too_large,
+                        .keep_alive = false,
+                    }) catch {};
+                    return;
+                }
             }
         }
 
         const has_body = http_req.head.transfer_encoding != .none or (http_req.head.content_length orelse 0) > 0;
-        // Copy head_buffer only when reading a body (which may overwrite read_buf).
-        const headers = if (has_body and http_req.head.method != .HEAD)
+        // Copy head_buffer when reading a body now or later (reading may overwrite read_buf).
+        const headers = if ((has_body or defer_body) and http_req.head.method != .HEAD)
             try req_arena.dupe(u8, http_req.head_buffer)
         else
             http_req.head_buffer;
@@ -636,7 +649,7 @@ pub const HTTPServer = struct {
         var owned_body: ?[]u8 = null;
         defer if (owned_body) |b| self.allocator.free(b);
 
-        if (has_body and http_req.head.method != .HEAD) {
+        if (!defer_body and has_body and http_req.head.method != .HEAD) {
             var body_transfer_buf: [4096]u8 = undefined;
             const body_reader = http_req.readerExpectContinue(&body_transfer_buf) catch |err| switch (err) {
                 error.HttpExpectationFailed => {
@@ -663,11 +676,6 @@ pub const HTTPServer = struct {
             body = body_data;
         }
 
-        const path_end = std.mem.indexOfScalar(u8, raw_url, '?') orelse raw_url.len;
-        const raw_path = raw_url[0..path_end];
-        const query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "";
-        const decoded_path = try decodeUrlPath(req_arena, raw_path);
-
         var req = Request{
             .server = self,
             .arena = req_arena,
@@ -677,6 +685,7 @@ pub const HTTPServer = struct {
             .query = query,
             .headers = headers,
             .body = body,
+            .body_deferred = defer_body,
             .http = &http_req,
         };
         var res = Response{

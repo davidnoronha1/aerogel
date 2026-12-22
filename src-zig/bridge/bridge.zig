@@ -8,6 +8,8 @@ const time_mod = @import("../util/time.zig");
 const sync = @import("../util/sync.zig");
 const random_mod = @import("../util/random.zig");
 const compress_mod = @import("../util/compress.zig");
+const files_mod = @import("../files/grants.zig");
+pub const FileGrants = files_mod.FileGrants;
 
 pub const WsPath = "/_aerogel/ws";
 pub const BlobPathPrefix = "/_aerogel/blob/";
@@ -102,6 +104,23 @@ export fn asyncResultCallback(token: u32, data_ptr: ?*const anyopaque, len: u32)
     bridge.deliverAsyncResult(token, data_ptr, len);
 }
 
+export fn grantFileCallback(path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) callconv(.c) c_int {
+    const bridge = global_bridge orelse return -1;
+    const fg = bridge.files orelse return -1;
+    if (out_cap < files_mod.TokenLen) return -1;
+    const path = std.mem.span(path_ptr);
+    const token = fg.grant(path, files_mod.GrantFlags.fromC(flags)) catch return -1;
+    @memcpy(out_token[0..files_mod.TokenLen], &token);
+    if (out_cap > files_mod.TokenLen) out_token[files_mod.TokenLen] = 0;
+    return 0;
+}
+
+export fn revokeFileCallback(token_ptr: [*:0]const u8) callconv(.c) c_int {
+    const bridge = global_bridge orelse return -1;
+    const fg = bridge.files orelse return -1;
+    return if (fg.revoke(std.mem.span(token_ptr))) 0 else -1;
+}
+
 const config_mod = @import("../config.zig");
 pub const PermissionsConfig = config_mod.PermissionsConfig;
 
@@ -123,6 +142,7 @@ pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     native: ?*NativeCapability,
+    files: ?*FileGrants = null,
     origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
@@ -300,6 +320,8 @@ pub const BridgeServer = struct {
                 .publish_blob = @ptrCast(&publishBlobCallback),
                 .send_message = @ptrCast(&sendMessageCallback),
                 .async_result = @ptrCast(&asyncResultCallback),
+                .grant_file = @ptrCast(&grantFileCallback),
+                .revoke_file = @ptrCast(&revokeFileCallback),
             });
 
             const total = nat.functions.items.len + nat.async_functions.items.len;
@@ -337,6 +359,8 @@ pub const BridgeServer = struct {
                 .publish_blob = null,
                 .send_message = null,
                 .async_result = null,
+                .grant_file = null,
+                .revoke_file = null,
             });
         }
 

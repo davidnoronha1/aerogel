@@ -17,6 +17,8 @@ const socket_mod = @import("net/socket.zig");
 const time_mod = @import("util/time.zig");
 const path_util = @import("util/path.zig");
 const sandbox_mod = @import("security/sandbox.zig");
+const files_mod = @import("files/grants.zig");
+pub const FileGrants = files_mod.FileGrants;
 
 pub const Config = config_mod.Config;
 
@@ -53,6 +55,7 @@ pub const App = struct {
 
     package: ?PackageReader = null,
     native_cap: ?NativeCapability = null,
+    files: ?*FileGrants = null,
     bridge: ?*BridgeServer = null,
     server: ?*HTTPServer = null,
     server_future: ?std.Io.Future(void) = null,
@@ -221,7 +224,8 @@ pub const App = struct {
             log_mod.logger.warn("No native library specified, only launching browser.", .{});
         }
 
-        // 6. Bridge server.
+        // 6. File grants registry & bridge server.
+        self.files = try FileGrants.init(allocator, io);
         const initial_port = self.config.port;
         self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{initial_port});
         self.bridge = try BridgeServer.init(
@@ -231,6 +235,7 @@ pub const App = struct {
             self.origin.?,
             self.config.permissions,
         );
+        self.bridge.?.files = self.files;
         self.bridge.?.installHostApi();
         if (options.default_installer) {
             self.bridge.?.setInstallHandler(self, handleInstallHook);
@@ -484,6 +489,10 @@ pub const App = struct {
         if (self.bridge) |br| {
             br.deinit();
             self.bridge = null;
+        }
+        if (self.files) |fg| {
+            fg.deinit();
+            self.files = null;
         }
         if (self.native_cap) |*nat| nat.deinit();
         self.native_cap = null;

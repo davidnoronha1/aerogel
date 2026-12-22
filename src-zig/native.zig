@@ -53,6 +53,9 @@ pub const AerogelHostApi = extern struct {
     publish_blob: ?*const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64,
     send_message: ?*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void,
     async_result: ?*const fn (u32, ?*const anyopaque, u32) callconv(.c) void,
+    // Optional file-capability hooks (appended for ABI backwards compatibility).
+    grant_file: ?*const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int = null,
+    revoke_file: ?*const fn ([*:0]const u8) callconv(.c) c_int = null,
 };
 
 // Function wrappers
@@ -117,7 +120,7 @@ pub const NativeCapability = struct {
             .functions = std.array_list.Managed(SyncFn).init(allocator),
             .async_functions = std.array_list.Managed(AsyncFn).init(allocator),
             .messages = std.array_list.Managed(MessageDef).init(allocator),
-            .host_api = .{ .publish_blob = null, .send_message = null, .async_result = null },
+            .host_api = .{ .publish_blob = null, .send_message = null, .async_result = null, .grant_file = null, .revoke_file = null },
         };
 
         try self.loadFunctions();

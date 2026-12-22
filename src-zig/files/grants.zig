@@ -1,0 +1,1181 @@
+//! Host-side file capability grants served at `/_aerogel/file/<token>`.
+//!
+//! Each grant maps a random 128-bit CSPRNG token (32 lowercase hex chars) to a
+//! single canonical regular file plus explicit `read`/`write` rights and its
+//! expected `(dev, ino, size, mtime)` identity. URLs never carry paths; unknown,
+//! malformed, or revoked tokens return 404.
+//!
+//! GET/HEAD support byte-range streaming (`206`, `416`, `If-Range`,
+//! `If-None-Match`) with bounded 256 KiB `pread` chunks and never compress.
+//! PUT (write grants only) streams the request body directly into a same-dir
+//! temp file (`O_EXCL`), preserves POSIX permissions, `fsync`s, atomically
+//! `rename`s, and `fsync`s the parent directory. Append-style incremental PUTs
+//! verify `X-Aerogel-Base-Length` + `X-Aerogel-Base-Sha256` and reuse the
+//! verified prefix via `copy_file_range(2)`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const mime = @import("../util/mime.zig");
+const sync = @import("../util/sync.zig");
+const log_mod = @import("../util/log.zig");
+
+pub const FilePathPrefix = "/_aerogel/file/";
+pub const TokenLen: usize = 32;
+pub const Token = [TokenLen]u8;
+pub const ChunkSize: usize = 256 * 1024;
+const PATH_MAX: usize = 4096;
+
+pub const AG_FILE_READ: c_int = 1;
+pub const AG_FILE_WRITE: c_int = 2;
+
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
+extern "c" fn getpid() c_int;
+
+pub const GrantFlags = struct {
+    read: bool = true,
+    write: bool = false,
+
+    pub fn fromC(flags: c_int) GrantFlags {
+        return .{
+            .read = (flags & AG_FILE_READ) != 0,
+            .write = (flags & AG_FILE_WRITE) != 0,
+        };
+    }
+};
+
+pub const FileIdentity = struct {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+
+    pub fn mtimeMs(self: FileIdentity) i64 {
+        return self.mtime_sec * 1000 + @divTrunc(@as(i64, self.mtime_nsec), 1_000_000);
+    }
+
+    pub fn eql(self: FileIdentity, other: FileIdentity) bool {
+        return self.dev == other.dev and
+            self.ino == other.ino and
+            self.size == other.size and
+            self.mtime_sec == other.mtime_sec and
+            self.mtime_nsec == other.mtime_nsec;
+    }
+
+    /// Strong ETag derived from (dev, ino, size, mtime_sec, mtime_nsec).
+    /// Output is the unquoted hex tag; callers quote it for HTTP headers.
+    pub fn formatTag(self: FileIdentity, buf: *[96]u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "{x}-{x}-{x}-{x}-{x}",
+            .{ self.dev, self.ino, self.size, self.mtime_sec, self.mtime_nsec },
+        ) catch unreachable;
+    }
+
+    pub fn formatQuoted(self: FileIdentity, buf: *[98]u8) []const u8 {
+        var raw: [96]u8 = undefined;
+        const tag = self.formatTag(&raw);
+        return std.fmt.bufPrint(buf, "\"{s}\"", .{tag}) catch unreachable;
+    }
+};
+
+pub const GrantInfo = struct {
+    token: Token,
+    path: []u8,
+    identity: FileIdentity,
+    mode: u32,
+    content_type: []const u8,
+};
+
+const GrantEntry = struct {
+    path: [:0]u8,
+    dir_path: [:0]u8,
+    basename: []const u8,
+    content_type: []const u8,
+    can_read: bool,
+    can_write: bool,
+    identity: FileIdentity,
+    mode: u32,
+};
+
+const GrantSnapshot = struct {
+    path: [:0]u8,
+    dir_path: [:0]u8,
+    basename: []u8,
+    content_type: []const u8,
+    can_read: bool,
+    can_write: bool,
+    identity: FileIdentity,
+    mode: u32,
+
+    fn deinit(self: *GrantSnapshot, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.dir_path);
+        alloc.free(self.basename);
+    }
+};
+
+pub const RangeResult = union(enum) {
+    full,
+    partial: struct { start: u64, end: u64 },
+    unsatisfiable,
+};
+
+/// Parse a single HTTP `Range` header (`bytes=a-b`, `bytes=a-`, `bytes=-n`).
+/// Multi-range headers return the first satisfiable range.
+pub fn parseRangeHeader(header: []const u8, file_size: u64) RangeResult {
+    const trimmed = std.mem.trim(u8, header, " \t");
+    if (trimmed.len < 6 or !std.ascii.eqlIgnoreCase(trimmed[0..6], "bytes=")) {
+        return .full;
+    }
+    const spec_all = trimmed[6..];
+    var parts = std.mem.splitScalar(u8, spec_all, ',');
+    var saw_any = false;
+    while (parts.next()) |raw_part| {
+        const part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len == 0) continue;
+        saw_any = true;
+        const dash = std.mem.indexOfScalar(u8, part, '-') orelse return .unsatisfiable;
+        const start_s = std.mem.trim(u8, part[0..dash], " \t");
+        const end_s = std.mem.trim(u8, part[dash + 1 ..], " \t");
+
+        if (start_s.len == 0 and end_s.len == 0) return .unsatisfiable;
+
+        if (file_size == 0) return .unsatisfiable;
+
+        if (start_s.len == 0) {
+            // Suffix range: bytes=-n
+            const suffix = std.fmt.parseInt(u64, end_s, 10) catch return .unsatisfiable;
+            if (suffix == 0) return .unsatisfiable;
+            const take = @min(suffix, file_size);
+            return .{ .partial = .{ .start = file_size - take, .end = file_size - 1 } };
+        }
+
+        const start = std.fmt.parseInt(u64, start_s, 10) catch return .unsatisfiable;
+        if (start >= file_size) continue;
+
+        if (end_s.len == 0) {
+            return .{ .partial = .{ .start = start, .end = file_size - 1 } };
+        }
+
+        const end = std.fmt.parseInt(u64, end_s, 10) catch return .unsatisfiable;
+        if (end < start) return .unsatisfiable;
+        return .{ .partial = .{ .start = start, .end = @min(end, file_size - 1) } };
+    }
+    return if (saw_any) .unsatisfiable else .full;
+}
+
+/// Strip optional quotes and `W/` weak indicator around an ETag token.
+fn stripEtagQuotes(raw: []const u8) struct { weak: bool, value: []const u8 } {
+    var s = std.mem.trim(u8, raw, " \t");
+    var weak = false;
+    if (s.len >= 2 and s[0] == 'W' and s[1] == '/') {
+        weak = true;
+        s = s[2..];
+    }
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        s = s[1 .. s.len - 1];
+    }
+    return .{ .weak = weak, .value = s };
+}
+
+/// Match an `If-Match` (strong) or `If-None-Match` (weak) header value against an unquoted ETag.
+pub fn etagMatches(header_val: []const u8, etag_raw: []const u8, strong: bool) bool {
+    var it = std.mem.splitScalar(u8, header_val, ',');
+    while (it.next()) |item| {
+        const trimmed = std.mem.trim(u8, item, " \t");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, "*")) return true;
+        const parsed = stripEtagQuotes(trimmed);
+        if (strong and parsed.weak) continue;
+        if (std.mem.eql(u8, parsed.value, etag_raw)) return true;
+    }
+    return false;
+}
+
+/// RFC 9110 §13.1.5 `If-Range` check (strong ETag comparison only).
+pub fn ifRangeMatches(header_val: []const u8, etag_raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, header_val, " \t");
+    if (trimmed.len == 0) return true;
+    const parsed = stripEtagQuotes(trimmed);
+    if (parsed.weak) return false;
+    return std.mem.eql(u8, parsed.value, etag_raw);
+}
+
+pub fn isValidToken(token: []const u8) bool {
+    if (token.len != TokenLen) return false;
+    for (token) |ch| {
+        if (!((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn generateCsprngToken(io: std.Io) !Token {
+    var raw: [16]u8 = undefined;
+    if (builtin.os.tag == .linux) {
+        var filled: usize = 0;
+        while (filled < raw.len) {
+            const rc = linux.getrandom(raw[filled..].ptr, raw.len - filled, 0);
+            const e = linux.errno(rc);
+            if (e == .INTR) continue;
+            if (e != .SUCCESS) return error.RandomFailed;
+            filled += rc;
+        }
+    } else {
+        io.random(&raw);
+    }
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+fn statFd(fd: linux.fd_t) !struct { id: FileIdentity, mode: u32, is_reg: bool } {
+    var st: linux.Statx = undefined;
+    const mask = linux.STATX{ .TYPE = true, .MODE = true, .SIZE = true, .MTIME = true, .INO = true };
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st);
+    if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
+    const mode: u32 = @intCast(st.mode);
+    const dev: u64 = (@as(u64, st.dev_major) << 32) | st.dev_minor;
+    return .{
+        .id = .{
+            .dev = dev,
+            .ino = st.ino,
+            .size = st.size,
+            .mtime_sec = st.mtime.sec,
+            .mtime_nsec = st.mtime.nsec,
+        },
+        .mode = mode & 0o7777,
+        .is_reg = linux.S.ISREG(mode),
+    };
+}
+
+fn openNoFollowRead(path_z: [*:0]const u8) !linux.fd_t {
+    const rc = linux.openat(linux.AT.FDCWD, path_z, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) {
+        return switch (e) {
+            .NOENT => error.FileNotFound,
+            .LOOP => error.SymlinkRefused,
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.OpenFailed,
+        };
+    }
+    return @intCast(rc);
+}
+
+fn preadAll(fd: linux.fd_t, buf: []u8, offset: u64) !usize {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const off_i64: linux.off_t = @intCast(offset + total);
+        const rc = linux.pread(fd, buf[total..].ptr, buf.len - total, off_i64);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.ReadFailed;
+        if (rc == 0) break;
+        total += rc;
+    }
+    return total;
+}
+
+fn writeAllFd(fd: linux.fd_t, buf: []const u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.write(fd, buf[off..].ptr, buf.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) return error.WriteFailed;
+        off += rc;
+    }
+}
+
+fn copyPrefixToFd(src_fd: linux.fd_t, dst_fd: linux.fd_t, count: u64, scratch: []u8) !void {
+    var in_off: linux.off_t = 0;
+    var remaining: u64 = count;
+    var use_fallback = false;
+
+    while (remaining > 0 and !use_fallback) {
+        const step: usize = @intCast(@min(remaining, @as(u64, 64 * 1024 * 1024)));
+        const rc = linux.copy_file_range(src_fd, &in_off, dst_fd, null, step, 0);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            if (e == .XDEV or e == .INVAL or e == .NOSYS or e == .OPNOTSUPP) {
+                use_fallback = true;
+                break;
+            }
+            return error.CopyFailed;
+        }
+        if (rc == 0) return error.UnexpectedEof;
+        remaining -= rc;
+    }
+
+    if (use_fallback) {
+        var offset: u64 = @intCast(in_off);
+        while (remaining > 0) {
+            const to_read: usize = @intCast(@min(remaining, scratch.len));
+            const n = try preadAll(src_fd, scratch[0..to_read], offset);
+            if (n == 0) return error.UnexpectedEof;
+            try writeAllFd(dst_fd, scratch[0..n]);
+            offset += n;
+            remaining -= n;
+        }
+    }
+}
+
+fn hashPrefixSha256(fd: linux.fd_t, length: u64, scratch: []u8) ![64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: u64 = 0;
+    while (offset < length) {
+        const to_read: usize = @intCast(@min(length - offset, scratch.len));
+        const n = try preadAll(fd, scratch[0..to_read], offset);
+        if (n == 0) return error.UnexpectedEof;
+        hasher.update(scratch[0..n]);
+        offset += n;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn fsyncDir(dir_z: [*:0]const u8) void {
+    const rc = linux.openat(linux.AT.FDCWD, dir_z, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(rc) == .SUCCESS) {
+        const dfd: linux.fd_t = @intCast(rc);
+        _ = linux.fsync(dfd);
+        _ = linux.close(dfd);
+    }
+}
+
+fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
+    const localhost = "http://localhost:";
+    const loopback = "http://127.0.0.1:";
+    return std.ascii.eqlIgnoreCase(origin_val, expected_origin) or
+        (std.mem.startsWith(u8, expected_origin, localhost) and std.mem.startsWith(u8, origin_val, loopback) and
+            std.mem.eql(u8, expected_origin[localhost.len..], origin_val[loopback.len..])) or
+        (std.mem.startsWith(u8, expected_origin, loopback) and std.mem.startsWith(u8, origin_val, localhost) and
+            std.mem.eql(u8, expected_origin[loopback.len..], origin_val[localhost.len..]));
+}
+
+fn writeRawHeadResponse(
+    res: anytype,
+    status: u16,
+    reason: []const u8,
+    content_length: u64,
+    headers: []const std.http.Header,
+) !void {
+    if (res.sent) return error.ResponseAlreadySent;
+    res.sent = true;
+    const out = res.http.server.out;
+    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
+    try out.writeAll("connection: close\r\n");
+    try out.print("content-length: {d}\r\n", .{content_length});
+    for (headers) |h| {
+        try out.writeAll(h.name);
+        try out.writeAll(": ");
+        try out.writeAll(h.value);
+        try out.writeAll("\r\n");
+    }
+    try out.writeAll("\r\n");
+    try out.flush();
+}
+
+pub const FileGrants = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lock: sync.Mutex = .{},
+    grants: std.StringHashMap(GrantEntry),
+    temp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) !*FileGrants {
+        const self = try allocator.create(FileGrants);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .grants = std.StringHashMap(GrantEntry).init(allocator),
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *FileGrants) void {
+        self.revokeAll();
+        self.grants.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn grant(self: *FileGrants, path: []const u8, flags: GrantFlags) !Token {
+        const info = try self.grantWithInfo(path, flags);
+        self.allocator.free(info.path);
+        return info.token;
+    }
+
+    pub fn grantWithInfo(self: *FileGrants, path: []const u8, flags: GrantFlags) !GrantInfo {
+        if (path.len == 0 or path.len >= PATH_MAX) return error.InvalidPath;
+        if (!flags.read and !flags.write) return error.InvalidFlags;
+
+        var in_buf: [PATH_MAX]u8 = undefined;
+        @memcpy(in_buf[0..path.len], path);
+        in_buf[path.len] = 0;
+        const in_z: [*:0]const u8 = @ptrCast(&in_buf);
+
+        var real_buf: [PATH_MAX]u8 = undefined;
+        const real_ptr = realpath(in_z, &real_buf) orelse return error.FileNotFound;
+        const real_slice = std.mem.span(real_ptr);
+
+        const fd = try openNoFollowRead(real_ptr);
+        defer _ = linux.close(fd);
+        const st = try statFd(fd);
+        if (!st.is_reg) return error.NotRegularFile;
+
+        const dir_slice = std.fs.path.dirname(real_slice) orelse "/";
+        const base_slice = std.fs.path.basename(real_slice);
+        const ct = mime.getMimeType(std.fs.path.extension(base_slice));
+
+        const token = try generateCsprngToken(self.io);
+        const key_owned = try self.allocator.dupe(u8, &token);
+        errdefer self.allocator.free(key_owned);
+        const path_owned = try self.allocator.dupeSentinel(u8, real_slice, 0);
+        errdefer self.allocator.free(path_owned);
+        const dir_owned = try self.allocator.dupeSentinel(u8, dir_slice, 0);
+        errdefer self.allocator.free(dir_owned);
+        const info_path = try self.allocator.dupe(u8, real_slice);
+        errdefer self.allocator.free(info_path);
+
+        self.lock.lock();
+        defer self.lock.unlock();
+        try self.grants.put(key_owned, .{
+            .path = path_owned,
+            .dir_path = dir_owned,
+            .basename = std.fs.path.basename(path_owned),
+            .content_type = ct,
+            .can_read = flags.read,
+            .can_write = flags.write,
+            .identity = st.id,
+            .mode = st.mode,
+        });
+
+        return .{
+            .token = token,
+            .path = info_path,
+            .identity = st.id,
+            .mode = st.mode,
+            .content_type = ct,
+        };
+    }
+
+    pub fn revoke(self: *FileGrants, token: []const u8) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.grants.fetchRemove(token)) |kv| {
+            self.allocator.free(kv.key);
+            self.allocator.free(kv.value.path);
+            self.allocator.free(kv.value.dir_path);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn revokeAll(self: *FileGrants) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var it = self.grants.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            self.allocator.free(kv.value_ptr.path);
+            self.allocator.free(kv.value_ptr.dir_path);
+        }
+        self.grants.clearRetainingCapacity();
+    }
+
+    fn snapshot(self: *FileGrants, token: []const u8) ?GrantSnapshot {
+        if (!isValidToken(token)) return null;
+        self.lock.lock();
+        defer self.lock.unlock();
+        const entry = self.grants.get(token) orelse return null;
+        const p = self.allocator.dupeSentinel(u8, entry.path, 0) catch return null;
+        const d = self.allocator.dupeSentinel(u8, entry.dir_path, 0) catch {
+            self.allocator.free(p);
+            return null;
+        };
+        const b = self.allocator.dupe(u8, entry.basename) catch {
+            self.allocator.free(p);
+            self.allocator.free(d);
+            return null;
+        };
+        return .{
+            .path = p,
+            .dir_path = d,
+            .basename = b,
+            .content_type = entry.content_type,
+            .can_read = entry.can_read,
+            .can_write = entry.can_write,
+            .identity = entry.identity,
+            .mode = entry.mode,
+        };
+    }
+
+    fn updateIdentity(self: *FileGrants, token: []const u8, new_id: FileIdentity, new_mode: u32) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.grants.getPtr(token)) |entry| {
+            entry.identity = new_id;
+            entry.mode = new_mode;
+        }
+    }
+
+    /// Handle `GET`, `HEAD`, `PUT`, and `OPTIONS` for `/_aerogel/file/<token>`.
+    pub fn handleRequest(
+        self: *FileGrants,
+        req: anytype,
+        res: anytype,
+        token: []const u8,
+        expected_origin: []const u8,
+        strict_origin: bool,
+    ) !void {
+        const origin_hdr = req.header("Origin");
+        var cors_origin: ?[]const u8 = null;
+        if (origin_hdr) |orig| {
+            if (strict_origin and !originMatches(expected_origin, orig)) {
+                log_mod.logger.warn("[FILE] Rejected origin '{s}' (expected '{s}')", .{ orig, expected_origin });
+                try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                return;
+            }
+            if (!strict_origin and !std.mem.eql(u8, orig, "null") and !originMatches(expected_origin, orig)) {
+                try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+                return;
+            }
+            if (originMatches(expected_origin, orig)) {
+                cors_origin = orig;
+            }
+        }
+
+        if (std.mem.eql(u8, req.method, "OPTIONS")) {
+            var hdrs: [6]std.http.Header = undefined;
+            var n: usize = 0;
+            if (cors_origin) |co| {
+                hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+                n += 1;
+                hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+                n += 1;
+            }
+            hdrs[n] = .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, PUT, OPTIONS" };
+            n += 1;
+            hdrs[n] = .{ .name = "Access-Control-Allow-Headers", .value = "Range, If-Range, If-Match, If-None-Match, Content-Type, X-Aerogel-Base-Length, X-Aerogel-Base-Sha256, X-Aerogel-Force" };
+            n += 1;
+            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, Content-Range, Content-Length, Accept-Ranges, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
+            n += 1;
+            hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+            n += 1;
+            try res.sendWithHeaderSlice(204, "", hdrs[0..n]);
+            return;
+        }
+
+        var snap = self.snapshot(token) orelse {
+            try res.send(404, "text/plain; charset=utf-8", "Not Found");
+            return;
+        };
+        defer snap.deinit(self.allocator);
+
+        if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
+            const is_head = std.mem.eql(u8, req.method, "HEAD");
+            return self.serveGetOrHead(req, res, &snap, is_head, cors_origin);
+        }
+        if (std.mem.eql(u8, req.method, "PUT")) {
+            return self.servePut(req, res, token, &snap, cors_origin);
+        }
+        try res.send(405, "text/plain; charset=utf-8", "Method Not Allowed");
+    }
+
+    fn sendConflict(
+        self: *FileGrants,
+        res: anytype,
+        status: u16,
+        err_code: []const u8,
+        current_id: FileIdentity,
+        cors_origin: ?[]const u8,
+    ) !void {
+        _ = self;
+        var raw_tag: [96]u8 = undefined;
+        var quoted_tag: [98]u8 = undefined;
+        const etag_raw = current_id.formatTag(&raw_tag);
+        const etag_q = current_id.formatQuoted(&quoted_tag);
+        var size_buf: [32]u8 = undefined;
+        var mtime_buf: [32]u8 = undefined;
+        const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{current_id.size}) catch "0";
+        const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{current_id.mtimeMs()}) catch "0";
+        var body_buf: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(
+            &body_buf,
+            "{{\"ok\":false,\"error\":\"{s}\",\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d}}}",
+            .{ err_code, etag_raw, current_id.size, current_id.mtimeMs() },
+        ) catch "{\"ok\":false,\"error\":\"conflict\"}";
+
+        var hdrs: [8]std.http.Header = undefined;
+        var n: usize = 0;
+        hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
+        n += 1;
+        hdrs[n] = .{ .name = "ETag", .value = etag_q };
+        n += 1;
+        hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
+        n += 1;
+        hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
+        n += 1;
+        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+        n += 1;
+        if (cors_origin) |co| {
+            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+            n += 1;
+            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
+            n += 1;
+            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+            n += 1;
+        }
+        try res.sendWithHeaderSlice(status, body, hdrs[0..n]);
+    }
+
+    fn serveGetOrHead(
+        self: *FileGrants,
+        req: anytype,
+        res: anytype,
+        snap: *const GrantSnapshot,
+        is_head: bool,
+        cors_origin: ?[]const u8,
+    ) !void {
+        if (!snap.can_read) {
+            try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+            return;
+        }
+
+        const fd = openNoFollowRead(snap.path.ptr) catch |err| {
+            return switch (err) {
+                error.FileNotFound => res.send(404, "text/plain; charset=utf-8", "Not Found"),
+                error.SymlinkRefused => res.send(412, "text/plain; charset=utf-8", "File replaced by symlink"),
+                error.AccessDenied => res.send(403, "text/plain; charset=utf-8", "Forbidden"),
+                else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
+            };
+        };
+        defer _ = linux.close(fd);
+
+        const st = statFd(fd) catch {
+            try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
+            return;
+        };
+        if (!st.is_reg) {
+            try res.send(412, "text/plain; charset=utf-8", "File is no longer a regular file");
+            return;
+        }
+
+        // Refuse mixed bytes if the file was modified or replaced externally since grant/save.
+        if (!st.id.eql(snap.identity)) {
+            return self.sendConflict(res, 412, "file_changed", st.id, cors_origin);
+        }
+
+        var raw_tag: [96]u8 = undefined;
+        var quoted_tag: [98]u8 = undefined;
+        const etag_raw = st.id.formatTag(&raw_tag);
+        const etag_q = st.id.formatQuoted(&quoted_tag);
+
+        if (req.header("If-Match")) |im| {
+            if (!etagMatches(im, etag_raw, true)) {
+                return self.sendConflict(res, 412, "etag_mismatch", st.id, cors_origin);
+            }
+        }
+
+        if (req.header("If-None-Match")) |inm| {
+            if (etagMatches(inm, etag_raw, false)) {
+                var hdrs: [5]std.http.Header = undefined;
+                var n: usize = 0;
+                hdrs[n] = .{ .name = "ETag", .value = etag_q };
+                n += 1;
+                hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+                n += 1;
+                if (cors_origin) |co| {
+                    hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+                    n += 1;
+                    hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag" };
+                    n += 1;
+                    hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+                    n += 1;
+                }
+                try res.sendWithHeaderSlice(304, "", hdrs[0..n]);
+                return;
+            }
+        }
+
+        var range_res: RangeResult = .full;
+        if (req.header("Range")) |range_hdr| {
+            const use_range = if (req.header("If-Range")) |ir| ifRangeMatches(ir, etag_raw) else true;
+            if (use_range) {
+                range_res = parseRangeHeader(range_hdr, st.id.size);
+            }
+        }
+
+        if (range_res == .unsatisfiable) {
+            var cr_buf: [64]u8 = undefined;
+            const cr = std.fmt.bufPrint(&cr_buf, "bytes */{d}", .{st.id.size}) catch "bytes */*";
+            var hdrs: [6]std.http.Header = undefined;
+            var n: usize = 0;
+            hdrs[n] = .{ .name = "Content-Range", .value = cr };
+            n += 1;
+            hdrs[n] = .{ .name = "ETag", .value = etag_q };
+            n += 1;
+            hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+            n += 1;
+            if (cors_origin) |co| {
+                hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+                n += 1;
+                hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "Content-Range, ETag" };
+                n += 1;
+                hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+                n += 1;
+            }
+            try res.sendWithHeaderSlice(416, "", hdrs[0..n]);
+            return;
+        }
+
+        var start: u64 = 0;
+        var length: u64 = st.id.size;
+        var status: u16 = 200;
+        var cr_buf: [96]u8 = undefined;
+        var content_range: ?[]const u8 = null;
+
+        switch (range_res) {
+            .partial => |r| {
+                start = r.start;
+                length = r.end - r.start + 1;
+                status = 206;
+                content_range = std.fmt.bufPrint(&cr_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end, st.id.size }) catch null;
+            },
+            else => {},
+        }
+
+        var hdrs: [10]std.http.Header = undefined;
+        var n: usize = 0;
+        hdrs[n] = .{ .name = "Content-Type", .value = snap.content_type };
+        n += 1;
+        hdrs[n] = .{ .name = "Accept-Ranges", .value = "bytes" };
+        n += 1;
+        hdrs[n] = .{ .name = "ETag", .value = etag_q };
+        n += 1;
+        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+        n += 1;
+        hdrs[n] = .{ .name = "X-Content-Type-Options", .value = "nosniff" };
+        n += 1;
+        if (content_range) |cr| {
+            hdrs[n] = .{ .name = "Content-Range", .value = cr };
+            n += 1;
+        }
+        if (cors_origin) |co| {
+            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+            n += 1;
+            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, Content-Range, Content-Length, Accept-Ranges" };
+            n += 1;
+            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+            n += 1;
+        }
+
+        if (is_head) {
+            const phrase = if (status == 206) "Partial Content" else "OK";
+            try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
+            return;
+        }
+
+        if (res.sent) return error.ResponseAlreadySent;
+        res.sent = true;
+
+        var body_buf: [16 * 1024]u8 = undefined;
+        var body = try res.http.respondStreaming(&body_buf, .{
+            .content_length = length,
+            .respond_options = .{
+                .status = if (status == 206) .partial_content else .ok,
+                .keep_alive = false,
+                .extra_headers = hdrs[0..n],
+            },
+        });
+
+        const chunk = try self.allocator.alloc(u8, ChunkSize);
+        defer self.allocator.free(chunk);
+
+        var offset: u64 = start;
+        var remaining: u64 = length;
+        while (remaining > 0) {
+            const to_read: usize = @intCast(@min(remaining, chunk.len));
+            const nread = try preadAll(fd, chunk[0..to_read], offset);
+            if (nread == 0) break;
+            try body.writer.writeAll(chunk[0..nread]);
+            offset += nread;
+            remaining -= nread;
+        }
+        if (remaining != 0) return error.UnexpectedEof;
+        try body.end();
+    }
+
+    fn servePut(
+        self: *FileGrants,
+        req: anytype,
+        res: anytype,
+        token: []const u8,
+        snap: *const GrantSnapshot,
+        cors_origin: ?[]const u8,
+    ) !void {
+        if (!snap.can_write) {
+            try res.send(403, "text/plain; charset=utf-8", "Write not granted");
+            return;
+        }
+
+        const force_hdr = req.header("X-Aerogel-Force");
+        const force = if (force_hdr) |v|
+            std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true")
+        else
+            false;
+        const if_match = req.header("If-Match");
+        const base_len_hdr = req.header("X-Aerogel-Base-Length");
+        const base_sha_hdr = req.header("X-Aerogel-Base-Sha256");
+
+        if ((base_len_hdr != null) != (base_sha_hdr != null)) {
+            try res.send(400, "text/plain; charset=utf-8", "Both X-Aerogel-Base-Length and X-Aerogel-Base-Sha256 are required");
+            return;
+        }
+
+        const orig_fd = openNoFollowRead(snap.path.ptr) catch |err| {
+            return switch (err) {
+                error.FileNotFound => res.send(404, "text/plain; charset=utf-8", "Not Found"),
+                error.SymlinkRefused => res.send(412, "text/plain; charset=utf-8", "File replaced by symlink"),
+                error.AccessDenied => res.send(403, "text/plain; charset=utf-8", "Forbidden"),
+                else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
+            };
+        };
+        defer _ = linux.close(orig_fd);
+
+        const st = statFd(orig_fd) catch {
+            try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
+            return;
+        };
+        if (!st.is_reg) {
+            try res.send(412, "text/plain; charset=utf-8", "Target is not a regular file");
+            return;
+        }
+
+        var raw_tag: [96]u8 = undefined;
+        const current_etag_raw = st.id.formatTag(&raw_tag);
+
+        if (!force) {
+            const im = if_match orelse {
+                return self.sendConflict(res, 412, "if_match_required", st.id, cors_origin);
+            };
+            if (!etagMatches(im, current_etag_raw, true)) {
+                return self.sendConflict(res, 412, "etag_mismatch", st.id, cors_origin);
+            }
+        }
+
+        const scratch = try self.allocator.alloc(u8, ChunkSize);
+        defer self.allocator.free(scratch);
+
+        var append_base_len: ?u64 = null;
+        if (base_len_hdr) |bl_s| {
+            const base_len = std.fmt.parseInt(u64, std.mem.trim(u8, bl_s, " \t"), 10) catch {
+                try res.send(400, "text/plain; charset=utf-8", "Invalid X-Aerogel-Base-Length");
+                return;
+            };
+            const want_sha = std.mem.trim(u8, base_sha_hdr.?, " \t");
+            if (want_sha.len != 64) {
+                try res.send(400, "text/plain; charset=utf-8", "Invalid X-Aerogel-Base-Sha256");
+                return;
+            }
+            if (base_len > st.id.size) {
+                return self.sendConflict(res, 409, "base_length_exceeds_size", st.id, cors_origin);
+            }
+            const got_sha = hashPrefixSha256(orig_fd, base_len, scratch) catch {
+                try res.send(500, "text/plain; charset=utf-8", "Failed to hash base file");
+                return;
+            };
+            if (!std.ascii.eqlIgnoreCase(&got_sha, want_sha)) {
+                return self.sendConflict(res, 409, "base_hash_mismatch", st.id, cors_origin);
+            }
+            append_base_len = base_len;
+        }
+
+        // Create temp file in same directory so rename(2) is atomic.
+        var tmp_buf: [PATH_MAX]u8 = undefined;
+        var tmp_fd: linux.fd_t = -1;
+        var tmp_path_z: [:0]const u8 = "";
+        const pid = getpid();
+        const sep: []const u8 = if (std.mem.eql(u8, snap.dir_path, "/")) "" else "/";
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const seq = self.temp_seq.fetchAdd(1, .monotonic);
+            const candidate = std.fmt.bufPrint(
+                &tmp_buf,
+                "{s}{s}.{s}.ag.{d}.{d}.tmp\x00",
+                .{ snap.dir_path, sep, snap.basename, pid, seq },
+            ) catch std.fmt.bufPrint(
+                &tmp_buf,
+                "{s}{s}.ag.{d}.{d}.tmp\x00",
+                .{ snap.dir_path, sep, pid, seq },
+            ) catch {
+                try res.send(500, "text/plain; charset=utf-8", "Temp path too long");
+                return;
+            };
+            tmp_path_z = candidate[0 .. candidate.len - 1 :0];
+            const rc = linux.openat(linux.AT.FDCWD, tmp_path_z.ptr, .{
+                .ACCMODE = .WRONLY,
+                .CREAT = true,
+                .EXCL = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            }, st.mode);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS) {
+                tmp_fd = @intCast(rc);
+                break;
+            }
+            if (e != .EXIST) {
+                try res.send(500, "text/plain; charset=utf-8", "Failed to create temp file");
+                return;
+            }
+        }
+        if (tmp_fd < 0) {
+            try res.send(500, "text/plain; charset=utf-8", "Failed to allocate temp file");
+            return;
+        }
+
+        var renamed = false;
+        defer {
+            if (!renamed) _ = linux.unlink(tmp_path_z.ptr);
+        }
+        var tmp_open = true;
+        defer {
+            if (tmp_open) _ = linux.close(tmp_fd);
+        }
+
+        _ = linux.fchmod(tmp_fd, st.mode);
+
+        if (append_base_len) |base_len| {
+            try copyPrefixToFd(orig_fd, tmp_fd, base_len, scratch);
+        }
+
+        // Stream request body directly to tmp_fd in bounded 256 KiB chunks.
+        const has_body = req.http.head.transfer_encoding != .none or (req.http.head.content_length orelse 0) > 0;
+        if (has_body) {
+            var body_transfer_buf: [16 * 1024]u8 = undefined;
+            const body_reader = req.http.readerExpectContinue(&body_transfer_buf) catch |err| switch (err) {
+                error.HttpExpectationFailed => {
+                    try res.send(417, "text/plain; charset=utf-8", "Expectation Failed");
+                    return;
+                },
+                error.WriteFailed => return error.WriteFailed,
+            };
+            while (true) {
+                const n = try body_reader.readSliceShort(scratch);
+                if (n == 0) break;
+                try writeAllFd(tmp_fd, scratch[0..n]);
+            }
+        }
+
+        if (linux.errno(linux.fsync(tmp_fd)) != .SUCCESS) {
+            try res.send(500, "text/plain; charset=utf-8", "fsync failed");
+            return;
+        }
+
+        const new_st = statFd(tmp_fd) catch {
+            try res.send(500, "text/plain; charset=utf-8", "fstat failed");
+            return;
+        };
+
+        _ = linux.close(tmp_fd);
+        tmp_open = false;
+
+        if (linux.errno(linux.rename(tmp_path_z.ptr, snap.path.ptr)) != .SUCCESS) {
+            try res.send(500, "text/plain; charset=utf-8", "rename failed");
+            return;
+        }
+        renamed = true;
+        fsyncDir(snap.dir_path.ptr);
+
+        self.updateIdentity(token, new_st.id, new_st.mode);
+
+        var new_raw_tag: [96]u8 = undefined;
+        var new_quoted_tag: [98]u8 = undefined;
+        const new_etag_raw = new_st.id.formatTag(&new_raw_tag);
+        const new_etag_q = new_st.id.formatQuoted(&new_quoted_tag);
+        var size_buf: [32]u8 = undefined;
+        var mtime_buf: [32]u8 = undefined;
+        const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{new_st.id.size}) catch "0";
+        const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{new_st.id.mtimeMs()}) catch "0";
+        var resp_buf: [256]u8 = undefined;
+        const resp_body = std.fmt.bufPrint(
+            &resp_buf,
+            "{{\"ok\":true,\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d},\"mode\":{d}}}",
+            .{ new_etag_raw, new_st.id.size, new_st.id.mtimeMs(), new_st.mode },
+        ) catch "{\"ok\":true}";
+
+        var hdrs: [8]std.http.Header = undefined;
+        var n: usize = 0;
+        hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
+        n += 1;
+        hdrs[n] = .{ .name = "ETag", .value = new_etag_q };
+        n += 1;
+        hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
+        n += 1;
+        hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
+        n += 1;
+        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+        n += 1;
+        if (cors_origin) |co| {
+            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+            n += 1;
+            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
+            n += 1;
+            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+            n += 1;
+        }
+        try res.sendWithHeaderSlice(200, resp_body, hdrs[0..n]);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "files: parseRangeHeader covers standard, suffix, multi, and unsatisfiable" {
+    try std.testing.expectEqual(RangeResult.full, parseRangeHeader("", 100));
+    try std.testing.expectEqual(RangeResult.full, parseRangeHeader("items=0-5", 100));
+
+    const r1 = parseRangeHeader("bytes=0-9", 100);
+    try std.testing.expectEqual(@as(u64, 0), r1.partial.start);
+    try std.testing.expectEqual(@as(u64, 9), r1.partial.end);
+
+    const r2 = parseRangeHeader("bytes=50-", 100);
+    try std.testing.expectEqual(@as(u64, 50), r2.partial.start);
+    try std.testing.expectEqual(@as(u64, 99), r2.partial.end);
+
+    const r3 = parseRangeHeader("bytes=-16", 100);
+    try std.testing.expectEqual(@as(u64, 84), r3.partial.start);
+    try std.testing.expectEqual(@as(u64, 99), r3.partial.end);
+
+    const r4 = parseRangeHeader("bytes=-500", 100);
+    try std.testing.expectEqual(@as(u64, 0), r4.partial.start);
+    try std.testing.expectEqual(@as(u64, 99), r4.partial.end);
+
+    // Clamps end past EOF
+    const r5 = parseRangeHeader("bytes=90-999", 100);
+    try std.testing.expectEqual(@as(u64, 90), r5.partial.start);
+    try std.testing.expectEqual(@as(u64, 99), r5.partial.end);
+
+    // Multi-range picks first satisfiable range
+    const r6 = parseRangeHeader("bytes=200-210, 5-8, 20-25", 100);
+    try std.testing.expectEqual(@as(u64, 5), r6.partial.start);
+    try std.testing.expectEqual(@as(u64, 8), r6.partial.end);
+
+    try std.testing.expectEqual(RangeResult.unsatisfiable, parseRangeHeader("bytes=100-110", 100));
+    try std.testing.expectEqual(RangeResult.unsatisfiable, parseRangeHeader("bytes=50-40", 100));
+    try std.testing.expectEqual(RangeResult.unsatisfiable, parseRangeHeader("bytes=-0", 100));
+    try std.testing.expectEqual(RangeResult.unsatisfiable, parseRangeHeader("bytes=0-0", 0));
+}
+
+test "files: etagMatches and ifRangeMatches" {
+    const tag = "1-2-a-100-500";
+    try std.testing.expect(etagMatches("\"1-2-a-100-500\"", tag, true));
+    try std.testing.expect(!etagMatches("W/\"1-2-a-100-500\"", tag, true));
+    try std.testing.expect(etagMatches("W/\"1-2-a-100-500\"", tag, false));
+    try std.testing.expect(etagMatches("\"other\", \"1-2-a-100-500\"", tag, true));
+    try std.testing.expect(etagMatches("*", tag, true));
+    try std.testing.expect(!etagMatches("\"other\"", tag, false));
+
+    try std.testing.expect(ifRangeMatches("\"1-2-a-100-500\"", tag));
+    try std.testing.expect(!ifRangeMatches("W/\"1-2-a-100-500\"", tag));
+    try std.testing.expect(!ifRangeMatches("\"different\"", tag));
+}
+
+test "files: grant registry issues CSPRNG hex tokens, rejects symlinks, and revokes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.pdf", .data = "%PDF-1.4\nhello world\n" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "a.pdf" });
+    defer alloc.free(file_abs);
+
+    const reg = try FileGrants.init(alloc, io);
+    defer reg.deinit();
+
+    const t1 = try reg.grant(file_abs, .{ .read = true, .write = true });
+    const t2 = try reg.grant(file_abs, .{ .read = true, .write = false });
+    try std.testing.expect(isValidToken(&t1));
+    try std.testing.expect(isValidToken(&t2));
+    try std.testing.expect(!std.mem.eql(u8, &t1, &t2));
+    try std.testing.expect(!isValidToken("../etc/passwd"));
+
+    var snap = reg.snapshot(&t1).?;
+    defer snap.deinit(alloc);
+    try std.testing.expect(snap.can_read and snap.can_write);
+    try std.testing.expectEqualStrings("application/pdf", snap.content_type);
+
+    try std.testing.expect(reg.revoke(&t1));
+    try std.testing.expect(reg.snapshot(&t1) == null);
+    try std.testing.expect(!reg.revoke(&t1));
+    var snap2 = reg.snapshot(&t2).?;
+    defer snap2.deinit(alloc);
+
+    // Replace file with a symlink -> openNoFollowRead must refuse it.
+    const link_target = try std.fs.path.joinZ(alloc, &.{ dir_abs, "other.pdf" });
+    defer alloc.free(link_target);
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.pdf", .data = "secret" });
+    const file_z = try alloc.dupeSentinel(u8, file_abs, 0);
+    defer alloc.free(file_z);
+    _ = linux.unlink(file_z.ptr);
+    _ = linux.symlink(link_target.ptr, file_z.ptr);
+    try std.testing.expectError(error.SymlinkRefused, openNoFollowRead(file_z.ptr));
+}
+
+test "files: prefix sha256 verification and copyPrefixToFd" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = "0123456789abcdefTAIL";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src.bin", .data = content });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+    const src_path = try std.fs.path.joinZ(alloc, &.{ dir_abs, "src.bin" });
+    defer alloc.free(src_path);
+    const dst_path = try std.fs.path.joinZ(alloc, &.{ dir_abs, "dst.bin" });
+    defer alloc.free(dst_path);
+
+    const sfd = try openNoFollowRead(src_path.ptr);
+    defer _ = linux.close(sfd);
+    const scratch = try alloc.alloc(u8, 4096);
+    defer alloc.free(scratch);
+
+    const got_hex = try hashPrefixSha256(sfd, 16, scratch);
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content[0..16], &expected, .{});
+    const exp_hex = std.fmt.bytesToHex(expected, .lower);
+    try std.testing.expectEqualStrings(&exp_hex, &got_hex);
+
+    const dfd_rc = linux.openat(linux.AT.FDCWD, dst_path.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(dfd_rc));
+    const dfd: linux.fd_t = @intCast(dfd_rc);
+    try copyPrefixToFd(sfd, dfd, 16, scratch);
+    try writeAllFd(dfd, "NEW");
+    _ = linux.close(dfd);
+
+    const out = try tmp.dir.readFileAlloc(io, "dst.bin", alloc, .limited(1024));
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("0123456789abcdefNEW", out);
+}

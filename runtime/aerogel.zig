@@ -63,6 +63,9 @@ pub const AerogelHostApi = extern struct {
     publish_blob: ?*const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64 = null,
     send_message: ?*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void = null,
     async_result: ?*const fn (u32, ?*const anyopaque, u32) callconv(.c) void = null,
+    // Optional file-capability hooks (appended for ABI backwards compatibility).
+    grant_file: ?*const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int = null,
+    revoke_file: ?*const fn ([*:0]const u8) callconv(.c) c_int = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -440,6 +443,23 @@ pub fn ag_send(topic: [*:0]const u8, data: ?*const anyopaque, len: u32) void {
 // explicit host-owned blob flags
 pub const AG_BLOB_BORROWED: c_int = 0;
 pub const AG_BLOB_OWNED: c_int = 1;
+
+// File capability flags and helpers (`/_aerogel/file/<token>`).
+pub const AG_FILE_READ: c_int = 1;
+pub const AG_FILE_WRITE: c_int = 2;
+pub const AG_FILE_TOKEN_LEN: usize = 32;
+
+pub fn ag_file_grant(path: [*:0]const u8, flags: c_int, out_token: *[AG_FILE_TOKEN_LEN]u8) bool {
+    const h = _host orelse return false;
+    const gf = h.grant_file orelse return false;
+    return gf(path, flags, out_token, AG_FILE_TOKEN_LEN) == 0;
+}
+
+pub fn ag_file_revoke(token: [*:0]const u8) bool {
+    const h = _host orelse return false;
+    const rf = h.revoke_file orelse return false;
+    return rf(token) == 0;
+}
 
 // ---------------------------------------------------------------------------
 // Validation — mirrors C's ag_validate_at

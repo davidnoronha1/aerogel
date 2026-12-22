@@ -186,6 +186,9 @@ const ShimTemplate =
     \\      set.add(cb);
     \\      return () => set.delete(cb);
     \\    }},
+    \\    fileUrl(token) {{
+    \\      return AEROGEL.fileUrl(_origin, token);
+    \\    }},
     \\    installer: Object.freeze({{
     \\      async install() {{
     \\        await bridgeApi.send("_aerogel/installer/install", new Uint8Array(0));

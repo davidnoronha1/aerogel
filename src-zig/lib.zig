@@ -41,6 +41,7 @@ const server_mod = @import("server/http_server.zig");
 const package_mod = @import("package.zig");
 const installer_mod = @import("installer.zig");
 const sandbox_mod = @import("security/sandbox.zig");
+const files_mod = @import("files/grants.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
@@ -72,6 +73,15 @@ pub const PlainHandlerFn = server_mod.PlainHandlerFn;
 pub const BridgeServer = bridge_mod.BridgeServer;
 pub const Bridge = BridgeServer;
 pub const PackageReader = package_mod.PackageReader;
+
+/// File capability grants (`/_aerogel/file/<token>`).
+pub const FileGrants = files_mod.FileGrants;
+pub const GrantFlags = files_mod.GrantFlags;
+pub const GrantInfo = files_mod.GrantInfo;
+pub const FileToken = files_mod.Token;
+pub const FileIdentity = files_mod.FileIdentity;
+pub const AG_FILE_READ = files_mod.AG_FILE_READ;
+pub const AG_FILE_WRITE = files_mod.AG_FILE_WRITE;
 
 /// Installer helpers used by the default install/uninstall hooks.
 pub const installer = installer_mod;

@@ -230,6 +230,14 @@ try res.notFound("missing");
 try res.redirect("/login");
 ```
 
+`App` owns a `FileGrants` registry (`app.files`) serving `/_aerogel/file/<token>` with byte-range `GET`/`HEAD` and atomic/incremental `PUT`. See [docs/files.md](files.md).
+
+```zig
+const info = try app.files.?.grantWithInfo("/path/to/doc.pdf", .{ .read = true, .write = true });
+// Revoke later (App.deinit() revokes any remaining grants):
+_ = app.files.?.revoke(&info.token);
+```
+
 ---
 
 ## 4. Packaging & Installer Hooks
