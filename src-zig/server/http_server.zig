@@ -1,5 +1,5 @@
 const std = @import("std");
-const package_mod = @import("../package.zig");
+const package_mod = @import("../packager/package.zig");
 const PackageReader = package_mod.PackageReader;
 const mime = @import("../util/mime.zig");
 const socket_mod = @import("../net/socket.zig");

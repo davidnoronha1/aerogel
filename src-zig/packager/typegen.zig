@@ -1,8 +1,8 @@
 //! `aerogel-tool types`: TypeScript types from a compiled native library.
 
 const std = @import("std");
-const log_mod = @import("util/log.zig");
-const native_mod = @import("native.zig");
+const log_mod = @import("../util/log.zig");
+const native_mod = @import("../native.zig");
 
 // ---------------------------------------------------------------------------
 // Type generation — AG type constants (must match aerogel.h / aerogel.zig)

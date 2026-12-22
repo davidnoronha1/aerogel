@@ -1,6 +1,6 @@
 const std = @import("std");
-const platform = @import("platform/platform.zig");
-const compress_mod = @import("util/compress.zig");
+const platform = @import("../platform/platform.zig");
+const compress_mod = @import("../util/compress.zig");
 
 // Tar + Gzip package — solid archive compressed with gzip/deflate.
 // Self-extracting: aerogel binary + appended gzip(tar) + [u64 payload_len] + ["AEROGEL\x00"].

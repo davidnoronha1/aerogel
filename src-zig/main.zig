@@ -196,7 +196,7 @@ pub fn main(init: std.process.Init) !void {
             log_mod.logger.err("Config missing appDirectory for packaging", .{});
             return error.MissingConfig;
         };
-        const pack = @import("pack.zig");
+        const pack = @import("packager/pack.zig");
         const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
         if (lib == null) {
             log_mod.logger.err("Config missing loadLibrary for packaging", .{});
@@ -521,7 +521,7 @@ test {
     _ = @import("platform/platform.zig");
     _ = @import("util/path.zig");
     _ = @import("bridge/http_mount.zig");
-    _ = @import("package.zig");
+    _ = @import("packager/package.zig");
     _ = @import("net/socket.zig");
     _ = @import("net/websocket.zig");
     _ = @import("net/ws_frame.zig");

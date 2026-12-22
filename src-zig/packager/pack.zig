@@ -2,12 +2,12 @@
 //! `aerogel-tool` and `aerogel --package`.
 
 const std = @import("std");
-const platform = @import("platform/platform.zig");
+const platform = @import("../platform/platform.zig");
 const package_mod = @import("package.zig");
-const ignore_mod = @import("util/ignore.zig");
-const mime = @import("util/mime.zig");
-const log_mod = @import("util/log.zig");
-const compress_mod = @import("util/compress.zig");
+const ignore_mod = @import("../util/ignore.zig");
+const mime = @import("../util/mime.zig");
+const log_mod = @import("../util/log.zig");
+const compress_mod = @import("../util/compress.zig");
 
 const C_RESET = "\x1b[0m";
 const C_BOLD = "\x1b[1m";
