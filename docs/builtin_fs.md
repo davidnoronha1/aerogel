@@ -31,6 +31,8 @@ Two keys in `aerogel.cfg.json`. Both are required.
   path is resolved against the app's working directory. The root is canonicalized
   (symlinks resolved) when the app loads. A root that is missing or not a directory
   disables the capability and logs an error; the app still runs without it.
+- A leading `~` or `~/` in a root path is the user's `HOME` (from the launching
+  environment). Without a `HOME`, such a root fails to start, like any other bad root.
 - `access` is `"read"` (the default) or `"read_write"`. A read root never grants
   write access, neither through `fs_open` nor `fs_save_as`.
 - Each function must also be named in `permissions.functions`. Unlike native

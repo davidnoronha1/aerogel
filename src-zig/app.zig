@@ -242,7 +242,7 @@ pub const App = struct {
         );
         self.bridge.?.files = self.files;
         if (self.config.builtinFs) |bc| {
-            self.builtin_fs = builtin_fs_mod.BuiltinFs.init(allocator, self.working_dir orelse ".", bc, self.files.?) catch |err| blk: {
+            self.builtin_fs = builtin_fs_mod.BuiltinFs.init(allocator, self.working_dir orelse ".", bc, self.files.?, self.environ_map.get("HOME")) catch |err| blk: {
                 log_mod.logger.err("builtinFs disabled: {any}", .{err});
                 break :blk null;
             };

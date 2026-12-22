@@ -1647,7 +1647,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
     const files = try FileGrants.init(alloc, io);
     defer files.deinit();
     const roots = [_]builtin_fs_mod.Root{.{ .path = "." }};
-    const b = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &roots }, files)).?;
+    const b = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &roots }, files, null)).?;
     // Owned by the test: the bridge only borrows it.
     defer b.deinit();
 

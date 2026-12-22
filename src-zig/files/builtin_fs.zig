@@ -59,6 +59,17 @@ pub const function_names = [_][]const u8{
     "fs_save_as",
 };
 
+/// Expands a leading `~` (or `~/`) in a configured root to `home`. Any other
+/// path, including `~user`, is returned as written. `home` is null when the
+/// caller has no HOME, which makes a `~` root an error rather than a guess.
+pub fn expandHome(allocator: std.mem.Allocator, path: []const u8, home: ?[]const u8) ![]u8 {
+    if (path.len == 0 or path[0] != '~') return allocator.dupe(u8, path);
+    if (path.len > 1 and path[1] != '/') return allocator.dupe(u8, path);
+    const h = home orelse return error.HomeUnset;
+    const rest: []const u8 = if (path.len > 2) path[2..] else "";
+    return std.fs.path.resolve(allocator, &.{ h, rest });
+}
+
 pub fn isBuiltinName(name: []const u8) bool {
     for (function_names) |n| {
         if (std.mem.eql(u8, n, name)) return true;
@@ -88,6 +99,7 @@ pub const BuiltinFs = struct {
         base_dir: []const u8,
         cfg: Config,
         files: *FileGrants,
+        home: ?[]const u8,
     ) !?*BuiltinFs {
         const list = cfg.roots orelse return null;
         if (!pfs.verifies_open_paths) return error.PlatformCannotVerifyPaths;
@@ -104,7 +116,9 @@ pub const BuiltinFs = struct {
         }
 
         for (list) |r| {
-            const abs = try std.fs.path.resolve(allocator, &.{ base_dir, r.path });
+            const expanded = try expandHome(allocator, r.path, home);
+            defer allocator.free(expanded);
+            const abs = try std.fs.path.resolve(allocator, &.{ base_dir, expanded });
             defer allocator.free(abs);
             const abs_z = try allocator.dupeSentinel(u8, abs, 0);
             defer allocator.free(abs_z);
@@ -516,7 +530,7 @@ const TestEnv = struct {
 
         const files = try FileGrants.init(alloc, io);
         errdefer files.deinit();
-        const fs = (try BuiltinFs.init(alloc, root, .{ .roots = roots }, files)).?;
+        const fs = (try BuiltinFs.init(alloc, root, .{ .roots = roots }, files, null)).?;
         return .{ .alloc = alloc, .tmp = tmp, .root = root, .files = files, .fs = fs };
     }
 
@@ -575,11 +589,40 @@ const TestEnv = struct {
 const rw_inside = [_]Root{.{ .path = "inside", .access = .read_write }};
 const ro_inside = [_]Root{.{ .path = "inside", .access = .read }};
 
+test "builtinFs: a leading ~ in a root expands to HOME, and needs HOME" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "docs", .default_dir);
+    const home = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(home);
+
+    const files = try FileGrants.init(alloc, io);
+    defer files.deinit();
+    const roots = [_]Root{.{ .path = "~/docs", .access = .read_write }};
+    const fs = (try BuiltinFs.init(alloc, "/", .{ .roots = &roots }, files, home)).?;
+    defer fs.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, fs.roots[0].dir, home));
+    try std.testing.expect(std.mem.endsWith(u8, fs.roots[0].dir, "/docs"));
+    try std.testing.expectEqualStrings("~/docs", fs.roots[0].label);
+
+    const home_root = [_]Root{.{ .path = "~" }};
+    const fs2 = (try BuiltinFs.init(alloc, "/", .{ .roots = &home_root }, files, home)).?;
+    defer fs2.deinit();
+    try std.testing.expectEqualStrings(home, fs2.roots[0].dir);
+
+    try std.testing.expectError(error.HomeUnset, BuiltinFs.init(alloc, "/", .{ .roots = &home_root }, files, null));
+    // `~user` is not a home expansion; it is a plain relative path.
+    const user_root = [_]Root{.{ .path = "~nobody" }};
+    try std.testing.expectError(error.RootNotFound, BuiltinFs.init(alloc, "/", .{ .roots = &user_root }, files, home));
+}
+
 test "builtinFs: off unless configured" {
     const alloc = std.testing.allocator;
     var files_tmp = try FileGrants.init(alloc, std.testing.io);
     defer files_tmp.deinit();
-    try std.testing.expect((try BuiltinFs.init(alloc, "/", .{}, files_tmp)) == null);
+    try std.testing.expect((try BuiltinFs.init(alloc, "/", .{}, files_tmp, null)) == null);
     try std.testing.expect(!isBuiltinName("not_a_builtin"));
     try std.testing.expect(isBuiltinName("fs_open"));
 }
@@ -591,9 +634,9 @@ test "builtinFs: a root that is a file, or is missing, fails to start" {
     const files2 = try FileGrants.init(alloc, std.testing.io);
     defer files2.deinit();
     const file_root = [_]Root{.{ .path = "inside/doc.txt" }};
-    try std.testing.expectError(error.RootNotDirectory, BuiltinFs.init(alloc, env.root, .{ .roots = &file_root }, files2));
+    try std.testing.expectError(error.RootNotDirectory, BuiltinFs.init(alloc, env.root, .{ .roots = &file_root }, files2, null));
     const missing_root = [_]Root{.{ .path = "nope" }};
-    try std.testing.expectError(error.RootNotFound, BuiltinFs.init(alloc, env.root, .{ .roots = &missing_root }, files2));
+    try std.testing.expectError(error.RootNotFound, BuiltinFs.init(alloc, env.root, .{ .roots = &missing_root }, files2, null));
 }
 
 test "builtinFs: .., relative and NUL paths are refused before any OS call" {

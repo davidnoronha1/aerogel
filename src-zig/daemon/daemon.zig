@@ -1394,7 +1394,7 @@ pub const Daemon = struct {
 
         var builtin_fs: ?*BuiltinFs = null;
         if (cfg.builtinFs) |bc| {
-            builtin_fs = BuiltinFs.init(self.allocator, abs_wd, bc, app_files) catch |err| blk: {
+            builtin_fs = BuiltinFs.init(self.allocator, abs_wd, bc, app_files, self.environ_map.get("HOME")) catch |err| blk: {
                 log_mod.logger.err("[daemon:{s}] builtinFs disabled: {any}", .{ slug, err });
                 break :blk null;
             };
