@@ -5,7 +5,9 @@ const ShimTemplate =
     \\{s}
     \\(function() {{
     \\  "use strict";
-    \\  if (typeof location !== "undefined" && location.href === "about:blank") return;
+    \\  // Before the document commits (about:blank) or in an opaque-origin document, the
+    \\  // origin is "null" and the host would reject the bridge socket: do not open one.
+    \\  if (typeof location !== "undefined" && (location.href === "about:blank" || location.origin === "null")) return;
     \\  if (window["🦆"] && window.aerogel) return;
     \\  let _token = "{s}";
     \\  try {{
@@ -285,6 +287,7 @@ test "browser: buildJSApiSource generates valid JS" {
     try std.testing.expect(std.mem.indexOf(u8, js, "http://localhost:8080") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "Object.freeze(bridgeApi)") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "meta.parentNode.removeChild(meta)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "location.origin === \"null\"") != null);
 
     const io = std.testing.io;
     const tmp_path = "/tmp/test_js_shim_syntax_check.js";
