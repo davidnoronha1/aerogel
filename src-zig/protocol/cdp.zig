@@ -141,7 +141,7 @@ pub const CdpSession = struct {
                 try ws.send(.text, req_json);
 
                 while (true) {
-                    const msg = (try ws.receiveMessage(self.allocator)) orelse return error.ConnectionClosed;
+                    const msg = (try ws.receiveMessage()) orelse return error.ConnectionClosed;
                     defer self.allocator.free(msg.data);
 
                     if (msg.opcode != .text) continue;
@@ -218,7 +218,7 @@ pub const CdpSession = struct {
 
     pub fn close(self: *CdpSession) void {
         switch (self.transport) {
-            .websocket => |*ws| ws.close(),
+            .websocket => |*ws| ws.deinit(),
             .pipe => |*p| {
                 platform.handle.close(p.read_fd);
                 platform.handle.close(p.write_fd);

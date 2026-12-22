@@ -414,8 +414,8 @@ pub const Daemon = struct {
 
         const now = time_mod.milliTimestamp();
         const http_listen_fd = http_server.listener.?.server.socket.handle;
-        ws_conn_mod.setNonBlocking(http_listen_fd);
-        ws_conn_mod.setNonBlocking(control_fd);
+        platform.handle.setNonBlocking(http_listen_fd);
+        platform.handle.setNonBlocking(control_fd);
 
         self.* = .{
             .allocator = allocator,
@@ -500,7 +500,7 @@ pub const Daemon = struct {
                 conn.closed = true;
                 return;
             };
-            if (conn.rx_buf.items.len > 0) conn.processBufferedFrames();
+            conn.processBufferedFrames();
             return;
         }
         // Not found: `onWsUpgrade` failed and already closed `fd`.
@@ -637,8 +637,6 @@ pub const Daemon = struct {
         defer frames.deinit(self.allocator);
         var msgs: std.ArrayList(bridge_mod.QueuedMessage) = .empty;
         defer msgs.deinit(self.allocator);
-        var enc_buf: std.ArrayList(u8) = .empty;
-        defer enc_buf.deinit(self.allocator);
 
         var it = self.apps_by_slug.valueIterator();
         while (it.next()) |app_ptr| {
@@ -664,12 +662,9 @@ pub const Daemon = struct {
                 defer br.outbox.freeMessage(m);
                 const frame = bridge_wire.encodeMessage(self.allocator, m.topic, m.data) catch continue;
                 defer self.allocator.free(frame);
-
-                enc_buf.clearRetainingCapacity();
-                ws_conn_mod.appendEncodedFrame(self.allocator, &enc_buf, .binary, frame) catch continue;
                 for (self.ws_conns.items) |conn| {
                     if (conn.closed or !conn.authenticated or conn.bridge != br) continue;
-                    conn.queueRawEncoded(enc_buf.items) catch {
+                    conn.queueFrame(.binary, frame) catch {
                         conn.closed = true;
                     };
                 }

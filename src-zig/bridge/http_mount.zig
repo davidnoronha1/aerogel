@@ -178,8 +178,8 @@ pub const BridgeMount = struct {
             cb(self.ws_upgrade_ctx, self.bridge, res.sock.stream.socket.handle, leftover);
             return;
         }
-        var ws = WebSocket.fromUpgraded(self.server.io, res.sock, leftover);
-        defer ws.close();
+        var ws = try WebSocket.fromUpgraded(self.server.allocator, self.server.io, res.sock, leftover);
+        defer ws.deinit();
         try self.bridge.handleWebSocketConnection(&ws);
     }
 

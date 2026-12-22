@@ -96,7 +96,7 @@ pub const BidiSession = struct {
         try self.ws.send(.text, req_json);
 
         while (true) {
-            const msg = (try self.ws.receiveMessage(self.allocator)) orelse return error.ConnectionClosed;
+            const msg = (try self.ws.receiveMessage()) orelse return error.ConnectionClosed;
             defer self.allocator.free(msg.data);
 
             if (msg.opcode != .text) continue;
@@ -122,7 +122,7 @@ pub const BidiSession = struct {
     }
 
     pub fn close(self: *BidiSession) void {
-        self.ws.close();
+        self.ws.deinit();
     }
 };
 

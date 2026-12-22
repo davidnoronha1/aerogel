@@ -8,6 +8,7 @@ const platform = @import("../platform/platform.zig");
 const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const WebSocket = @import("../net/websocket.zig").WebSocket;
+const ws_frame = @import("../net/ws_frame.zig");
 const log_mod = @import("../util/log.zig");
 const sync = @import("../util/sync.zig");
 const files_mod = @import("../files/grants.zig");
@@ -385,19 +386,25 @@ pub const BridgeServer = struct {
         }
     }
 
-    pub fn handleWebSocketConnection(self: *BridgeServer, ws: *WebSocket) !void {
-        const auth_msg = (try ws.receiveMessage(self.allocator)) orelse return;
-        defer self.allocator.free(auth_msg.data);
-
-        if (auth_msg.opcode != .text or !std.mem.eql(u8, std.mem.trim(u8, auth_msg.data, " \r\n\t"), &self.secret)) {
+    /// Check a connection's first message. Returns the manifest to answer it
+    /// with, which the caller frees.
+    pub fn greet(self: *BridgeServer, msg: ws_frame.Message) ![]u8 {
+        if (msg.opcode != .text or !std.mem.eql(u8, std.mem.trim(u8, msg.data, " \r\n\t"), &self.secret)) {
             log_mod.logger.warn("Bridge client presented invalid token", .{});
-            ws.sendClose() catch {};
-            return;
+            return error.InvalidToken;
         }
-
         log_mod.logger.info("Bridge client authenticated successfully", .{});
+        self.blobs.sweepExpired();
+        return self.buildManifest();
+    }
 
-        const manifest = try self.buildManifest();
+    pub fn handleWebSocketConnection(self: *BridgeServer, ws: *WebSocket) !void {
+        const auth_msg = (try ws.receiveMessage()) orelse return;
+        defer self.allocator.free(auth_msg.data);
+        const manifest = self.greet(auth_msg) catch |err| {
+            ws.sendClose();
+            return if (err == error.InvalidToken) {} else err;
+        };
         defer self.allocator.free(manifest);
         try ws.send(.text, manifest);
 
@@ -419,12 +426,9 @@ pub const BridgeServer = struct {
             self.removePeer(.{ .socket = ws });
         }
 
-        // Sweep expired blobs on each new connection
-        self.blobs.sweepExpired();
-
         while (true) {
             self.flushQueuedMessages();
-            const msg_opt = ws.receiveMessageTimeout(self.allocator, 50) catch |err| {
+            const msg_opt = ws.receiveMessageTimeout(50) catch |err| {
                 if (err == error.Timeout) continue;
                 break;
             };

@@ -286,6 +286,9 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
+    // Tests only analyse what they reach; building the program too catches
+    // compile errors in the rest (the daemon loop, the CLI).
+    test_step.dependOn(&exe_debug.step);
 
     // Runtime unit tests
     const runtime_test_mod = b.createModule(.{

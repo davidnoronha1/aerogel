@@ -525,6 +525,7 @@ test {
     _ = @import("net/socket.zig");
     _ = @import("net/raw_http.zig");
     _ = @import("net/websocket.zig");
+    _ = @import("net/ws_frame.zig");
     _ = @import("protocol/cdp.zig");
     _ = @import("protocol/bidi.zig");
     _ = @import("protocol/pwa.zig");
