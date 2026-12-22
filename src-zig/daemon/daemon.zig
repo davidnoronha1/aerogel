@@ -26,6 +26,7 @@ const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const launch_args = @import("launch_args.zig");
 const BuiltinFs = builtin_fs_mod.BuiltinFs;
 const js_api = @import("../browser/js_api.zig");
+const wrapper_mod = @import("../browser/wrapper.zig");
 const files_mod = @import("../files/grants.zig");
 const FileGrants = files_mod.FileGrants;
 const log_mod = @import("../util/log.zig");
@@ -51,12 +52,16 @@ pub const Options = struct {
     idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS,
     profile_dir: ?[]const u8 = null,
     browser_path: ?[]const u8 = null,
+    /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
+    /// (empty string disables an env-configured wrapper).
+    browser_wrapper: ?[]const u8 = null,
 };
 
 const TargetEntry = struct {
     target_id: []u8,
     session_id: []u8,
     instance_key: ?[]u8 = null,
+    window_identity: ?[]u8 = null,
     /// Owner scope for launcher-granted file capabilities of this window.
     /// `0` when the window was opened without file arguments.
     grant_scope: u64 = 0,
@@ -132,6 +137,7 @@ const DaemonApp = struct {
             self.allocator.free(t.target_id);
             self.allocator.free(t.session_id);
             if (t.instance_key) |k| self.allocator.free(k);
+            if (t.window_identity) |w| self.allocator.free(w);
         }
         self.targets.deinit(self.allocator);
 
@@ -155,9 +161,11 @@ const DaemonApp = struct {
 const LaunchStage = enum {
     pwa_launch_try,
     pwa_install,
+    pwa_set_display_mode,
     pwa_launch_retry,
     create_target,
     attach_target,
+    pwa_auto_attach,
     add_script,
     navigate,
 };
@@ -173,11 +181,19 @@ const PendingLaunch = struct {
     instance_key: ?[]u8 = null,
     target_id: ?[]u8 = null,
     session_id: ?[]u8 = null,
+    /// Parent session attached to the `"tab"` target returned by `PWA.launch`.
+    /// Kept open while the auto-attached `"page"` child session is alive so
+    /// Chromium does not detach the child.
+    tab_session_id: ?[]u8 = null,
     /// File-grant scope allocated for this window (0 = no file arguments).
     /// Ownership transfers to the TargetEntry in `finishPendingLaunch()`; any
     /// other exit revokes the scope.
     grant_scope: u64 = 0,
     used_pwa: bool = false,
+    standalone_display_mode: bool = true,
+    /// Tracks whether the `Target.setAutoAttach` command reply has arrived
+    /// (the `"page"` `Target.attachedToTarget` event may arrive before or after).
+    auto_attach_replied: bool = false,
     stage: LaunchStage,
     pending_cdp_id: u32 = 0,
     deadline_ms: i64,
@@ -199,6 +215,7 @@ const PendingLaunch = struct {
         if (self.instance_key) |k| self.allocator.free(k);
         if (self.target_id) |t| self.allocator.free(t);
         if (self.session_id) |s| self.allocator.free(s);
+        if (self.tab_session_id) |s| self.allocator.free(s);
         self.allocator.destroy(self);
     }
 };
@@ -291,6 +308,7 @@ pub const Daemon = struct {
     options: Options,
     paths: socket_util.RuntimePaths,
     profile_dir: []u8,
+    browser_wrapper_argv: ?[][]const u8 = null,
 
     http_server: *HTTPServer,
     http_port: u16,
@@ -334,6 +352,9 @@ pub const Daemon = struct {
         };
         errdefer allocator.free(profile_dir);
 
+        const browser_wrapper_argv = try wrapper_mod.parseAndResolve(allocator, io, process_init.environ_map, options.browser_wrapper);
+        errdefer if (browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
+
         const control_fd = try socket_util.listenControl(allocator, paths.socket);
         errdefer {
             platform.handle.close(control_fd);
@@ -375,6 +396,7 @@ pub const Daemon = struct {
             .options = options,
             .paths = paths,
             .profile_dir = profile_dir,
+            .browser_wrapper_argv = browser_wrapper_argv,
             .http_server = http_server,
             .http_port = http_server.port,
             .http_listen_fd = http_listen_fd,
@@ -395,6 +417,7 @@ pub const Daemon = struct {
             .on_target_detached = onTargetDetached,
             .on_browser_disconnected = onBrowserDisconnected,
             .on_response = onCdpResponse,
+            .on_target_attached = onTargetAttached,
         });
 
         self.http = try http_conn.Engine.init(allocator, io, http_server, self, onWorkerNotify);
@@ -692,6 +715,7 @@ pub const Daemon = struct {
                     self.allocator.free(t.target_id);
                     self.allocator.free(t.session_id);
                     if (t.instance_key) |k| self.allocator.free(k);
+                    if (t.window_identity) |w| self.allocator.free(w);
                     _ = app.targets.swapRemove(i);
                     break;
                 }
@@ -727,6 +751,7 @@ pub const Daemon = struct {
                 self.allocator.free(t.target_id);
                 self.allocator.free(t.session_id);
                 if (t.instance_key) |k| self.allocator.free(k);
+                if (t.window_identity) |w| self.allocator.free(w);
             }
             app.targets.clearRetainingCapacity();
             if (app.config.unloadOnClose) {
@@ -774,11 +799,69 @@ pub const Daemon = struct {
         }
     }
 
+    fn onTargetAttached(
+        ctx: *anyopaque,
+        parent_session_id: ?[]const u8,
+        child_session_id: []const u8,
+        target_id: []const u8,
+        target_type: []const u8,
+    ) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, target_type, "page")) return;
+        const parent_sid = parent_session_id orelse return;
+
+        var idx_opt: ?usize = null;
+        for (self.pending_launches.items, 0..) |pl, i| {
+            if (pl.stage != .pwa_auto_attach) continue;
+            const tab_sid = pl.tab_session_id orelse continue;
+            if (!std.mem.eql(u8, tab_sid, parent_sid)) continue;
+            if (pl.session_id != null) return;
+            idx_opt = i;
+            break;
+        }
+        const idx = idx_opt orelse return;
+        const pl = self.pending_launches.items[idx];
+
+        const owned_tid = self.allocator.dupe(u8, target_id) catch {
+            _ = self.pending_launches.swapRemove(idx);
+            self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            return;
+        };
+        const owned_sid = self.allocator.dupe(u8, child_session_id) catch {
+            self.allocator.free(owned_tid);
+            _ = self.pending_launches.swapRemove(idx);
+            self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            return;
+        };
+        if (pl.target_id) |old| self.allocator.free(old);
+        pl.target_id = owned_tid;
+        pl.session_id = owned_sid;
+
+        if (pl.auto_attach_replied) {
+            _ = self.pending_launches.swapRemove(idx);
+            self.sendPageSetupAndAddScript(pl);
+        }
+    }
+
+    fn sendPageSetupAndAddScript(self: *Daemon, pl: *PendingLaunch) void {
+        const cdp = @import("../protocol/cdp.zig");
+        _ = self.cdp.sendAsync("Page.enable", pl.session_id, null) catch {};
+        _ = self.cdp.sendAsync("Runtime.enable", pl.session_id, null) catch {};
+        pl.stage = .add_script;
+        pl.pending_cdp_id = self.cdp.sendAsyncTyped(cdp.AddScriptParams, "Page.addScriptToEvaluateOnNewDocument", pl.session_id, .{
+            .source = pl.shim_source,
+        }) catch |err| {
+            self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+            return;
+        };
+        self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+    }
+
     fn onCdpResponse(ctx: *anyopaque, id: u32, raw_json: []const u8) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx));
         var idx_opt: ?usize = null;
         for (self.pending_launches.items, 0..) |pl, i| {
-            if (pl.pending_cdp_id == id) {
+            if (pl.pending_cdp_id != 0 and pl.pending_cdp_id == id) {
                 idx_opt = i;
                 break;
             }
@@ -792,6 +875,7 @@ pub const Daemon = struct {
         const CreateParams = struct { url: []const u8, newWindow: bool = true };
         pl.stage = .create_target;
         pl.used_pwa = false;
+        pl.standalone_display_mode = false;
         pl.pending_cdp_id = try self.cdp.sendAsyncTyped(CreateParams, "Target.createTarget", null, .{
             .url = "about:blank",
             .newWindow = true,
@@ -885,15 +969,12 @@ pub const Daemon = struct {
                         return;
                     };
                     defer self.allocator.free(manifest_id);
-                    _ = self.cdp.sendAsyncTyped(pwa.ChangeAppUserSettingsParams, "PWA.changeAppUserSettings", null, .{
+                    pl.stage = .pwa_set_display_mode;
+                    pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.ChangeAppUserSettingsParams, "PWA.changeAppUserSettings", null, .{
                         .manifestId = manifest_id,
                         .displayMode = .standalone,
-                    }) catch {};
-                    pl.stage = .pwa_launch_retry;
-                    pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
-                        .manifestId = manifest_id,
-                        .url = pl.app_url,
                     }) catch {
+                        pl.standalone_display_mode = false;
                         self.sendCreateTarget(pl) catch |err| {
                             self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
                             return;
@@ -906,6 +987,30 @@ pub const Daemon = struct {
                 }
                 self.sendCreateTarget(pl) catch |err| {
                     self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+                    return;
+                };
+                self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            },
+            .pwa_set_display_mode => {
+                pl.standalone_display_mode = !has_err;
+                if (has_err) {
+                    log_mod.logger.warn("[daemon:{s}] PWA.changeAppUserSettings(standalone) failed; window identity will not be reported", .{pl.app_slug});
+                }
+                const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch {
+                    self.failPendingLaunch(pl, "oom", "OutOfMemory");
+                    return;
+                };
+                defer self.allocator.free(manifest_id);
+                pl.stage = .pwa_launch_retry;
+                pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
+                    .manifestId = manifest_id,
+                    .url = pl.app_url,
+                }) catch {
+                    self.sendCreateTarget(pl) catch |err| {
+                        self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+                        return;
+                    };
+                    self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
                     return;
                 };
                 self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
@@ -961,19 +1066,53 @@ pub const Daemon = struct {
                     self.failPendingLaunch(pl, "window_open_failed", "SessionNotFound");
                     return;
                 }
+                if (pl.used_pwa) {
+                    // PWA.launch returns a "tab" target, whose session has no Page domain.
+                    // Discard the tab target id and auto-attach its "page" child instead.
+                    if (pl.target_id) |tab_tid| {
+                        self.allocator.free(tab_tid);
+                        pl.target_id = null;
+                    }
+                    pl.tab_session_id = self.allocator.dupe(u8, sid_raw) catch {
+                        self.failPendingLaunch(pl, "oom", "OutOfMemory");
+                        return;
+                    };
+                    pl.auto_attach_replied = false;
+                    pl.stage = .pwa_auto_attach;
+                    const SetAutoAttachParams = struct {
+                        autoAttach: bool = true,
+                        waitForDebuggerOnStart: bool = false,
+                        flatten: bool = true,
+                    };
+                    pl.pending_cdp_id = self.cdp.sendAsyncTyped(
+                        SetAutoAttachParams,
+                        "Target.setAutoAttach",
+                        pl.tab_session_id,
+                        .{},
+                    ) catch |err| {
+                        self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+                        return;
+                    };
+                    self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+                    return;
+                }
                 pl.session_id = self.allocator.dupe(u8, sid_raw) catch {
                     self.failPendingLaunch(pl, "oom", "OutOfMemory");
                     return;
                 };
-                _ = self.cdp.sendAsync("Page.enable", pl.session_id, null) catch {};
-                _ = self.cdp.sendAsync("Runtime.enable", pl.session_id, null) catch {};
-                pl.stage = .add_script;
-                pl.pending_cdp_id = self.cdp.sendAsyncTyped(cdp.AddScriptParams, "Page.addScriptToEvaluateOnNewDocument", pl.session_id, .{
-                    .source = pl.shim_source,
-                }) catch |err| {
-                    self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+                self.sendPageSetupAndAddScript(pl);
+            },
+            .pwa_auto_attach => {
+                if (has_err) {
+                    self.failPendingLaunch(pl, "window_open_failed", parsed.value.@"error".?.message orelse "AutoAttachFailed");
                     return;
-                };
+                }
+                pl.auto_attach_replied = true;
+                pl.pending_cdp_id = 0;
+                if (pl.session_id != null and pl.target_id != null) {
+                    self.sendPageSetupAndAddScript(pl);
+                    return;
+                }
                 self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
             },
             .add_script => {
@@ -1008,6 +1147,16 @@ pub const Daemon = struct {
         }
     }
 
+    fn computeWindowIdentity(self: *Daemon, pl: *const PendingLaunch) ?[]u8 {
+        if (!pl.used_pwa or !pl.standalone_display_mode) return null;
+        const pwa = @import("../protocol/pwa.zig");
+        const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch return null;
+        defer self.allocator.free(manifest_id);
+        const app_id = pwa.appIdFromManifestId(manifest_id);
+        if (!pwa.isAppInstalled(self.io, self.profile_dir, &app_id)) return null;
+        return pwa.formatWindowIdentity(self.allocator, &app_id) catch null;
+    }
+
     fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         var grants_transferred = false;
         defer {
@@ -1040,6 +1189,11 @@ pub const Daemon = struct {
             (self.allocator.dupe(u8, k) catch null)
         else
             null;
+        const owned_win_id: ?[]u8 = self.computeWindowIdentity(pl);
+        var win_id_transferred = false;
+        defer if (!win_id_transferred) {
+            if (owned_win_id) |w| self.allocator.free(w);
+        };
         const map_tid = self.allocator.dupe(u8, tid) catch {
             self.allocator.free(owned_tid);
             self.allocator.free(owned_sid);
@@ -1060,6 +1214,7 @@ pub const Daemon = struct {
             .target_id = owned_tid,
             .session_id = owned_sid,
             .instance_key = owned_ik,
+            .window_identity = owned_win_id,
             .grant_scope = pl.grant_scope,
         }) catch {
             self.allocator.free(map_tid);
@@ -1070,12 +1225,13 @@ pub const Daemon = struct {
             if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
             return;
         };
+        win_id_transferred = true;
         grants_transferred = true;
         self.target_to_slug.put(map_tid, map_slug) catch {};
         self.idle_timer.onWindowOpened();
 
-        log_mod.logger.info("[daemon:{s}] Opened window targetId={s} pwa={} origin={s}", .{
-            app.slug, tid, pl.used_pwa, app.origin,
+        log_mod.logger.info("[daemon:{s}] Opened window targetId={s} pwa={} origin={s} windowIdentity={s}", .{
+            app.slug, tid, pl.used_pwa, app.origin, owned_win_id orelse "(none)",
         });
 
         if (platform.handle.isValid(pl.client_fd)) {
@@ -1085,6 +1241,7 @@ pub const Daemon = struct {
                 .url = pl.app_url,
                 .targetId = tid,
                 .reused = false,
+                .windowIdentity = owned_win_id,
             });
         }
     }
@@ -1144,6 +1301,7 @@ pub const Daemon = struct {
             .launch => {
                 owns_fd = !self.handleLaunch(fd, parsed.value());
             },
+            .close => self.handleClose(fd, parsed.value()),
         }
     }
 
@@ -1170,7 +1328,27 @@ pub const Daemon = struct {
             .windows = self.idle_timer.active_windows,
             .idleExitMs = self.options.idle_timeout_ms,
             .uptimeMs = @max(0, now - self.started_at_ms),
+            .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
         });
+    }
+
+    fn handleClose(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) void {
+        const tid = req.targetId orelse {
+            self.writeError(fd, "bad_request", "MissingTargetId");
+            return;
+        };
+        if (!self.target_to_slug.contains(tid)) {
+            self.writeError(fd, "not_found", "Unknown targetId");
+            return;
+        }
+        const cdp = @import("../protocol/cdp.zig");
+        _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
+            .targetId = tid,
+        }) catch |err| {
+            self.writeError(fd, "close_failed", @errorName(err));
+            return;
+        };
+        self.writeJson(fd, protocol.OkResponse{});
     }
 
     fn handleList(self: *Daemon, fd: platform.Handle) void {
@@ -1196,13 +1374,21 @@ pub const Daemon = struct {
                 .targets = tids,
             }) catch continue;
         }
-        self.writeJson(fd, protocol.ListResponse{ .apps = summaries.items });
+        self.writeJson(fd, protocol.ListResponse{
+            .apps = summaries.items,
+            .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
+        });
     }
 
     fn ensureBrowserAlive(self: *Daemon) !void {
         if (self.cdp.isAlive()) return;
         log_mod.logger.info("[daemon] Starting (or restarting) shared Chromium instance", .{});
-        try self.cdp.start(self.environ_map, self.profile_dir, self.options.browser_path);
+        try self.cdp.start(
+            self.environ_map,
+            self.profile_dir,
+            self.options.browser_path,
+            if (self.browser_wrapper_argv) |w| w else null,
+        );
     }
 
     fn resolveConfigPathFromRequest(self: *Daemon, req: *const protocol.Request, a: std.mem.Allocator) ![]const u8 {
@@ -1515,6 +1701,7 @@ pub const Daemon = struct {
                 .url = app_url,
                 .targetId = tid_copy,
                 .reused = true,
+                .windowIdentity = if (reuse_idx) |idx| app.targets.items[idx].window_identity else null,
             });
             return false;
         }
@@ -1656,6 +1843,7 @@ pub const Daemon = struct {
 
         self.http_server.deinit();
         self.wake.deinit();
+        if (self.browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
         allocator.free(self.profile_dir);
         self.paths.deinit(allocator);
         allocator.destroy(self);

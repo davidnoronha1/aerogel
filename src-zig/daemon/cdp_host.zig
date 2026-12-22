@@ -14,6 +14,7 @@ const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const pwa = @import("../protocol/pwa.zig");
 const cdp = @import("../protocol/cdp.zig");
+const wrapper_mod = @import("../browser/wrapper.zig");
 
 pub const OpenWindowResult = struct {
     target_id: []u8,
@@ -27,12 +28,20 @@ pub const EventHandler = struct {
     on_target_detached: *const fn (ctx: *anyopaque, session_id: []const u8, target_id: ?[]const u8) void,
     on_browser_disconnected: *const fn (ctx: *anyopaque) void,
     on_response: ?*const fn (ctx: *anyopaque, id: u32, raw_json: []const u8) void = null,
+    on_target_attached: ?*const fn (
+        ctx: *anyopaque,
+        parent_session_id: ?[]const u8,
+        child_session_id: []const u8,
+        target_id: []const u8,
+        target_type: []const u8,
+    ) void = null,
 };
 
 const RawEnvelope = struct {
     id: ?u32 = null,
     method: ?[]const u8 = null,
     params: ?std.json.Value = null,
+    sessionId: ?[]const u8 = null,
 };
 
 pub const CdpHost = struct {
@@ -72,6 +81,7 @@ pub const CdpHost = struct {
         environ: *const std.process.Environ.Map,
         profile_dir: []const u8,
         browser_path_override: ?[]const u8,
+        browser_wrapper: ?[]const []const u8,
     ) !void {
         self.cleanupDead();
         try std.Io.Dir.cwd().createDirPath(self.io, profile_dir);
@@ -102,8 +112,18 @@ pub const CdpHost = struct {
             "--no-startup-window",
         };
 
-        log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
-        const spawned = try platform.spawnBrowserWithPipes(a, &argv);
+        const spawn_argv = try wrapper_mod.prependArgv(a, browser_wrapper, &argv);
+        if (browser_wrapper) |w| {
+            if (w.len > 0) {
+                const wrap_str = try wrapper_mod.formatArgv(a, w);
+                log_mod.logger.info("Daemon spawning Chromium via wrapper {s}: {s} --user-data-dir={s}", .{ wrap_str, browser_path, profile_dir });
+            } else {
+                log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
+            }
+        } else {
+            log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
+        }
+        const spawned = try platform.spawnBrowserWithPipes(a, spawn_argv);
 
         self.pid = spawned.pid;
         self.read_fd = spawned.read_fd;
@@ -233,6 +253,16 @@ pub const CdpHost = struct {
             const tid: ?[]const u8 = if (params.object.get("targetId")) |v| (if (v == .string) v.string else null) else null;
             if (sid.len > 0) {
                 self.events.on_target_detached(self.events.ctx, sid, tid);
+            }
+        } else if (std.mem.eql(u8, method, "Target.attachedToTarget")) {
+            if (self.events.on_target_attached) |cb| {
+                const child_sid = if (params.object.get("sessionId")) |v| (if (v == .string) v.string else "") else "";
+                const info = if (params.object.get("targetInfo")) |v| (if (v == .object) v.object else null) else null;
+                const tid = if (info) |ti| (if (ti.get("targetId")) |v| (if (v == .string) v.string else "") else "") else "";
+                const ttype = if (info) |ti| (if (ti.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
+                if (child_sid.len > 0 and tid.len > 0) {
+                    cb(self.events.ctx, parsed.value.sessionId, child_sid, tid, ttype);
+                }
             }
         }
         return null;

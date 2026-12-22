@@ -628,3 +628,16 @@ test "config: every app shares one browser profile" {
     try std.testing.expectEqualStrings("/data/aerogel/browser", dir_a);
     try std.testing.expectEqualStrings(dir_a, dir_b);
 }
+
+test "config: browserWrapper field in app config is ignored" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"appId":"untrusted","port":0,"browserWrapper":"/bin/sh -c evil"}
+    ;
+    var cfg = try Config.fromSlice(alloc, null, raw, null, null);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("untrusted", cfg.appId.?);
+    try std.testing.expect(!@hasField(Disk, "browserWrapper"));
+    try std.testing.expect(!@hasField(Config, "browserWrapper"));
+    try std.testing.expect(!@hasField(Config, "browser_wrapper"));
+}

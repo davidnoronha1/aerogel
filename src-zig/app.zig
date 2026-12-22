@@ -10,6 +10,7 @@ const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("server/http_server.zig");
 const HTTPServer = server_mod.HTTPServer;
 const launch_mod = @import("browser/launch.zig");
+const wrapper_mod = @import("browser/wrapper.zig");
 const package_mod = @import("package.zig");
 const PackageReader = package_mod.PackageReader;
 const installer_mod = @import("installer.zig");
@@ -34,6 +35,9 @@ pub const Options = struct {
     variant: ?[]const u8 = null,
     working_dir: ?[]const u8 = null,
     browser_prefix: ?[]const u8 = null,
+    /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
+    /// (empty string disables an env-configured wrapper).
+    browser_wrapper: ?[]const u8 = null,
     auto_run_override: ?[]const u8 = null,
     /// Detect a self-extracting package appended to this executable.
     allow_embedded_package: bool = true,
@@ -51,6 +55,7 @@ pub const App = struct {
     working_dir: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     browser_prefix: ?[]const u8 = null,
+    browser_wrapper: ?[]const u8 = null,
     owned_auto_run: ?[]const u8 = null,
     browser_data_dir: ?[]const u8 = null,
 
@@ -87,6 +92,9 @@ pub const App = struct {
         }
         if (options.browser_prefix) |bp| {
             self.browser_prefix = try allocator.dupe(u8, bp);
+        }
+        if (options.browser_wrapper) |bw| {
+            self.browser_wrapper = try allocator.dupe(u8, bw);
         }
 
         var scratch_arena = std.heap.ArenaAllocator.init(allocator);
@@ -417,6 +425,9 @@ pub const App = struct {
         }
 
         if (self.config.launchBrowser) {
+            const wrapper_argv = try wrapper_mod.parseAndResolve(self.allocator, self.io, self.environ_map, self.browser_wrapper);
+            defer if (wrapper_argv) |w| wrapper_mod.freeArgv(self.allocator, w);
+
             const engine_pref: platform.BrowserEngine = blk: {
                 if (std.mem.eql(u8, self.config.browser, "firefox")) break :blk .firefox;
                 if (std.mem.eql(u8, self.config.browser, "chrome")) break :blk .chrome;
@@ -440,6 +451,7 @@ pub const App = struct {
                     .user_data_dir = self.browser_data_dir orelse "/tmp/aerogel-browser",
                     .engine_pref = engine_pref,
                     .browser_prefix = self.browser_prefix,
+                    .browser_wrapper = if (wrapper_argv) |w| w else null,
                     .bridge_url = bridge_url,
                     .bridge_origin = bridge_origin,
                     .bridge_token = bridge_token_str,
@@ -561,6 +573,10 @@ pub const App = struct {
         if (self.browser_prefix) |bp| {
             self.allocator.free(bp);
             self.browser_prefix = null;
+        }
+        if (self.browser_wrapper) |bw| {
+            self.allocator.free(bw);
+            self.browser_wrapper = null;
         }
         self.allocator.destroy(self);
     }

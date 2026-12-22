@@ -19,6 +19,7 @@ pub const Command = enum {
     ping,
     list,
     launch,
+    close,
     shutdown,
 };
 
@@ -48,6 +49,7 @@ pub const Request = struct {
     cwd: ?[]const u8 = null,
     env: ?std.json.ArrayHashMap([]const u8) = null,
     instanceKey: ?[]const u8 = null,
+    targetId: ?[]const u8 = null,
     /// Explicitly requested files the launcher resolved and verified. Optional;
     /// omitted when empty (and when older clients send no explicit grants).
     /// Bare `argv` entries are never promoted to grants by the client.
@@ -74,6 +76,7 @@ pub const ParseError = error{
     UnsupportedVersion,
     UnknownCommand,
     MissingLaunchTarget,
+    MissingTargetId,
     OutOfMemory,
 };
 
@@ -103,6 +106,11 @@ pub fn parseRequest(allocator: std.mem.Allocator, raw_line: []const u8) ParseErr
         if (!has_cfg and !has_dir) {
             return error.MissingLaunchTarget;
         }
+    } else if (cmd == .close) {
+        const has_tid = if (parsed.value.targetId) |t| t.len > 0 else false;
+        if (!has_tid) {
+            return error.MissingTargetId;
+        }
     }
 
     return .{
@@ -131,12 +139,14 @@ pub const PingResponse = struct {
     windows: usize,
     idleExitMs: u64,
     uptimeMs: i64,
+    browserWrapper: ?[]const []const u8 = null,
 };
 
 pub const ListResponse = struct {
     v: u32 = PROTOCOL_VERSION,
     ok: bool = true,
     apps: []const AppSummary,
+    browserWrapper: ?[]const []const u8 = null,
 };
 
 pub const LaunchResponse = struct {
@@ -147,6 +157,7 @@ pub const LaunchResponse = struct {
     url: []const u8,
     targetId: []const u8,
     reused: bool = false,
+    windowIdentity: ?[]const u8 = null,
 };
 
 pub const OkResponse = struct {
@@ -179,6 +190,8 @@ pub const ClientResponse = struct {
     url: ?[]const u8 = null,
     targetId: ?[]const u8 = null,
     reused: ?bool = null,
+    browserWrapper: ?[]const []const u8 = null,
+    windowIdentity: ?[]const u8 = null,
 };
 
 /// Encode any response or request struct as a single newline-terminated JSON line.
@@ -365,6 +378,14 @@ test "protocol: rejects bad version, unknown command, missing launch target, emp
     try std.testing.expectError(error.UnknownCommand, parseRequest(alloc, "{\"v\":1,\"cmd\":\"bogus\"}"));
     try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"v\":1,\"cmd\":\"launch\"}"));
     try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"v\":1,\"cmd\":\"launch\",\"configPath\":\"\"}"));
+    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\"}"));
+    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"\"}"));
+    {
+        var r = try parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"PAGE-1\"}");
+        defer r.deinit();
+        try std.testing.expectEqual(Command.close, r.command);
+        try std.testing.expectEqualStrings("PAGE-1", r.value().targetId.?);
+    }
 }
 
 test "protocol: encodeLine formats error and ping responses" {
@@ -400,4 +421,101 @@ test "protocol: collectEnvSubset filters non-allowlisted vars" {
     try std.testing.expect(saw_lang);
     try std.testing.expect(saw_custom);
     try std.testing.expect(!saw_secret);
+}
+
+test "protocol: browserWrapper and windowIdentity are optional and backward compatible" {
+    const alloc = std.testing.allocator;
+
+    // Without optional fields -> omitted on wire
+    {
+        const ping_line = try encodeLine(alloc, PingResponse{
+            .pid = 42,
+            .port = 21000,
+            .browserAlive = false,
+            .apps = 0,
+            .windows = 0,
+            .idleExitMs = 300000,
+            .uptimeMs = 10,
+        });
+        defer alloc.free(ping_line);
+        try std.testing.expect(std.mem.indexOf(u8, ping_line, "browserWrapper") == null);
+
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, ping_line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);
+    }
+
+    // With browserWrapper -> round-trips cleanly
+    {
+        const wrap = [_][]const u8{ "/usr/bin/wrap", "--flag" };
+        const ping_line = try encodeLine(alloc, PingResponse{
+            .pid = 42,
+            .port = 21000,
+            .browserAlive = true,
+            .apps = 1,
+            .windows = 1,
+            .idleExitMs = 300000,
+            .uptimeMs = 10,
+            .browserWrapper = &wrap,
+        });
+        defer alloc.free(ping_line);
+
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, ping_line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const got = parsed.value.browserWrapper.?;
+        try std.testing.expectEqual(@as(usize, 2), got.len);
+        try std.testing.expectEqualStrings("/usr/bin/wrap", got[0]);
+        try std.testing.expectEqualStrings("--flag", got[1]);
+    }
+
+    // ListResponse with browserWrapper
+    {
+        const wrap = [_][]const u8{"/bin/wrap"};
+        const list_line = try encodeLine(alloc, ListResponse{
+            .apps = &.{},
+            .browserWrapper = &wrap,
+        });
+        defer alloc.free(list_line);
+
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, list_line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.browserWrapper.?.len);
+        try std.testing.expectEqualStrings("/bin/wrap", parsed.value.browserWrapper.?[0]);
+    }
+
+    // LaunchResponse with and without windowIdentity
+    {
+        const plain = try encodeLine(alloc, LaunchResponse{
+            .appId = "demo",
+            .origin = "http://demo.localhost:21000",
+            .url = "http://demo.localhost:21000/",
+            .targetId = "T1",
+            .reused = false,
+        });
+        defer alloc.free(plain);
+        try std.testing.expect(std.mem.indexOf(u8, plain, "windowIdentity") == null);
+
+        const pwa_line = try encodeLine(alloc, LaunchResponse{
+            .appId = "demo",
+            .origin = "http://demo.localhost:21000",
+            .url = "http://demo.localhost:21000/",
+            .targetId = "T2",
+            .reused = false,
+            .windowIdentity = "chrome-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default",
+        });
+        defer alloc.free(pwa_line);
+
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, pwa_line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("chrome-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default", parsed.value.windowIdentity.?);
+    }
+
+    // Older daemon reply without new fields parses cleanly
+    {
+        const old_reply = "{\"v\":1,\"ok\":true,\"appId\":\"old\",\"origin\":\"http://old.localhost:21000\",\"url\":\"http://old.localhost:21000/\",\"targetId\":\"T0\",\"reused\":false}\n";
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, old_reply, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), parsed.value.windowIdentity);
+        try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);
+    }
 }

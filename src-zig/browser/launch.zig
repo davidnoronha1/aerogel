@@ -7,12 +7,16 @@ const bidi = @import("../protocol/bidi.zig");
 const pwa = @import("../protocol/pwa.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
+const wrapper_mod = @import("wrapper.zig");
 
 pub const LaunchOptions = struct {
     url: []const u8,
     user_data_dir: []const u8,
     engine_pref: platform.BrowserEngine = .auto,
     browser_prefix: ?[]const u8 = null,
+    /// Optional wrapper argv prepended before the browser executable:
+    /// `<wrapper argv...> <browser path> <browser args...>`.
+    browser_wrapper: ?[]const []const u8 = null,
     browser_path: ?[]const u8 = null,
     bridge_url: ?[]const u8 = null,
     bridge_origin: ?[]const u8 = null,
@@ -60,6 +64,13 @@ pub fn launchWithDebugging(
     const debug_port = socket_mod.findFreePort(io);
 
     var argv = std.array_list.Managed([]const u8).init(arena_alloc);
+    if (options.browser_wrapper) |wrap| {
+        if (wrap.len > 0) {
+            const resolved_wrap = try wrapper_mod.resolveExecutable(arena_alloc, io, environ, wrap[0]);
+            try argv.append(resolved_wrap);
+            for (wrap[1..]) |wa| try argv.append(wa);
+        }
+    }
     try argv.append(resolved_path);
 
     const port_str = try std.fmt.allocPrint(arena_alloc, "{d}", .{debug_port});

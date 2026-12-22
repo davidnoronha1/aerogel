@@ -22,6 +22,7 @@ const socket_util = @import("socket_util.zig");
 const app_mod = @import("../app.zig");
 const files_mod = @import("../files/grants.zig");
 const launch_args = @import("launch_args.zig");
+const wrapper_mod = @import("../browser/wrapper.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 
@@ -66,6 +67,10 @@ pub const LaunchOptions = struct {
     daemon_binary: ?[]const u8 = null,
     /// Optional idle timeout (ms) passed when autostarting the daemon.
     daemon_idle_timeout_ms: ?u64 = null,
+    /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
+    /// (empty string disables an env-configured wrapper). Passed when starting
+    /// the daemon, or checked against a running daemon.
+    browser_wrapper: ?[]const u8 = null,
     /// Force standalone mode even if the daemon is running.
     no_daemon: bool = false,
     /// Wait budget (ms) for an autostarted daemon to accept `ping`.
@@ -81,6 +86,9 @@ pub const LaunchResult = struct {
     url: []u8,
     target_id: []u8,
     reused: bool,
+    /// Window-system identity Chromium uses for this window when known (for
+    /// installed standalone PWA windows: `chrome-<id>-Default`; null otherwise).
+    window_identity: ?[]u8 = null,
     /// Explicit file requests resolved by the launcher, including any
     /// `read_write` -> `read` downgrade when the launcher lacked write access.
     files: []LaunchFileResult = &.{},
@@ -90,6 +98,10 @@ pub const LaunchResult = struct {
         allocator.free(self.origin);
         allocator.free(self.url);
         allocator.free(self.target_id);
+        if (self.window_identity) |wi| {
+            allocator.free(wi);
+            self.window_identity = null;
+        }
         for (self.files) |f| allocator.free(f.path);
         if (self.files.len > 0) allocator.free(self.files);
         self.files = &.{};
@@ -226,6 +238,24 @@ pub fn list(
     return sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"list\"}\n");
 }
 
+pub fn close(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+    target_id: []const u8,
+) !std.json.Parsed(protocol.ClientResponse) {
+    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
+    defer paths.deinit(allocator);
+    const Req = struct {
+        v: u32 = protocol.PROTOCOL_VERSION,
+        cmd: []const u8 = "close",
+        targetId: []const u8,
+    };
+    const line = try protocol.encodeLine(allocator, Req{ .targetId = target_id });
+    defer allocator.free(line);
+    return sendRawRequest(allocator, paths.socket, line);
+}
+
 pub fn shutdown(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
@@ -253,12 +283,37 @@ fn resolveExecutablePath(a: std.mem.Allocator, io: std.Io, environ: *const std.p
     return null;
 }
 
+/// Verify that a running daemon's active browser wrapper matches what this
+/// launcher requested. If the launcher did not specify a wrapper (neither
+/// flag nor `AEROGEL_BROWSER_WRAPPER`), any running daemon is accepted.
+pub fn checkDaemonWrapper(
+    allocator: std.mem.Allocator,
+    requested_explicit: bool,
+    requested_argv: ?[]const []const u8,
+    active_argv: ?[]const []const u8,
+) !void {
+    if (!requested_explicit and requested_argv == null) return;
+    if (wrapper_mod.argvEqual(requested_argv, active_argv)) return;
+
+    const active_str: ?[]u8 = wrapper_mod.formatArgv(allocator, active_argv) catch null;
+    defer if (active_str) |s| allocator.free(s);
+    const req_str: ?[]u8 = wrapper_mod.formatArgv(allocator, requested_argv) catch null;
+    defer if (req_str) |s| allocator.free(s);
+    log_mod.logger.err(
+        "Running aerogel daemon uses a different browser wrapper (active: {s}, requested: {s}); stop the daemon or use a matching wrapper",
+        .{ active_str orelse "(unknown)", req_str orelse "(unknown)" },
+    );
+    return error.DaemonBrowserWrapperMismatch;
+}
+
 fn spawnDaemonDetached(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
+    requested_explicit: bool,
+    requested_raw_wrapper: ?[]const u8,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -298,6 +353,9 @@ fn spawnDaemonDetached(
         try argv.append(a, "--idle-timeout");
         try argv.append(a, try std.fmt.allocPrint(a, "{d}", .{ms}));
     }
+    if (requested_explicit or requested_raw_wrapper != null) {
+        try argv.append(a, try std.fmt.allocPrint(a, "--browser-wrapper={s}", .{requested_raw_wrapper orelse ""}));
+    }
 
     const resolved_bin = resolveExecutablePath(a, io, environ, daemon_bin) orelse
         (if (std.mem.eql(u8, daemon_bin, "aerogel-prod"))
@@ -316,10 +374,15 @@ fn ensureDaemonRunning(
     environ: *const std.process.Environ.Map,
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
+    requested_explicit: bool,
+    requested_raw_wrapper: ?[]const u8,
+    requested_wrapper_argv: ?[]const []const u8,
 ) !void {
     // Fast path: daemon already accepting pings.
     if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-        resp.deinit();
+        var r = resp;
+        defer r.deinit();
+        try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
         return;
     } else |_| {}
 
@@ -329,16 +392,20 @@ fn ensureDaemonRunning(
 
     // Re-check under lock in case another launcher spawned the daemon while we waited.
     if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-        resp.deinit();
+        var r = resp;
+        defer r.deinit();
+        try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
         return;
     } else |_| {}
 
-    try spawnDaemonDetached(allocator, io, environ, paths, options);
+    try spawnDaemonDetached(allocator, io, environ, paths, options, requested_explicit, requested_raw_wrapper);
 
     const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(options.wait_timeout_ms));
     while (time_mod.milliTimestamp() < deadline) {
         if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-            resp.deinit();
+            var r = resp;
+            defer r.deinit();
+            try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
             return;
         } else |_| {}
         time_mod.sleepMs(15);
@@ -388,6 +455,7 @@ fn runStandaloneFallback(init: std.process.Init, options: LaunchOptions) !Launch
         .config_path = options.config_path,
         .variant = options.variant,
         .working_dir = options.app_dir,
+        .browser_wrapper = options.browser_wrapper,
     });
     defer app.deinit();
     if (options.files.len > 0) try attachStandaloneFiles(args_arena.allocator(), init, app, options);
@@ -466,10 +534,28 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         return runStandaloneFallback(init, options);
     }
 
+    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map);
+    const wrapper_explicit = options.browser_wrapper != null;
+    const requested_wrapper = if (raw_wrapper != null)
+        try wrapper_mod.parseAndResolve(allocator, io, init.environ_map, options.browser_wrapper)
+    else
+        null;
+    defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
+
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
 
-    ensureDaemonRunning(allocator, io, init.environ_map, &paths, options) catch |err| {
+    ensureDaemonRunning(
+        allocator,
+        io,
+        init.environ_map,
+        &paths,
+        options,
+        wrapper_explicit,
+        raw_wrapper,
+        if (requested_wrapper) |w| w else null,
+    ) catch |err| {
+        if (err == error.DaemonBrowserWrapperMismatch) return err;
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Aerogel daemon unavailable ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
@@ -543,6 +629,12 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         if (file_results.len > 0) allocator.free(file_results);
     }
 
+    const window_identity: ?[]u8 = if (resp.value.windowIdentity) |wi|
+        try allocator.dupe(u8, wi)
+    else
+        null;
+    errdefer if (window_identity) |wi| allocator.free(wi);
+
     return .{
         .mode = .daemon,
         .app_id = try allocator.dupe(u8, resp.value.appId orelse ""),
@@ -550,6 +642,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         .url = try allocator.dupe(u8, resp.value.url orelse ""),
         .target_id = try allocator.dupe(u8, resp.value.targetId orelse ""),
         .reused = resp.value.reused orelse false,
+        .window_identity = window_identity,
         .files = file_results,
     };
 }
@@ -625,4 +718,24 @@ test "client: explicit launch files resolve, dedupe, and downgrade read_write" {
 
     const missing = [_]LaunchFileRequest{.{ .path = "missing.pdf" }};
     try std.testing.expectError(error.FileNotFound, resolveLaunchFiles(alloc, &missing, dir_abs));
+}
+
+test "client: checkDaemonWrapper allows matching or unset and rejects mismatch" {
+    const alloc = std.testing.allocator;
+    const wrap_a = [_][]const u8{ "/bin/wrap-a", "--flag" };
+    const wrap_b = [_][]const u8{ "/bin/wrap-b", "--flag" };
+
+    // Launcher did not request a wrapper -> compatible with any daemon
+    try checkDaemonWrapper(alloc, false, null, null);
+    try checkDaemonWrapper(alloc, false, null, &wrap_a);
+
+    // Matching wrappers -> ok
+    try checkDaemonWrapper(alloc, false, &wrap_a, &wrap_a);
+    try checkDaemonWrapper(alloc, true, &wrap_a, &wrap_a);
+    try checkDaemonWrapper(alloc, true, null, null);
+
+    // Mismatches -> rejected
+    try std.testing.expectError(error.DaemonBrowserWrapperMismatch, checkDaemonWrapper(alloc, false, &wrap_a, null));
+    try std.testing.expectError(error.DaemonBrowserWrapperMismatch, checkDaemonWrapper(alloc, true, &wrap_a, &wrap_b));
+    try std.testing.expectError(error.DaemonBrowserWrapperMismatch, checkDaemonWrapper(alloc, true, null, &wrap_a));
 }

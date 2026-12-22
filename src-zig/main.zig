@@ -68,6 +68,7 @@ pub fn main(init: std.process.Init) !void {
     var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
     var browser_prefix: ?[]const u8 = null;
+    var browser_wrapper: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
     var auto_run_override: ?[]const u8 = null;
@@ -96,6 +97,10 @@ pub fn main(init: std.process.Init) !void {
             if (args_iter.next()) |v| browser_prefix = v;
         } else if (std.mem.startsWith(u8, a, "--browserPrefix=")) {
             browser_prefix = a["--browserPrefix=".len..];
+        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
+            browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
+        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
+            browser_wrapper = a["--browser-wrapper=".len..];
         } else if (std.mem.eql(u8, a, "--buildPackage")) {
             if (args_iter.next()) |v| build_package = v;
         } else if (std.mem.startsWith(u8, a, "--buildPackage=")) {
@@ -209,6 +214,7 @@ pub fn main(init: std.process.Init) !void {
         .variant = variant,
         .working_dir = working_dir,
         .browser_prefix = browser_prefix,
+        .browser_wrapper = browser_wrapper,
         .auto_run_override = auto_run_override,
     }) catch |err| {
         if (err == error.MissingConfig) {
@@ -229,6 +235,7 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
 
     var opts: daemon_mod.Options = .{};
     var subcmd: ?[]const u8 = null;
+    var close_target: ?[]const u8 = null;
 
     while (args_iter.next()) |a| {
         if (std.mem.eql(u8, a, "--socket")) {
@@ -251,11 +258,21 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             opts.browser_path = args_iter.next();
         } else if (std.mem.startsWith(u8, a, "--browser=")) {
             opts.browser_path = a["--browser=".len..];
+        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
+            opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
+        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
+            opts.browser_wrapper = a["--browser-wrapper=".len..];
+        } else if (std.mem.eql(u8, a, "--target")) {
+            close_target = args_iter.next() orelse return error.MissingTargetArgument;
+        } else if (std.mem.startsWith(u8, a, "--target=")) {
+            close_target = a["--target=".len..];
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             printUsage();
             return;
-        } else if (subcmd == null and (std.mem.eql(u8, a, "ping") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "shutdown"))) {
+        } else if (subcmd == null and (std.mem.eql(u8, a, "ping") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "close") or std.mem.eql(u8, a, "shutdown"))) {
             subcmd = a;
+        } else if (subcmd != null and std.mem.eql(u8, subcmd.?, "close") and close_target == null) {
+            close_target = a;
         } else {
             log_mod.logger.warn("Unknown daemon arg: {s}", .{a});
         }
@@ -266,6 +283,8 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             try client_mod.ping(arena, init.environ_map, opts.socket_path)
         else if (std.mem.eql(u8, sc, "list"))
             try client_mod.list(arena, init.environ_map, opts.socket_path)
+        else if (std.mem.eql(u8, sc, "close"))
+            try client_mod.close(arena, init.environ_map, opts.socket_path, close_target orelse return error.MissingTargetArgument)
         else
             try client_mod.shutdown(arena, init.environ_map, opts.socket_path);
         defer resp.deinit();
@@ -334,6 +353,10 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             try file_requests.append(arena, .{ .path = a["--file=".len..], .access = .read });
         } else if (std.mem.startsWith(u8, a, "--file-rw=")) {
             try file_requests.append(arena, .{ .path = a["--file-rw=".len..], .access = .read_write });
+        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
+            opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
+        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
+            opts.browser_wrapper = a["--browser-wrapper=".len..];
         } else if (std.mem.eql(u8, a, "--no-daemon")) {
             opts.no_daemon = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -365,6 +388,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         url: []const u8,
         targetId: []const u8,
         reused: bool,
+        windowIdentity: ?[]const u8 = null,
         files: []const OutFile,
     };
     const line = try protocol.encodeLine(arena, Out{
@@ -374,6 +398,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         .url = res.url,
         .targetId = res.target_id,
         .reused = res.reused,
+        .windowIdentity = res.window_identity,
         .files = out_files,
     });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
@@ -384,15 +409,16 @@ fn printUsage() void {
         \\aerogel (zig) — microapp host
         \\
         \\Usage:
-        \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
-        \\  aerogel daemon [ping|list|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>]
-        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+        \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
+        \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>]
+        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
         \\  --variant, -v <name>   config variant to use (e.g. package, firefox, macos, windows)
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
+        \\  --browser-wrapper <cmd> run the browser through this argv wrapper (overrides AEROGEL_BROWSER_WRAPPER)
         \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
         \\  --buildPackage <out>   build self-extracting package (needs --aerogelBinary)
         \\  --aerogelBinary <path> host binary to prepend for --buildPackage
@@ -419,6 +445,7 @@ test {
     _ = @import("protocol/pwa.zig");
     _ = @import("bridge/bridge.zig");
     _ = @import("browser/js_api.zig");
+    _ = @import("browser/wrapper.zig");
     _ = @import("app.zig");
     _ = @import("lib.zig");
     _ = @import("server/http_server.zig");

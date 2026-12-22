@@ -65,12 +65,15 @@ Newline-delimited JSON objects over the Unix domain socket (max 256 KB per messa
 
 | Command | Request | Response |
 |---|---|---|
-| `ping` | `{"v":1,"cmd":"ping"}` | `{"v":1,"ok":true,"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...}` |
-| `list` | `{"v":1,"cmd":"list"}` | `{"v":1,"ok":true,"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}]}` |
-| `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false}` |
+| `ping` | `{"v":1,"cmd":"ping"}` | `{"v":1,"ok":true,"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."]}` |
+| `list` | `{"v":1,"cmd":"list"}` | `{"v":1,"ok":true,"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}],"browserWrapper":["..."]}` |
+| `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
+| `close` | `{"v":1,"cmd":"close","targetId":"..."}` | `{"v":1,"ok":true}` |
 | `shutdown` | `{"v":1,"cmd":"shutdown"}` | `{"v":1,"ok":true}` |
 
 Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
+
+Both `browserWrapper` (on `ping`/`list`) and `windowIdentity` (on `launch`) are optional and omitted when absent, keeping the protocol backward compatible with older clients and daemons.
 
 `files` is optional and contains **only explicitly requested** grants (older clients omit it; bare `argv` entries are never promoted implicitly). Each entry is resolved by the launcher against its own `cwd`/credentials (`realpath`, `O_NOFOLLOW`, regular-file/readability checks) and carries explicit `read`/`write` rights; a `read_write` request is downgraded to read-only if the launcher cannot write the file. The daemon re-stats/re-opens each path, rejects relative or non-regular paths, and grants tokens best-effort before the window opens; individual failures are logged and skipped so they never prevent the window from opening. See `docs/files.md` for the full daemon file-grant lifecycle and the optional config-level opt-in for positional arguments.
 
@@ -110,15 +113,16 @@ Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
 
 ```bash
 # Start daemon manually (normally autostarted by launchers)
-aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>]
+aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>]
 
 # Inspect / control running daemon
 aerogel daemon ping [--socket <path>]
 aerogel daemon list [--socket <path>]
+aerogel daemon close --target <id> [--socket <path>]
 aerogel daemon shutdown [--socket <path>]
 
 # Launch an app through the daemon (autostarts daemon if needed)
-aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--browser-wrapper <cmd>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
 ```
 
 ### Zig client API (`aerogel.client`)
@@ -150,7 +154,47 @@ Once the daemon accepts the launch request, **the client never falls back to sta
 
 ---
 
-## 7. Wayland Window Identity & Sizing (niri / Chrome 159)
+## 7. Browser Wrapper & Window Identity Hooks
+
+Two generic hooks let an external tool wrap the browser process and match the windows it creates.
+
+### Browser wrapper (`--browser-wrapper` / `AEROGEL_BROWSER_WRAPPER`)
+
+Runs the browser through an argv prefix:
+
+```
+<wrapper argv...> <browser path> <browser args...>
+```
+
+- **Configuration and precedence**: set via the `AEROGEL_BROWSER_WRAPPER` environment variable or `--browser-wrapper <cmd>` (supported on `aerogel daemon`, `aerogel launch`, and standalone `aerogel`). The CLI flag always wins over the environment variable, including an explicit empty value (`--browser-wrapper=`) to disable an inherited environment variable. `aerogel.cfg.json` deliberately cannot set this value, so an app cannot execute commands outside its sandbox.
+- **Argv format (never passed to a shell)**: whitespace-separated tokens parsed by `src-zig/browser/wrapper.zig`:
+  - Single quotes `'...'`: all characters are literal.
+  - Double quotes `"..."`: `\"` and `\\` are unescaped; all other characters (including `$`, `~`, `*`, `|`, and other backslashes) stay literal.
+  - Unquoted `\x`: escapes the next character (for example `\ ` for a space).
+  - Empty quoted arguments (`""` / `''`) are preserved except as `argv[0]`, which must be non-empty.
+  - An empty or whitespace-only string means no wrapper. Unclosed quotes and trailing backslashes fail immediately.
+  - No environment-variable, tilde, or glob expansion is performed.
+- **Executable resolution**: if `argv[0]` contains a path separator, it is resolved relative to the current directory; bare command names are searched in `$PATH` only. A missing, non-executable, or directory target fails immediately with a clear error (`BrowserWrapperNotFound` / `BrowserWrapperNotExecutable`).
+- **Scope**: applies to every real browser launch — daemon mode and standalone mode (both Chromium and Firefox). It is **not** applied to the short-lived headless PWA install run (`pwa.performHeadlessInstall`), which runs with `--headless=new`, creates no visible window, writes manifest state to disk, and exits; wrapping it would run an extra side-effecting wrapper instance for a non-window process.
+- **Descriptors**: Chromium's `--remote-debugging-pipe` descriptors (fds 3 and 4) are cleared of `FD_CLOEXEC` before `exec`, so they reach the browser as long as the wrapper preserves them and `exec`s the browser.
+- **Daemon lifecycle and mismatch handling**:
+  - When `aerogel launch` autostarts a daemon, it passes `--browser-wrapper=<raw>` forward.
+  - If a daemon is already running and the launcher specifies a wrapper (or explicitly clears it with `--browser-wrapper=`) that differs from the daemon's active resolved wrapper argv, the launch fails immediately with `DaemonBrowserWrapperMismatch` and logs both values. It does **not** ignore the wrapper, restart the in-use daemon, or fall back to standalone.
+  - If the launcher specifies neither the flag nor `AEROGEL_BROWSER_WRAPPER`, it accepts any running daemon regardless of whether that daemon uses a wrapper.
+  - Both `ping` and `list` replies expose the active resolved wrapper argv as `browserWrapper: ["..."]` (omitted when unset).
+
+### Window identity (`windowIdentity`)
+
+When known, the daemon's `launch` response (and `aerogel.client.LaunchResult.window_identity`, plus `aerogel launch` JSON output) includes `windowIdentity`:
+
+- For installed standalone PWA launches (`PWA.launch` succeeded and `PWA.changeAppUserSettings(displayMode=standalone)` did not error), aerogel computes the 32-character Chromium app ID from the normalized manifest ID (`pwa.appIdFromManifestId`, matching `GenerateAppIdFromManifestId`: strip `#fragment`, double SHA-256, map the first 16 bytes' nibbles to `a`–`p`), verifies `<profile_dir>/Default/Web Applications/Manifest Resources/<id>` exists on disk, and emits `chrome-<id>-Default`.
+- Reused PWA windows return the same `windowIdentity` stored on the target entry.
+- Plain windows (`Target.createTarget`), including fallback launches where `PWA.launch` failed, omit `windowIdentity`.
+- If `PWA.changeAppUserSettings(displayMode=standalone)` returned an error or the installed app directory is not found under the computed ID, `windowIdentity` is omitted rather than guessed.
+
+---
+
+## 8. Wayland Window Identity & Sizing (niri / Chrome 159)
 
 Measured live with `/usr/bin/chromium` (`Chrome/159.0.8154.58`) and `niri msg --json windows`:
 
@@ -158,11 +202,11 @@ Measured live with `/usr/bin/chromium` (`Chrome/159.0.8154.58`) and `niri msg --
 - **`Target.createTarget` `width`/`height`**: ignored on initial tiled map (`640×420` opened at `[936, 1014]`).
 - **`Browser.getWindowForTarget` + `Browser.setWindowBounds`**: **works on Wayland/niri** — `setWindowBounds({ width: 520, height: 340 })` resized the window to `[500, 298]` (Chromium reported bounds `532×340`, clamped near its minimum width).
 - **`PWA.launch` (`"pwa": true`)**: gives each app a **unique, stable Wayland `app_id`** of the form `chrome-<32-char-id>-Default` (observed: `chrome-bghbgolbicbimfpeeeicllaejfcaggid-Default`) and omits `" - Chromium"` from the title (`"Aerogel PWA Probe"`), so niri rules can match per app via `match app-id="^chrome-<id>-Default$"`.
-  - Follow-up bug observed: in the current `PendingLaunch` PWA path, `Page.addScriptToEvaluateOnNewDocument` on the session returned by `PWA.launch` failed with `'Page.addScriptToEvaluateOnNewDocument' wasn't found` (though the page still connected over `/_aerogel/ws` via the HTML-injected `<meta>` + `<script src="/_aerogel/aerogel.js">`).
+  - Fixed (`PendingLaunch` `.pwa_auto_attach` stage): `PWA.launch` returns a target of type `"tab"` whose session has no `Page` domain, which previously caused `'Page.addScriptToEvaluateOnNewDocument' wasn't found`. The daemon now enables `Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true })` on that tab session, waits for the child `Target.attachedToTarget` event with `targetInfo.type == "page"` matching that parent `sessionId` (regardless of event/reply order, ignoring non-page children), injects the preload shim and calls `Page.reload` on the page session, and tracks/returns only the **page** `targetId` and `sessionId`. Because default `Target.setDiscoverTargets` omits `"tab"` targets, tracking the page target also ensures window close (`Target.targetDestroyed` / `Target.detachedFromTarget`, deduplicated via `target_to_slug.fetchRemove`), app unload, and idle exit fire exactly once.
 
 ---
 
-## 8. Known Limitations
+## 9. Known Limitations
 
 - **Max 64 concurrent native-library apps** per daemon process (fixed comptime callback-slot table in `src-zig/bridge/bridge.zig`).
 - **Identical `.so` path sharing**: `dlopen` deduplicates by path/inode, so two distinct apps should ship separate `.so` files (distinct `.so` files are isolated via `RTLD_LOCAL`).

@@ -182,6 +182,43 @@ pub fn openCurrentPageInApp(session: *CdpSession, manifest_id: []const u8) !void
     defer resp.deinit();
 }
 
+/// Compute Chromium's 32-character installed app ID from a normalized manifest ID
+/// (equivalent to `GenerateAppIdFromManifestId`: strip any `#fragment`, take
+/// double SHA-256, and map the first 16 bytes' nibbles `0..15` to `'a'..'p'`).
+pub fn appIdFromManifestId(manifest_id: []const u8) [32]u8 {
+    const trimmed = if (std.mem.indexOfScalar(u8, manifest_id, '#')) |hash_idx|
+        manifest_id[0..hash_idx]
+    else
+        manifest_id;
+
+    var inner: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(trimmed, &inner, .{});
+    var outer: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&inner, &outer, .{});
+
+    var out: [32]u8 = undefined;
+    for (outer[0..16], 0..) |b, i| {
+        out[i * 2] = 'a' + (b >> 4);
+        out[i * 2 + 1] = 'a' + (b & 0x0f);
+    }
+    return out;
+}
+
+/// Return true if Chromium's profile contains an installed app directory for `app_id`
+/// (`<profile_dir>/Default/Web Applications/Manifest Resources/<app_id>`).
+pub fn isAppInstalled(io: std.Io, profile_dir: []const u8, app_id: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/Default/Web Applications/Manifest Resources/{s}", .{ profile_dir, app_id }) catch return false;
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+/// Format the window-system identity Chromium assigns to an installed standalone PWA window.
+pub fn formatWindowIdentity(allocator: std.mem.Allocator, app_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "chrome-{s}-Default", .{app_id});
+}
+
 /// Look inside Chromium's profile directory for an existing installed PWA App ID (32-character hash).
 pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8) !?[]const u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -200,6 +237,8 @@ pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir:
 }
 
 /// Perform a silent headless installation of the PWA in Chromium's profile, returning the registered App ID.
+/// Deliberately runs the browser directly without `AEROGEL_BROWSER_WRAPPER`: this short-lived
+/// `--headless=new` run creates no visible window, writes manifest state to disk, and exits.
 pub fn performHeadlessInstall(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -391,6 +430,55 @@ fn appendJsonEscaped(buf: *std.array_list.Managed(u8), s: []const u8) !void {
 // ============================================================
 // Tests — pwa_test
 // ============================================================
+
+test "pwa: appIdFromManifestId produces 32 a-p chars and strips fragment" {
+    const a = appIdFromManifestId("http://my-app.localhost:20000/");
+    const b = appIdFromManifestId("http://my-app.localhost:20000/#frag");
+    const c = appIdFromManifestId("http://other-app.localhost:20000/");
+
+    try std.testing.expectEqual(@as(usize, 32), a.len);
+    for (a) |ch| {
+        try std.testing.expect(ch >= 'a' and ch <= 'p');
+    }
+    try std.testing.expectEqualStrings(&a, &b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &c));
+
+    // Independently check the double SHA-256 nibble mapping for a known input.
+    var inner: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("http://my-app.localhost:20000/", &inner, .{});
+    var outer: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&inner, &outer, .{});
+    try std.testing.expectEqual(@as(u8, 'a' + (outer[0] >> 4)), a[0]);
+    try std.testing.expectEqual(@as(u8, 'a' + (outer[0] & 0x0f)), a[1]);
+}
+
+test "pwa: isAppInstalled checks Manifest Resources for exact app id" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const app_id = appIdFromManifestId("http://my-app.localhost:20000/");
+    const other_id = appIdFromManifestId("http://other-app.localhost:20000/");
+    const profile_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(profile_abs);
+
+    try std.testing.expect(!isAppInstalled(io, profile_abs, &app_id));
+
+    const rel_dir = try std.fmt.allocPrint(alloc, "Default/Web Applications/Manifest Resources/{s}", .{&app_id});
+    defer alloc.free(rel_dir);
+    try tmp.dir.createDirPath(io, rel_dir);
+
+    try std.testing.expect(isAppInstalled(io, profile_abs, &app_id));
+    try std.testing.expect(!isAppInstalled(io, profile_abs, &other_id));
+
+    const win_id = try formatWindowIdentity(alloc, &app_id);
+    defer alloc.free(win_id);
+    const expected = try std.fmt.allocPrint(alloc, "chrome-{s}-Default", .{&app_id});
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, win_id);
+}
 
 test "pwa: manifestId from explicit absolute id" {
     const alloc = std.testing.allocator;
