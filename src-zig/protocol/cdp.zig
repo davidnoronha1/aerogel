@@ -1,8 +1,5 @@
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
-const ws_mod = @import("../net/websocket.zig");
-const raw_http = @import("../net/raw_http.zig");
-const WebSocket = ws_mod.WebSocket;
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 
@@ -13,10 +10,6 @@ pub const CdpError = error{
     Timeout,
     TargetNotFound,
     InvalidResponse,
-};
-
-pub const VersionResponse = struct {
-    webSocketDebuggerUrl: ?[]const u8 = null,
 };
 
 pub fn CdpRequest(comptime P: type) type {
@@ -74,13 +67,11 @@ pub const AddScriptResult = struct {
 pub const EmptyParams = struct {};
 pub const EmptyResult = struct {};
 
-pub const Transport = union(enum) {
-    pipe: struct {
-        read_fd: platform.Handle,
-        write_fd: platform.Handle,
-        read_buf: std.array_list.Managed(u8),
-    },
-    websocket: WebSocket,
+/// Chromium's `--remote-debugging-pipe`: null-terminated JSON each way.
+pub const Pipe = struct {
+    read_fd: platform.Handle,
+    write_fd: platform.Handle,
+    read_buf: std.array_list.Managed(u8),
 };
 
 pub const CloseTargetParams = struct {
@@ -93,26 +84,16 @@ pub const CloseTargetResult = struct {
 
 pub const CdpSession = struct {
     allocator: std.mem.Allocator,
-    transport: Transport,
+    pipe: Pipe,
     next_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
-
-    pub fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8) !CdpSession {
-        const ws = try WebSocket.connect(allocator, io, url, 10000);
-        return CdpSession{
-            .allocator = allocator,
-            .transport = .{ .websocket = ws },
-        };
-    }
 
     pub fn initPipe(allocator: std.mem.Allocator, read_fd: platform.Handle, write_fd: platform.Handle) CdpSession {
         return CdpSession{
             .allocator = allocator,
-            .transport = .{
-                .pipe = .{
-                    .read_fd = read_fd,
-                    .write_fd = write_fd,
-                    .read_buf = std.array_list.Managed(u8).init(allocator),
-                },
+            .pipe = .{
+                .read_fd = read_fd,
+                .write_fd = write_fd,
+                .read_buf = std.array_list.Managed(u8).init(allocator),
             },
         };
     }
@@ -136,95 +117,59 @@ pub const CdpSession = struct {
         const req_json = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(req, .{ .emit_null_optional_fields = false })});
         defer self.allocator.free(req_json);
 
-        switch (self.transport) {
-            .websocket => |*ws| {
-                try ws.send(.text, req_json);
+        const p = &self.pipe;
+        // Write null-terminated JSON request
+        const req_with_null = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{req_json});
+        defer self.allocator.free(req_with_null);
 
-                while (true) {
-                    const msg = (try ws.receiveMessage()) orelse return error.ConnectionClosed;
-                    defer self.allocator.free(msg.data);
+        var written: usize = 0;
+        while (written < req_with_null.len) {
+            const n = platform.handle.write(p.write_fd, req_with_null[written..]) catch return error.ConnectionClosed;
+            if (n == 0) return error.ConnectionClosed;
+            written += n;
+        }
 
-                    if (msg.opcode != .text) continue;
+        // Read until null byte, matching id
+        var temp_buf: [4096]u8 = undefined;
+        while (true) {
+            // Check if buffered data already has a null byte
+            if (std.mem.indexOfScalar(u8, p.read_buf.items, 0)) |null_idx| {
+                const msg_slice = p.read_buf.items[0..null_idx];
+                const parsed = std.json.parseFromSlice(CdpResponse(R), self.allocator, msg_slice, .{
+                    .allocate = .alloc_always,
+                    .ignore_unknown_fields = true,
+                }) catch {
+                    // Skip invalid message
+                    try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
+                    continue;
+                };
 
-                    const parsed = std.json.parseFromSlice(CdpResponse(R), self.allocator, msg.data, .{
-                        .allocate = .alloc_always,
-                        .ignore_unknown_fields = true,
-                    }) catch continue;
-
-                    if (parsed.value.id) |resp_id| {
-                        if (resp_id == id) {
-                            if (parsed.value.@"error") |err_obj| {
-                                log_mod.logger.err("CDP error for {s}: code={?d} message={s}", .{ method, err_obj.code, err_obj.message orelse "unknown" });
-                                parsed.deinit();
-                                return error.CdpFailed;
-                            }
-                            return parsed;
-                        }
-                    }
-
-                    parsed.deinit();
-                }
-            },
-            .pipe => |*p| {
-                // Write null-terminated JSON request
-                const req_with_null = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{req_json});
-                defer self.allocator.free(req_with_null);
-
-                var written: usize = 0;
-                while (written < req_with_null.len) {
-                    const n = platform.handle.write(p.write_fd, req_with_null[written..]) catch return error.ConnectionClosed;
-                    if (n == 0) return error.ConnectionClosed;
-                    written += n;
-                }
-
-                // Read until null byte, matching id
-                var temp_buf: [4096]u8 = undefined;
-                while (true) {
-                    // Check if buffered data already has a null byte
-                    if (std.mem.indexOfScalar(u8, p.read_buf.items, 0)) |null_idx| {
-                        const msg_slice = p.read_buf.items[0..null_idx];
-                        const parsed = std.json.parseFromSlice(CdpResponse(R), self.allocator, msg_slice, .{
-                            .allocate = .alloc_always,
-                            .ignore_unknown_fields = true,
-                        }) catch {
-                            // Skip invalid message
-                            try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
-                            continue;
-                        };
-
-                        const is_match = if (parsed.value.id) |resp_id| (resp_id == id) else false;
-                        if (is_match) {
-                            try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
-                            if (parsed.value.@"error") |err_obj| {
-                                log_mod.logger.err("CDP error for {s}: code={?d} message={s}", .{ method, err_obj.code, err_obj.message orelse "unknown" });
-                                parsed.deinit();
-                                return error.CdpFailed;
-                            }
-                            return parsed;
-                        }
+                const is_match = if (parsed.value.id) |resp_id| (resp_id == id) else false;
+                if (is_match) {
+                    try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
+                    if (parsed.value.@"error") |err_obj| {
+                        log_mod.logger.err("CDP error for {s}: code={?d} message={s}", .{ method, err_obj.code, err_obj.message orelse "unknown" });
                         parsed.deinit();
-                        try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
-                        continue;
+                        return error.CdpFailed;
                     }
-
-                    // Need more data from pipe
-                    const n = platform.handle.read(p.read_fd, &temp_buf) catch return error.ConnectionClosed;
-                    if (n == 0) return error.ConnectionClosed;
-                    try p.read_buf.appendSlice(temp_buf[0..n]);
+                    return parsed;
                 }
-            },
+                parsed.deinit();
+                try p.read_buf.replaceRange(0, null_idx + 1, &[_]u8{});
+                continue;
+            }
+
+            // Need more data from pipe
+            const n = platform.handle.read(p.read_fd, &temp_buf) catch return error.ConnectionClosed;
+            if (n == 0) return error.ConnectionClosed;
+            try p.read_buf.appendSlice(temp_buf[0..n]);
         }
     }
 
     pub fn close(self: *CdpSession) void {
-        switch (self.transport) {
-            .websocket => |*ws| ws.deinit(),
-            .pipe => |*p| {
-                platform.handle.close(p.read_fd);
-                platform.handle.close(p.write_fd);
-                p.read_buf.deinit();
-            },
-        }
+        platform.handle.close(self.pipe.read_fd);
+        platform.handle.close(self.pipe.write_fd);
+        self.pipe.read_buf.deinit();
     }
 };
 

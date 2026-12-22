@@ -523,7 +523,6 @@ test {
     _ = @import("bridge/http_mount.zig");
     _ = @import("package.zig");
     _ = @import("net/socket.zig");
-    _ = @import("net/raw_http.zig");
     _ = @import("net/websocket.zig");
     _ = @import("net/ws_frame.zig");
     _ = @import("protocol/cdp.zig");

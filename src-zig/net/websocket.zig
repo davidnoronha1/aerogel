@@ -1,7 +1,6 @@
 const std = @import("std");
 const socket_mod = @import("socket.zig");
 const Socket = socket_mod.Socket;
-const raw_http = @import("raw_http.zig");
 const frame = @import("ws_frame.zig");
 const platform = @import("../platform/platform.zig");
 
@@ -34,9 +33,13 @@ pub const WebSocket = struct {
     closed: bool = false,
 
     pub fn connect(allocator: std.mem.Allocator, io: std.Io, url: []const u8, timeout_ms: i32) !WebSocket {
-        const parsed = try raw_http.parseHttpUrl(url);
+        // `ws://` only: there is no TLS here.
+        const uri = std.Uri.parse(url) catch return error.InvalidUrl;
+        const host = (uri.host orelse return error.InvalidUrl).percent_encoded;
+        const port = uri.port orelse 80;
+        const path = if (uri.path.percent_encoded.len > 0) uri.path.percent_encoded else "/";
 
-        const sock = try Socket.connect(io, parsed.host, parsed.port);
+        const sock = try Socket.connect(io, host, port);
         errdefer sock.close(io);
 
         var raw_key: [16]u8 = undefined;
@@ -53,7 +56,7 @@ pub const WebSocket = struct {
                 "Connection: Upgrade\r\n" ++
                 "Sec-WebSocket-Key: {s}\r\n" ++
                 "Sec-WebSocket-Version: 13\r\n\r\n",
-            .{ parsed.path, parsed.host, parsed.port, b64_key },
+            .{ path, host, port, b64_key },
         );
 
         try sock.writeAll(io, req);
