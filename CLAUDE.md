@@ -16,7 +16,7 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 - `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` / `aerogel.zig` — the native-side and
   JS-side runtime shared by every microapp (the flat-arena schema layer, blob
   helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
-- `diskspace/`, `gsnode/`, `demos/bridge_demo/` (`demos/pb_demo/` legacy) — individual microapps. Each has its own
+- `diskspace/`, `gsnode/`, `demos/bridge_demo/` — individual microapps. Each has its own
   `native/` (C or Zig sources) and a Vite+TS frontend.
 - `src-zig/platform/` — the single platform layer (see `docs/platform.md`). **Rule: OS-specific
   code goes only in `src-zig/platform/`.** Everywhere else, no `std.os.linux`, `std.os.windows`,
@@ -191,9 +191,12 @@ mostly free at that scale. Status:
   `runtime/aerogel.js`, no codegen, no `.proto` — layout comes from Zig
   `extern struct` comptime reflection (`AgMsg`/`AgField`), with
   `aerogel-tool types` generating `aerogel-types.ts` via `TypedBridgeClient`.
-- `gsnode` (and legacy `demo/`) still use **protobuf-c** with their own generated
-  `native.h`/`schemas.json`. This is fine and unchanged by the bridge
-  rewrite — `callFn` only moves bytes, so it's agnostic to what's inside them.
+- `gsnode` also runs on the **flat arena** scheme: `runtime/aerogel.h` +
+  `runtime/aerogel.js`, with `native/src/schema.h` and `native/src/exports.c`,
+  no `.proto`, no generated code, and no protobuf-c dependency. `call()` writes
+  typed arena requests and resolves to lazy views; its TS service converts
+  those views into plain objects for React (including mapping repeated
+  key/value entries back to `Record<string, string>`).
 - Do not port more apps to protobuf, and do not add a new schema mechanism,
   without re-reading `docs/bridge.md` §4 — the options (keep protobuf but
   runtime-load the JSON descriptor / X-macro reflection / flat arena) and why

@@ -127,36 +127,7 @@ pub fn build(b: *std.Build) void {
     // Native Microapp C Libraries (Zig Build)
     // ==========================================
 
-    // --- 5. demo native library ---
-    const demo_mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .strip = (optimize != .debug),
-        .link_libc = true,
-    });
-    demo_mod.addIncludePath(b.path("demo/native/src"));
-    demo_mod.addIncludePath(b.path("runtime"));
-    demo_mod.addCSourceFiles(.{
-        .root = b.path("demo/native/src"),
-        .files = &.{
-            "api.c",
-            "app.pb-c.c",
-            "protobuf-c.c",
-        },
-        .flags = &.{ "-Wall", "-Wextra" },
-    });
-    const demo_lib = b.addLibrary(.{
-        .name = "demo-native",
-        .root_module = demo_mod,
-        .linkage = .dynamic,
-    });
-    const copy_demo = b.addUpdateSourceFiles();
-    copy_demo.addCopyFileToSource(demo_lib.getEmittedBin(), "demo/native/libnative.so");
-    copy_demo.step.dependOn(&demo_lib.step);
-    const demo_step = b.step("demo-native", "Build demo native shared library");
-    demo_step.dependOn(&copy_demo.step);
-
-    // --- 5b. bridge_demo native library (pure Zig) ---
+    // --- 5. bridge_demo native library (pure Zig) ---
     const bridge_demo_aerogel_mod = b.createModule(.{
         .root_source_file = b.path("runtime/aerogel.zig"),
     });
@@ -249,11 +220,10 @@ pub fn build(b: *std.Build) void {
         .root = b.path("gsnode/native/src"),
         .files = &.{
             "api.c",
-            "app.pb-c.c",
+            "exports.c",
         },
         .flags = &.{ "-Wall", "-Wextra" },
     });
-    gsnode_mod.linkSystemLibrary("protobuf-c", .{});
     gsnode_mod.linkSystemLibrary("gstreamer-1.0", .{});
     gsnode_mod.linkSystemLibrary("glib-2.0", .{});
     gsnode_mod.linkSystemLibrary("gobject-2.0", .{});
@@ -276,7 +246,6 @@ pub fn build(b: *std.Build) void {
 
     // All native libs step
     const all_native_step = b.step("all-native", "Build all microapp native libraries");
-    all_native_step.dependOn(&copy_demo.step);
     all_native_step.dependOn(&copy_diskspace.step);
     all_native_step.dependOn(&copy_gsnode.step);
     all_native_step.dependOn(&copy_bridge_demo.step);

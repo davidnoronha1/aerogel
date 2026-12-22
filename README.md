@@ -238,7 +238,6 @@ Comprehensive guides and specifications:
 | **DiskSpace** | High-performance disk usage visualizer with 60 FPS Canvas treemap and in-memory archive inspection. | [diskspace/README.md](diskspace/README.md) |
 | **GSNode** | Node-based GStreamer pipeline designer, registry inspector, and real-time log streamer. | [gsnode/README.md](gsnode/README.md) |
 | **Bridge Demo** | Minimal pure-Zig microapp demonstrating flat-arena message packing, `TypedBridgeClient`, and `aerogel-tool` codegen. | [bridge_demo/](demos/bridge_demo/) |
-| **Demo App** | Legacy protobuf-C demo (kept for reference; use `bridge_demo` for new development). | [demos/pb_demo/](demos/pb_demo/) |
 | **Install Demo** | Example illustrating progressive web app (PWA) installation and desktop shortcut integration. | [install_demo/](demos/install_demo/) |
 
 ---
@@ -312,7 +311,6 @@ aerogel/
 ├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
 └── demos/
     ├── bridge_demo/      # Minimal pure-Zig microapp (TypedBridgeClient demo)
-    ├── pb_demo/          # Legacy protobuf-C demo (reference)
     └── install_demo/     # Installer and PWA desktop shortcut demo
 ```
 

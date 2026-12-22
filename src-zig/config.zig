@@ -528,23 +528,7 @@ test "config: load and verify all demo project permissions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. demos/pb_demo (legacy demo/)
-    {
-        var cfg = try Config.fromFile(alloc, io, "demos/pb_demo/aerogel.cfg.json", null);
-        defer cfg.deinit();
-        try std.testing.expectEqualStrings("025ba0e1-8f5b-4812-8a5e-86bb8138ed1b", cfg.appId.?);
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_packing"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_unpacking"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("hello"));
-        try std.testing.expect(!cfg.permissions.isFunctionAllowed("unauthorized_op"));
-        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
-        try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
-        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowConnect);
-        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowBind);
-    }
-
-    // 2. demos/bridge_demo
+    // 1. demos/bridge_demo
     {
         var cfg = try Config.fromFile(alloc, io, "demos/bridge_demo/aerogel.cfg.json", null);
         defer cfg.deinit();
