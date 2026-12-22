@@ -50,7 +50,7 @@ CDP is *not* used to move application data anymore — see below.
 ### 2. Data plane — WebSocket bridge (`src-zig/bridge/bridge.zig`)
 
 `callFn(name, Uint8Array) -> Promise<Uint8Array>` is the entire surface the
-app code (`diskscan.ts`, `gst.ts`) touches. Underneath, `JSApi.cs` opens a
+app code (`diskscan.ts`, `gst.ts`) touches. Underneath, `src-zig/bridge/bridge.zig` opens a
 WebSocket to `BridgeServer` and every call is one round-trip:
 
 ```
@@ -69,7 +69,7 @@ trace and the bugs (unbounded pointer leak, LIFO pairing that breaks under
 concurrency, dead `send`/`fcallFn`/`xcallFn` message kinds) that the rewrite
 deletes rather than patches.
 
-**Where the bridge listens** (`Program.cs`, decided per-app from config):
+**Where the bridge listens** (decided per-app from config, see `src-zig/app.zig`):
 
 | `fileServer` | Bridge listens on | Origin relationship |
 |---|---|---|
@@ -119,7 +119,7 @@ later) it calls a generated `fn##_complete(token, &out_t)` helper, which
 delivers the reply through `aerogel_host_api.async_result`.
 
 **This needs no new wire protocol and no new JS API.** The host simply holds
-the call's `token` open in `Bridge.cs`'s `_pendingAsyncCalls` and sends the
+the call's `token` open in `src-zig/bridge/bridge.zig`'s pending-call table and sends the
 normal `StatusOk`/`StatusError` reply once `async_result` fires — `call()`/
 `callFn()` on the JS side are unchanged; their promise just resolves later.
 The manifest marks each function `"async": true` for introspection, but
@@ -144,7 +144,7 @@ the scan thread.
 
 Independent of both the above: `ag_send(topic, data, len)`
 (`runtime/aerogel.h`) lets native code push a named, un-requested message to
-every attached page (`aerogel_host_api.send_message` → `Bridge.cs`'s
+every attached page (`aerogel_host_api.send_message` → `src-zig/bridge/bridge.zig`'s
 `BroadcastMessage`, `status: 5`, always token 0), and
 `window["🦆"].send(topic, bytes)` lets JS push one to native (relayed to the
 library's *optional* `__aerogel_on_message` export via
@@ -168,7 +168,7 @@ actually matters:
 - **Large inline WS response frames** (e.g. a `get_tree_node` reply with
   thousands of entries) get gzip applied host-side above the same threshold,
   flagged via response `flags` bit 0 (`FlagCompressed`), only when it actually
-  shrinks the payload (`Bridge.cs`'s `TryGzip`) — otherwise the original
+  shrinks the payload (`GzipJob` in `src-zig/server/http_server.zig`) — otherwise the original
   zero-copy path (`SendNativeAsync`) is used untouched. Decompressed
   client-side with the browser's built-in `DecompressionStream`
   (`runtime/aerogel.js`'s `gunzip`), so there's no bundled inflate library.
