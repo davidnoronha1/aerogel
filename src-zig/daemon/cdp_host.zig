@@ -35,6 +35,12 @@ pub const EventHandler = struct {
         target_id: []const u8,
         target_type: []const u8,
     ) void = null,
+    on_target_info: ?*const fn (
+        ctx: *anyopaque,
+        target_id: []const u8,
+        target_type: []const u8,
+        url: []const u8,
+    ) void = null,
 };
 
 const RawEnvelope = struct {
@@ -52,6 +58,7 @@ pub const CdpHost = struct {
     pid: platform.process.Pid = platform.process.no_pid,
     read_fd: platform.Handle = platform.invalid_handle,
     write_fd: platform.Handle = platform.invalid_handle,
+    browser_path: ?[]u8 = null,
     alive: bool = false,
     shutting_down: bool = false,
 
@@ -82,6 +89,7 @@ pub const CdpHost = struct {
         profile_dir: []const u8,
         browser_path_override: ?[]const u8,
         browser_wrapper: ?[]const []const u8,
+        browser_args: ?[]const []const u8,
     ) !void {
         self.cleanupDead();
         try std.Io.Dir.cwd().createDirPath(self.io, profile_dir);
@@ -97,8 +105,12 @@ pub const CdpHost = struct {
             return error.BrowserNotFound;
         };
 
+        if (self.browser_path) |old| self.allocator.free(old);
+        self.browser_path = try self.allocator.dupe(u8, browser_path);
+
         const udir_arg = try std.fmt.allocPrint(a, "--user-data-dir={s}", .{profile_dir});
-        const argv = [_][]const u8{
+        var browser_argv: std.ArrayList([]const u8) = .empty;
+        try browser_argv.appendSlice(a, &.{
             browser_path,
             "--remote-debugging-pipe",
             udir_arg,
@@ -110,9 +122,12 @@ pub const CdpHost = struct {
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--no-startup-window",
-        };
+        });
+        if (browser_args) |extra| {
+            try browser_argv.appendSlice(a, extra);
+        }
 
-        const spawn_argv = try wrapper_mod.prependArgv(a, browser_wrapper, &argv);
+        const spawn_argv = try wrapper_mod.prependArgv(a, browser_wrapper, browser_argv.items);
         if (browser_wrapper) |w| {
             if (w.len > 0) {
                 const wrap_str = try wrapper_mod.formatArgv(a, w);
@@ -262,6 +277,16 @@ pub const CdpHost = struct {
                 const ttype = if (info) |ti| (if (ti.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
                 if (child_sid.len > 0 and tid.len > 0) {
                     cb(self.events.ctx, parsed.value.sessionId, child_sid, tid, ttype);
+                }
+            }
+        } else if (std.mem.eql(u8, method, "Target.targetCreated") or std.mem.eql(u8, method, "Target.targetInfoChanged")) {
+            if (self.events.on_target_info) |cb| {
+                const info = if (params.object.get("targetInfo")) |v| (if (v == .object) v.object else null) else null;
+                const tid = if (info) |ti| (if (ti.get("targetId")) |v| (if (v == .string) v.string else "") else "") else "";
+                const ttype = if (info) |ti| (if (ti.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
+                const url = if (info) |ti| (if (ti.get("url")) |v| (if (v == .string) v.string else "") else "") else "";
+                if (tid.len > 0) {
+                    cb(self.events.ctx, tid, ttype, url);
                 }
             }
         }
@@ -584,6 +609,10 @@ pub const CdpHost = struct {
 
     pub fn deinit(self: *CdpHost) void {
         self.shutdown();
+        if (self.browser_path) |bp| {
+            self.allocator.free(bp);
+            self.browser_path = null;
+        }
         self.read_buf.deinit(self.allocator);
     }
 };

@@ -68,12 +68,15 @@ Newline-delimited JSON objects over the Unix domain socket (max 256 KB per messa
 | `ping` | `{"v":1,"cmd":"ping"}` | `{"v":1,"ok":true,"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."]}` |
 | `list` | `{"v":1,"cmd":"list"}` | `{"v":1,"ok":true,"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}],"browserWrapper":["..."]}` |
 | `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
+| `window` | `{"v":1,"cmd":"window","url":"http://localhost:PORT/path"}` | `{"v":1,"ok":true,"targetId":"..."}` (connection stays open; emits `{"event":"closed"}` on close) |
 | `close` | `{"v":1,"cmd":"close","targetId":"..."}` | `{"v":1,"ok":true}` |
 | `shutdown` | `{"v":1,"cmd":"shutdown"}` | `{"v":1,"ok":true}` |
 
 Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
 
-Both `browserWrapper` (on `ping`/`list`) and `windowIdentity` (on `launch`) are optional and omitted when absent, keeping the protocol backward compatible with older clients and daemons.
+`browserWrapper`, `browserArgs` (on `ping`/`list`), and `windowIdentity` (on `launch`) are all optional and omitted when absent, keeping the protocol backward compatible with older clients and daemons.
+
+The `window` command opens a plain app window of the daemon's running Chromium for a caller-owned local HTTP server (no bridge shim, secret, or file token is injected). Only `http://` URLs on `localhost`, `127.0.0.1`, or `*.localhost` are accepted, and the daemon's own HTTP port is refused. Because CDP cannot open plain `--app=` windows, the daemon spawns `<browser> --user-data-dir=<daemon profile> --app=<url>` directly (bypassing `--browser-wrapper`) so it hands the URL to the running browser and exits, then matches the new page target over CDP (`Target.getTargets` snapshot plus `Target.targetCreated`/`Target.targetInfoChanged`). The control connection stays open for the lifetime of the window: when the target closes, the browser exits, or the daemon shuts down, the daemon sends `{"event":"closed"}` and closes the socket; when the client disconnects, the daemon sends `Target.closeTarget`. These windows count toward idle exit.
 
 `files` is optional and contains **only explicitly requested** grants (older clients omit it; bare `argv` entries are never promoted implicitly). Each entry is resolved by the launcher against its own `cwd`/credentials (`realpath`, `O_NOFOLLOW`, regular-file/readability checks) and carries explicit `read`/`write` rights; a `read_write` request is downgraded to read-only if the launcher cannot write the file. The daemon re-stats/re-opens each path, rejects relative or non-regular paths, and grants tokens best-effort before the window opens; individual failures are logged and skipped so they never prevent the window from opening. See `docs/files.md` for the full daemon file-grant lifecycle and the optional config-level opt-in for positional arguments.
 
@@ -113,7 +116,7 @@ Both `browserWrapper` (on `ping`/`list`) and `windowIdentity` (on `launch`) are 
 
 ```bash
 # Start daemon manually (normally autostarted by launchers)
-aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>]
+aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
 
 # Inspect / control running daemon
 aerogel daemon ping [--socket <path>]
@@ -122,7 +125,7 @@ aerogel daemon close --target <id> [--socket <path>]
 aerogel daemon shutdown [--socket <path>]
 
 # Launch an app through the daemon (autostarts daemon if needed)
-aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--browser-wrapper <cmd>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
 ```
 
 ### Zig client API (`aerogel.client`)
@@ -152,9 +155,11 @@ When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/ae
 
 Once the daemon accepts the launch request, **the client never falls back to standalone** (even on error or disconnect); it logs the daemon error and exits non-zero so a duplicate standalone browser window is never spawned.
 
+For caller-owned local HTTP pages, `aerogel.client.openWindow(init, .{ .url = ..., .browser_wrapper = ..., .browser_args = ..., .stop_flag = &stop_flag })` autostarts the daemon (forwarding `--browser-wrapper` and `--browser-args`, and enforcing the wrapper mismatch check), sends `window`, and blocks until the daemon sends `{"event":"closed"}`, disconnects, or `stop_flag` is set (which closes the control connection and closes the window).
+
 ---
 
-## 7. Browser Wrapper & Window Identity Hooks
+## 7. Browser Wrapper, Browser Args & Window Identity Hooks
 
 Two generic hooks let an external tool wrap the browser process and match the windows it creates.
 
@@ -182,6 +187,18 @@ Runs the browser through an argv prefix:
   - If a daemon is already running and the launcher specifies a wrapper (or explicitly clears it with `--browser-wrapper=`) that differs from the daemon's active resolved wrapper argv, the launch fails immediately with `DaemonBrowserWrapperMismatch` and logs both values. It does **not** ignore the wrapper, restart the in-use daemon, or fall back to standalone.
   - If the launcher specifies neither the flag nor `AEROGEL_BROWSER_WRAPPER`, it accepts any running daemon regardless of whether that daemon uses a wrapper.
   - Both `ping` and `list` replies expose the active resolved wrapper argv as `browserWrapper: ["..."]` (omitted when unset).
+
+### Extra browser arguments (`--browser-args` / `AEROGEL_BROWSER_ARGS`)
+
+Daemon-only flags appended **after** aerogel's own browser arguments when starting Chromium:
+
+```
+<wrapper argv...> <browser path> <aerogel browser args...> <browser args...>
+```
+
+- **Configuration and precedence**: set via `AEROGEL_BROWSER_ARGS` or `--browser-args <str>` (on `aerogel daemon` and forwarded on autostart by `aerogel launch` / `aerogel.client.launch` / `aerogel.client.openWindow`). The CLI flag / option always wins over the environment variable, including an explicit empty value (`--browser-args=`). `aerogel.cfg.json` deliberately cannot set this value.
+- **Argv format**: uses the same non-shell tokenizer as `--browser-wrapper` (quotes and escapes preserved, no variable/glob expansion, no executable resolution).
+- **Reporting**: `ping` and `list` expose the parsed extra args as optional `browserArgs: ["..."]` (omitted when unset).
 
 ### Window identity (`windowIdentity`)
 

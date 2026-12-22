@@ -119,7 +119,7 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
     };
 }
 
-pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
+pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !Pid {
     hideMissingApiKeysBar();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -161,6 +161,11 @@ pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: [
         _ = c.execve(bin_z.ptr, c_argv.ptr, c.environ);
         c.exit(127);
     }
+    return pid;
+}
+
+pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
+    _ = try spawnBackground(allocator, exe_path, argv, log_path);
     // The parent does not wait: launchers usually exit at once and init
     // adopts the child.
 }

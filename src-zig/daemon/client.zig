@@ -71,6 +71,10 @@ pub const LaunchOptions = struct {
     /// (empty string disables an env-configured wrapper). Passed when starting
     /// the daemon, or checked against a running daemon.
     browser_wrapper: ?[]const u8 = null,
+    /// Optional extra browser arguments (same argv syntax as the wrapper),
+    /// overriding `AEROGEL_BROWSER_ARGS` and forwarded when autostarting the
+    /// daemon.
+    browser_args: ?[]const u8 = null,
     /// Force standalone mode even if the daemon is running.
     no_daemon: bool = false,
     /// Wait budget (ms) for an autostarted daemon to accept `ping`.
@@ -314,6 +318,8 @@ fn spawnDaemonDetached(
     options: LaunchOptions,
     requested_explicit: bool,
     requested_raw_wrapper: ?[]const u8,
+    requested_args_explicit: bool,
+    requested_raw_args: ?[]const u8,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -356,6 +362,9 @@ fn spawnDaemonDetached(
     if (requested_explicit or requested_raw_wrapper != null) {
         try argv.append(a, try std.fmt.allocPrint(a, "--browser-wrapper={s}", .{requested_raw_wrapper orelse ""}));
     }
+    if (requested_args_explicit or requested_raw_args != null) {
+        try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested_raw_args orelse ""}));
+    }
 
     const resolved_bin = resolveExecutablePath(a, io, environ, daemon_bin) orelse
         (if (std.mem.eql(u8, daemon_bin, "aerogel-prod"))
@@ -377,6 +386,8 @@ fn ensureDaemonRunning(
     requested_explicit: bool,
     requested_raw_wrapper: ?[]const u8,
     requested_wrapper_argv: ?[]const []const u8,
+    requested_args_explicit: bool,
+    requested_raw_args: ?[]const u8,
 ) !void {
     // Fast path: daemon already accepting pings.
     if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
@@ -398,7 +409,7 @@ fn ensureDaemonRunning(
         return;
     } else |_| {}
 
-    try spawnDaemonDetached(allocator, io, environ, paths, options, requested_explicit, requested_raw_wrapper);
+    try spawnDaemonDetached(allocator, io, environ, paths, options, requested_explicit, requested_raw_wrapper, requested_args_explicit, requested_raw_args);
 
     const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(options.wait_timeout_ms));
     while (time_mod.milliTimestamp() < deadline) {
@@ -542,6 +553,13 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         null;
     defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
 
+    const raw_args = wrapper_mod.selectRawArgs(options.browser_args, init.environ_map);
+    const args_explicit = options.browser_args != null;
+    if (raw_args != null) {
+        const parsed_args = try wrapper_mod.parseArgsFromEnv(allocator, init.environ_map, options.browser_args);
+        if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
+    }
+
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
 
@@ -554,6 +572,8 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         wrapper_explicit,
         raw_wrapper,
         if (requested_wrapper) |w| w else null,
+        args_explicit,
+        raw_args,
     ) catch |err| {
         if (err == error.DaemonBrowserWrapperMismatch) return err;
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
@@ -645,6 +665,172 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         .window_identity = window_identity,
         .files = file_results,
     };
+}
+
+pub const WindowOptions = struct {
+    url: []const u8,
+    /// Override daemon Unix socket path.
+    socket_path: ?[]const u8 = null,
+    /// Override path to the `aerogel` binary used to autostart the daemon.
+    daemon_binary: ?[]const u8 = null,
+    /// Optional idle timeout (ms) passed when autostarting the daemon.
+    daemon_idle_timeout_ms: ?u64 = null,
+    /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
+    /// (empty string disables an env-configured wrapper). Passed when starting
+    /// the daemon, or checked against a running daemon.
+    browser_wrapper: ?[]const u8 = null,
+    /// Optional extra browser arguments (same argv syntax as the wrapper),
+    /// overriding `AEROGEL_BROWSER_ARGS` and forwarded when autostarting the
+    /// daemon.
+    browser_args: ?[]const u8 = null,
+    /// Wait budget (ms) for an autostarted daemon to accept `ping`.
+    wait_timeout_ms: u32 = 20_000,
+    /// Optional atomic flag checked while opening and waiting for the window.
+    /// Set it to `true` (e.g. from a signal handler) to disconnect and close
+    /// the window cleanly.
+    stop_flag: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const WindowExitReason = enum {
+    closed,
+    stopped,
+    disconnected,
+};
+
+fn readLinePoll(
+    allocator: std.mem.Allocator,
+    fd: platform.Handle,
+    max_bytes: usize,
+    stop_flag: ?*const std.atomic.Value(bool),
+) !?[]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    const POLL = platform.event.POLL;
+    var chunk: [1]u8 = undefined;
+    while (buf.items.len < max_bytes) {
+        if (stop_flag) |sf| {
+            if (sf.load(.acquire)) {
+                buf.deinit(allocator);
+                return error.Stopped;
+            }
+        }
+        var pfd = [_]platform.event.PollFd{platform.event.pollFd(fd, POLL.IN)};
+        const prc = platform.event.poll(&pfd, 100) catch |err| {
+            if (err == error.Interrupted) continue;
+            return error.ReadFailed;
+        };
+        if (prc == 0) continue;
+
+        const n = platform.handle.read(fd, &chunk) catch return error.ReadFailed;
+        if (n == 0) {
+            if (buf.items.len == 0) {
+                buf.deinit(allocator);
+                return null;
+            }
+            break;
+        }
+        if (chunk[0] == '\n') break;
+        try buf.append(allocator, chunk[0]);
+    }
+    if (buf.items.len >= max_bytes) return error.MessageTooLarge;
+    return try buf.toOwnedSlice(allocator);
+}
+
+/// Open a plain app window on the shared daemon for `options.url` (autostarting
+/// the daemon if needed, with `--browser-wrapper` / `--browser-args` and the
+/// wrapper mismatch check) and block until the daemon reports `{"event":"closed"}`,
+/// the connection drops, or `options.stop_flag` is set.
+pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitReason {
+    const allocator = init.gpa;
+    const io = init.io;
+    time_mod.setIo(io);
+
+    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map);
+    const wrapper_explicit = options.browser_wrapper != null;
+    const requested_wrapper = if (raw_wrapper != null)
+        try wrapper_mod.parseAndResolve(allocator, io, init.environ_map, options.browser_wrapper)
+    else
+        null;
+    defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
+
+    const raw_args = wrapper_mod.selectRawArgs(options.browser_args, init.environ_map);
+    const args_explicit = options.browser_args != null;
+    if (raw_args != null) {
+        const parsed_args = try wrapper_mod.parseArgsFromEnv(allocator, init.environ_map, options.browser_args);
+        if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
+    }
+
+    var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
+    defer paths.deinit(allocator);
+
+    try ensureDaemonRunning(
+        allocator,
+        io,
+        init.environ_map,
+        &paths,
+        .{
+            .socket_path = options.socket_path,
+            .daemon_binary = options.daemon_binary,
+            .daemon_idle_timeout_ms = options.daemon_idle_timeout_ms,
+            .browser_wrapper = options.browser_wrapper,
+            .browser_args = options.browser_args,
+            .wait_timeout_ms = options.wait_timeout_ms,
+            .fallback_standalone = false,
+        },
+        wrapper_explicit,
+        raw_wrapper,
+        if (requested_wrapper) |w| w else null,
+        args_explicit,
+        raw_args,
+    );
+
+    const req_line = try protocol.encodeWindowRequest(allocator, options.url);
+    defer allocator.free(req_line);
+
+    const fd = try socket_util.connectControl(paths.socket);
+    defer platform.handle.close(fd);
+    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
+
+    try protocol.writeAllFd(fd, req_line);
+
+    const open_line = (readLinePoll(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
+        if (err == error.Stopped) return .stopped;
+        return err;
+    }) orelse return error.ConnectionClosed;
+    defer allocator.free(open_line);
+
+    const resp = try std.json.parseFromSlice(protocol.ClientResponse, allocator, open_line, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    });
+    defer resp.deinit();
+
+    if (!resp.value.ok) {
+        log_mod.logger.err("Daemon rejected window: [{s}] {s}", .{
+            resp.value.code orelse "error",
+            resp.value.@"error" orelse "unknown",
+        });
+        return error.DaemonWindowFailed;
+    }
+
+    // Keep the control connection open until the daemon sends {"event":"closed"},
+    // disconnects, or stop_flag is set (closing fd tells the daemon to close the window).
+    while (true) {
+        const line = (readLinePoll(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
+            if (err == error.Stopped) return .stopped;
+            return .disconnected;
+        }) orelse return .disconnected;
+        defer allocator.free(line);
+
+        const ev = std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch continue;
+        defer ev.deinit();
+        if (ev.value.event) |name| {
+            if (std.mem.eql(u8, name, "closed")) return .closed;
+        }
+    }
 }
 
 test "client: shouldFallbackStandalone only when disabled or daemon unreachable" {

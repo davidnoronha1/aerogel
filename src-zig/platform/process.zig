@@ -120,6 +120,14 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
     return impl.spawnBrowserWithPipes(allocator, argv);
 }
 
+/// Start `exe_path` with `argv` (argv[0] included) detached from this process
+/// (new session, stdin from the null device, stdout/stderr appended to
+/// `log_path`). Does not wait; returns the child pid so long-lived callers can
+/// reap it with `hasExited`.
+pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !Pid {
+    return impl.spawnBackground(allocator, exe_path, argv, log_path);
+}
+
 /// Start `exe_path` with `argv` (argv[0] included) fully detached from this process (new session, stdin from
 /// the null device, stdout/stderr appended to `log_path`). Does not wait.
 pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {

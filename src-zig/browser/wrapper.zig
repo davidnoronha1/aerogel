@@ -21,6 +21,7 @@ const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 
 pub const ENV_VAR = "AEROGEL_BROWSER_WRAPPER";
+pub const ARGS_ENV_VAR = "AEROGEL_BROWSER_ARGS";
 
 pub const ParseError = error{
     UnclosedQuote,
@@ -42,10 +43,41 @@ pub fn selectRaw(flag: ?[]const u8, environ: *const std.process.Environ.Map) ?[]
     return environ.get(ENV_VAR);
 }
 
+/// Select raw extra browser args: explicit flag always wins over
+/// `AEROGEL_BROWSER_ARGS` (including an explicit empty string `""`).
+pub fn selectRawArgs(flag: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
+    if (flag) |f| return f;
+    return environ.get(ARGS_ENV_VAR);
+}
+
 /// Split a wrapper command string into argv tokens without invoking a shell.
 /// Returns `null` when `raw` is empty or whitespace-only. Caller owns the
 /// returned slice and every token string (free with `freeArgv`).
 pub fn parse(allocator: std.mem.Allocator, raw: []const u8) ParseError!?[][]const u8 {
+    return parseInner(allocator, raw, true);
+}
+
+/// Split extra browser arguments using the same argv syntax as wrappers,
+/// without requiring `argv[0]` to be non-empty.
+pub fn parseArgs(allocator: std.mem.Allocator, raw: []const u8) ParseError!?[][]const u8 {
+    return parseInner(allocator, raw, false);
+}
+
+/// Select (`flag` wins over `AEROGEL_BROWSER_ARGS`) and parse extra browser
+/// arguments without resolving executables. Returns `null` when unset/empty.
+pub fn parseArgsFromEnv(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    flag: ?[]const u8,
+) ParseError!?[][]const u8 {
+    const raw = selectRawArgs(flag, environ) orelse return null;
+    return parseArgs(allocator, raw) catch |err| {
+        log_mod.logger.err("Invalid browser args '{s}': {s}", .{ raw, @errorName(err) });
+        return err;
+    };
+}
+
+fn parseInner(allocator: std.mem.Allocator, raw: []const u8, require_first_non_empty: bool) ParseError!?[][]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
 
@@ -119,7 +151,7 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) ParseError!?[][]cons
     }
 
     if (tokens.items.len == 0) return null;
-    if (tokens.items[0].len == 0) return error.EmptyWrapperExecutable;
+    if (require_first_non_empty and tokens.items[0].len == 0) return error.EmptyWrapperExecutable;
     return try tokens.toOwnedSlice(allocator);
 }
 
@@ -444,4 +476,26 @@ test "wrapper: argvEqual, prependArgv, and formatArgv" {
     const quoted_str = try formatArgv(alloc, &.{ "/my wrap/bin", "--k=v" });
     defer alloc.free(quoted_str);
     try std.testing.expectEqualStrings("\"/my wrap/bin\" --k=v", quoted_str);
+}
+
+test "wrapper: selectRawArgs and parseArgs use wrapper syntax without executable check" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+
+    try std.testing.expectEqual(@as(?[]const u8, null), selectRawArgs(null, &env));
+    try env.put(ARGS_ENV_VAR, "--disable-gpu --in-process-gpu");
+    try std.testing.expectEqualStrings("--disable-gpu --in-process-gpu", selectRawArgs(null, &env).?);
+    try std.testing.expectEqualStrings("--flag=1", selectRawArgs("--flag=1", &env).?);
+    try std.testing.expectEqualStrings("", selectRawArgs("", &env).?);
+
+    try std.testing.expectEqual(@as(?[][]const u8, null), try parseArgs(alloc, "   "));
+    const args = (try parseArgs(alloc, "--disable-gpu '--label=a b' \"--x=\\\"y\\\"\"")).?;
+    defer freeArgv(alloc, args);
+    try std.testing.expectEqual(@as(usize, 3), args.len);
+    try std.testing.expectEqualStrings("--disable-gpu", args[0]);
+    try std.testing.expectEqualStrings("--label=a b", args[1]);
+    try std.testing.expectEqualStrings("--x=\"y\"", args[2]);
+
+    try std.testing.expectError(error.UnclosedQuote, parseArgs(alloc, "--x='oops"));
 }

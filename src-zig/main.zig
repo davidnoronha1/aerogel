@@ -271,6 +271,10 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
         } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
             opts.browser_wrapper = a["--browser-wrapper=".len..];
+        } else if (std.mem.eql(u8, a, "--browser-args")) {
+            opts.browser_args = args_iter.next() orelse return error.MissingBrowserArgsArgument;
+        } else if (std.mem.startsWith(u8, a, "--browser-args=")) {
+            opts.browser_args = a["--browser-args=".len..];
         } else if (std.mem.eql(u8, a, "--target")) {
             close_target = args_iter.next() orelse return error.MissingTargetArgument;
         } else if (std.mem.startsWith(u8, a, "--target=")) {
@@ -434,6 +438,10 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
         } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
             opts.browser_wrapper = a["--browser-wrapper=".len..];
+        } else if (std.mem.eql(u8, a, "--browser-args")) {
+            opts.browser_args = args_iter.next() orelse return error.MissingBrowserArgsArgument;
+        } else if (std.mem.startsWith(u8, a, "--browser-args=")) {
+            opts.browser_args = a["--browser-args=".len..];
         } else if (std.mem.eql(u8, a, "--no-daemon")) {
             opts.no_daemon = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -487,8 +495,8 @@ fn printUsage() void {
         \\
         \\Usage:
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
-        \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>]
-        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+        \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
+        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
@@ -496,6 +504,7 @@ fn printUsage() void {
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
         \\  --browser-wrapper <cmd> run the browser through this argv wrapper (overrides AEROGEL_BROWSER_WRAPPER)
+        \\  --browser-args <str>   extra browser arguments appended after aerogel's own (overrides AEROGEL_BROWSER_ARGS)
         \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
         \\  --buildPackage <out>   build self-extracting package (needs --aerogelBinary)
         \\  --aerogelBinary <path> host binary to prepend for --buildPackage
@@ -534,6 +543,7 @@ test {
     _ = @import("daemon/origin.zig");
     _ = @import("daemon/idle.zig");
     _ = @import("daemon/socket_util.zig");
+    _ = @import("daemon/window_url.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/daemon.zig");
     _ = @import("daemon/http_parse.zig");

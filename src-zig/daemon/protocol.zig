@@ -19,6 +19,7 @@ pub const Command = enum {
     ping,
     list,
     launch,
+    window,
     close,
     shutdown,
 };
@@ -50,6 +51,7 @@ pub const Request = struct {
     env: ?std.json.ArrayHashMap([]const u8) = null,
     instanceKey: ?[]const u8 = null,
     targetId: ?[]const u8 = null,
+    url: ?[]const u8 = null,
     /// Explicitly requested files the launcher resolved and verified. Optional;
     /// omitted when empty (and when older clients send no explicit grants).
     /// Bare `argv` entries are never promoted to grants by the client.
@@ -77,6 +79,7 @@ pub const ParseError = error{
     UnknownCommand,
     MissingLaunchTarget,
     MissingTargetId,
+    MissingUrl,
     OutOfMemory,
 };
 
@@ -111,6 +114,11 @@ pub fn parseRequest(allocator: std.mem.Allocator, raw_line: []const u8) ParseErr
         if (!has_tid) {
             return error.MissingTargetId;
         }
+    } else if (cmd == .window) {
+        const has_url = if (parsed.value.url) |u| u.len > 0 else false;
+        if (!has_url) {
+            return error.MissingUrl;
+        }
     }
 
     return .{
@@ -140,6 +148,7 @@ pub const PingResponse = struct {
     idleExitMs: u64,
     uptimeMs: i64,
     browserWrapper: ?[]const []const u8 = null,
+    browserArgs: ?[]const []const u8 = null,
 };
 
 pub const ListResponse = struct {
@@ -147,6 +156,7 @@ pub const ListResponse = struct {
     ok: bool = true,
     apps: []const AppSummary,
     browserWrapper: ?[]const []const u8 = null,
+    browserArgs: ?[]const []const u8 = null,
 };
 
 pub const LaunchResponse = struct {
@@ -158,6 +168,16 @@ pub const LaunchResponse = struct {
     targetId: []const u8,
     reused: bool = false,
     windowIdentity: ?[]const u8 = null,
+};
+
+pub const WindowResponse = struct {
+    v: u32 = PROTOCOL_VERSION,
+    ok: bool = true,
+    targetId: []const u8,
+};
+
+pub const WindowClosedEvent = struct {
+    event: []const u8 = "closed",
 };
 
 pub const OkResponse = struct {
@@ -191,7 +211,9 @@ pub const ClientResponse = struct {
     targetId: ?[]const u8 = null,
     reused: ?bool = null,
     browserWrapper: ?[]const []const u8 = null,
+    browserArgs: ?[]const []const u8 = null,
     windowIdentity: ?[]const u8 = null,
+    event: ?[]const u8 = null,
 };
 
 /// Encode any response or request struct as a single newline-terminated JSON line.
@@ -232,6 +254,14 @@ pub fn encodeLaunchRequest(
         .files = if (files.len > 0) files else null,
     };
     return encodeLine(allocator, req);
+}
+
+pub fn encodeWindowRequest(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
+    return encodeLine(allocator, Request{
+        .v = PROTOCOL_VERSION,
+        .cmd = "window",
+        .url = url,
+    });
 }
 
 /// Environment variable names forwarded by default from launchers to the daemon.
@@ -380,11 +410,21 @@ test "protocol: rejects bad version, unknown command, missing launch target, emp
     try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"v\":1,\"cmd\":\"launch\",\"configPath\":\"\"}"));
     try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\"}"));
     try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"\"}"));
+    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"v\":1,\"cmd\":\"window\"}"));
+    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"v\":1,\"cmd\":\"window\",\"url\":\"\"}"));
     {
         var r = try parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"PAGE-1\"}");
         defer r.deinit();
         try std.testing.expectEqual(Command.close, r.command);
         try std.testing.expectEqualStrings("PAGE-1", r.value().targetId.?);
+    }
+    {
+        const line = try encodeWindowRequest(alloc, "http://localhost:12345/page.html");
+        defer alloc.free(line);
+        var r = try parseRequest(alloc, line);
+        defer r.deinit();
+        try std.testing.expectEqual(Command.window, r.command);
+        try std.testing.expectEqualStrings("http://localhost:12345/page.html", r.value().url.?);
     }
 }
 
@@ -517,5 +557,16 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         defer parsed.deinit();
         try std.testing.expectEqual(@as(?[]const u8, null), parsed.value.windowIdentity);
         try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);
+        try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserArgs);
+    }
+
+    // WindowClosedEvent encodes the expected JSON line
+    {
+        const line = try encodeLine(alloc, WindowClosedEvent{});
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings("{\"event\":\"closed\"}\n", line);
+        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, line, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("closed", parsed.value.event.?);
     }
 }

@@ -36,6 +36,7 @@ const protocol = @import("protocol.zig");
 const origin_mod = @import("origin.zig");
 const idle_mod = @import("idle.zig");
 const socket_util = @import("socket_util.zig");
+const window_url = @import("window_url.zig");
 const cdp_host_mod = @import("cdp_host.zig");
 const CdpHost = cdp_host_mod.CdpHost;
 const ws_conn_mod = @import("ws_conn.zig");
@@ -55,6 +56,9 @@ pub const Options = struct {
     /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
     /// (empty string disables an env-configured wrapper).
     browser_wrapper: ?[]const u8 = null,
+    /// Optional extra browser arguments (same argv syntax as the wrapper),
+    /// overriding `AEROGEL_BROWSER_ARGS` and appended after aerogel's own args.
+    browser_args: ?[]const u8 = null,
 };
 
 const TargetEntry = struct {
@@ -221,6 +225,43 @@ const PendingLaunch = struct {
 };
 
 
+const PendingWindowStage = enum {
+    get_targets,
+    waiting_target,
+};
+
+const PendingWindow = struct {
+    allocator: std.mem.Allocator,
+    client_fd: platform.Handle,
+    client_disconnected: bool = false,
+    url: []u8,
+    existing_targets: std.StringHashMap(void),
+    stage: PendingWindowStage = .get_targets,
+    pending_cdp_id: u32 = 0,
+    deadline_ms: i64,
+
+    fn closeClient(self: *PendingWindow) void {
+        if (platform.handle.isValid(self.client_fd)) {
+            platform.handle.close(self.client_fd);
+            self.client_fd = platform.invalid_handle;
+        }
+    }
+
+    fn deinit(self: *PendingWindow) void {
+        self.closeClient();
+        var it = self.existing_targets.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.existing_targets.deinit();
+        self.allocator.free(self.url);
+        self.allocator.destroy(self);
+    }
+};
+
+const ExternalWindow = struct {
+    target_id: []u8,
+    fd: platform.Handle,
+};
+
 /// Append positional `argv` files when the app config opts in via
 /// `"launch": { "grantArgFiles": "read" | "read_write" }`. Default is `none`.
 /// Paths resolve against the launcher-provided `cwd`; the daemon probes and
@@ -309,6 +350,7 @@ pub const Daemon = struct {
     paths: socket_util.RuntimePaths,
     profile_dir: []u8,
     browser_wrapper_argv: ?[][]const u8 = null,
+    browser_args_argv: ?[][]const u8 = null,
 
     http_server: *HTTPServer,
     http_port: u16,
@@ -328,6 +370,9 @@ pub const Daemon = struct {
     target_to_slug: std.StringHashMap([]u8),
     pending_unloads: std.ArrayList(*DaemonApp) = .empty,
     pending_launches: std.ArrayList(*PendingLaunch) = .empty,
+    pending_windows: std.ArrayList(*PendingWindow) = .empty,
+    external_windows: std.ArrayList(ExternalWindow) = .empty,
+    helper_pids: std.ArrayList(platform.process.Pid) = .empty,
     ws_conns: std.ArrayList(*WsConn) = .empty,
     next_conn_id: u64 = 1,
 
@@ -354,6 +399,9 @@ pub const Daemon = struct {
 
         const browser_wrapper_argv = try wrapper_mod.parseAndResolve(allocator, io, process_init.environ_map, options.browser_wrapper);
         errdefer if (browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
+
+        const browser_args_argv = try wrapper_mod.parseArgsFromEnv(allocator, process_init.environ_map, options.browser_args);
+        errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
         const control_fd = try socket_util.listenControl(allocator, paths.socket);
         errdefer {
@@ -397,6 +445,7 @@ pub const Daemon = struct {
             .paths = paths,
             .profile_dir = profile_dir,
             .browser_wrapper_argv = browser_wrapper_argv,
+            .browser_args_argv = browser_args_argv,
             .http_server = http_server,
             .http_port = http_server.port,
             .http_listen_fd = http_listen_fd,
@@ -418,6 +467,7 @@ pub const Daemon = struct {
             .on_browser_disconnected = onBrowserDisconnected,
             .on_response = onCdpResponse,
             .on_target_attached = onTargetAttached,
+            .on_target_info = onTargetInfo,
         });
 
         self.http = try http_conn.Engine.init(allocator, io, http_server, self, onWorkerNotify);
@@ -494,11 +544,13 @@ pub const Daemon = struct {
             self.flushBridgeQueues();
             self.reapClosedWsConns();
             self.reapPendingUnloads();
+            self.reapHelperPids();
             self.sweepPendingLaunches();
+            self.sweepPendingWindows();
             self.http.sweep();
 
             const now = time_mod.milliTimestamp();
-            if (self.pending_launches.items.len == 0 and self.idle_timer.shouldExit(now)) {
+            if (self.pending_launches.items.len == 0 and self.pending_windows.items.len == 0 and self.idle_timer.shouldExit(now)) {
                 log_mod.logger.info("Idle timeout reached with no open windows; exiting cleanly", .{});
                 break;
             }
@@ -523,8 +575,21 @@ pub const Daemon = struct {
             }
             try self.http.appendPollFds(&pollfds, self.allocator);
 
+            const pw_start = pollfds.items.len;
+            const pw_count = self.pending_windows.items.len;
+            for (self.pending_windows.items) |pw| {
+                const fd = if (!pw.client_disconnected and platform.handle.isValid(pw.client_fd)) pw.client_fd else platform.invalid_handle;
+                try pollfds.append(self.allocator, pollFd(fd, if (platform.handle.isValid(fd)) POLL.IN else 0));
+            }
+
+            const ew_start = pollfds.items.len;
+            const ew_count = self.external_windows.items.len;
+            for (self.external_windows.items) |ew| {
+                try pollfds.append(self.allocator, pollFd(ew.fd, POLL.IN));
+            }
+
             const timeout_ms: i32 = blk: {
-                if (self.pending_launches.items.len > 0) break :blk 50;
+                if (self.pending_launches.items.len > 0 or self.pending_windows.items.len > 0) break :blk 50;
                 const rem = self.idle_timer.remainingMs(now) orelse break :blk 200;
                 break :blk @intCast(@min(@as(u64, 200), @max(@as(u64, 1), rem)));
             };
@@ -565,7 +630,11 @@ pub const Daemon = struct {
                 self.http.acceptReady();
             }
 
-            // 4. CDP pipe (events & crash detection).
+            // 4. External/pending window control connections.
+            self.processPendingWindowPolls(pollfds.items, pw_start, pw_count);
+            self.processExternalWindowPolls(pollfds.items, ew_start, ew_count);
+
+            // 5. CDP pipe (events & crash detection).
             if (cdp_idx) |cidx| {
                 const rev = pollfds.items[cidx].revents;
                 if ((rev & (POLL.IN | POLL.HUP | POLL.ERR)) != 0) {
@@ -573,7 +642,7 @@ pub const Daemon = struct {
                 }
             }
 
-            // 5. Control Unix socket.
+            // 6. Control Unix socket.
             if ((pollfds.items[0].revents & POLL.IN) != 0) {
                 while (true) {
                     const client_fd = platform.ipc.accept(self.control_fd) orelse break;
@@ -699,9 +768,167 @@ pub const Daemon = struct {
         }
     }
 
+    fn findExternalWindowIndex(self: *const Daemon, target_id: []const u8) ?usize {
+        for (self.external_windows.items, 0..) |ew, i| {
+            if (std.mem.eql(u8, ew.target_id, target_id)) return i;
+        }
+        return null;
+    }
+
+    fn writeBestEffort(fd: platform.Handle, bytes: []const u8) bool {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = platform.handle.write(fd, bytes[off..]) catch return false;
+            if (n == 0) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    fn sendClosedAndClose(fd: platform.Handle) void {
+        if (!platform.handle.isValid(fd)) return;
+        _ = writeBestEffort(fd, "{\"event\":\"closed\"}\n");
+        platform.handle.close(fd);
+    }
+
+    fn reapHelperPids(self: *Daemon) void {
+        var i: usize = 0;
+        while (i < self.helper_pids.items.len) {
+            if (platform.process.hasExited(self.helper_pids.items[i])) {
+                _ = self.helper_pids.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn closeExternalWindowByIndex(self: *Daemon, idx: usize, notify_client: bool) void {
+        const now = time_mod.milliTimestamp();
+        const ew = self.external_windows.swapRemove(idx);
+        defer self.allocator.free(ew.target_id);
+        self.idle_timer.onWindowClosed(now);
+        if (notify_client) {
+            sendClosedAndClose(ew.fd);
+        } else if (platform.handle.isValid(ew.fd)) {
+            platform.handle.close(ew.fd);
+        }
+        log_mod.logger.info("[daemon] External window closed targetId={s} ({d} total)", .{
+            ew.target_id, self.idle_timer.active_windows,
+        });
+    }
+
+    fn closeAllExternalWindows(self: *Daemon) void {
+        while (self.external_windows.items.len > 0) {
+            self.closeExternalWindowByIndex(self.external_windows.items.len - 1, true);
+        }
+    }
+
+    fn failPendingWindow(self: *Daemon, pw: *PendingWindow, code: []const u8, msg: []const u8) void {
+        if (!pw.client_disconnected and platform.handle.isValid(pw.client_fd)) {
+            self.writeError(pw.client_fd, code, msg);
+        }
+        pw.deinit();
+    }
+
+    fn failAllPendingWindows(self: *Daemon, code: []const u8, msg: []const u8) void {
+        if (self.pending_windows.items.len == 0) return;
+        const batch = self.pending_windows.toOwnedSlice(self.allocator) catch return;
+        defer self.allocator.free(batch);
+        for (batch) |pw| self.failPendingWindow(pw, code, msg);
+    }
+
+    fn sweepPendingWindows(self: *Daemon) void {
+        const now = time_mod.milliTimestamp();
+        var i: usize = 0;
+        while (i < self.pending_windows.items.len) {
+            const pw = self.pending_windows.items[i];
+            if (now >= pw.deadline_ms) {
+                _ = self.pending_windows.swapRemove(i);
+                self.failPendingWindow(pw, "window_open_failed", "Timeout");
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn isClientDisconnected(fd: platform.Handle, rev: i16) bool {
+        const POLL = platform.event.POLL;
+        if ((rev & (POLL.ERR | POLL.HUP | POLL.NVAL)) != 0) return true;
+        if ((rev & POLL.IN) != 0) {
+            var buf: [256]u8 = undefined;
+            while (true) {
+                const n = platform.handle.read(fd, &buf) catch |err| {
+                    if (err == error.WouldBlock) return false;
+                    return true;
+                };
+                if (n == 0) return true;
+            }
+        }
+        return false;
+    }
+
+    fn processPendingWindowPolls(
+        self: *Daemon,
+        pollfds: []const platform.event.PollFd,
+        start: usize,
+        count: usize,
+    ) void {
+        var i: usize = 0;
+        while (i < count and start + i < pollfds.len and i < self.pending_windows.items.len) : (i += 1) {
+            const pw = self.pending_windows.items[i];
+            if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) continue;
+            const rev = pollfds[start + i].revents;
+            if (rev == 0) continue;
+            if (isClientDisconnected(pw.client_fd, rev)) {
+                pw.client_disconnected = true;
+                pw.closeClient();
+            }
+        }
+    }
+
+    fn processExternalWindowPolls(
+        self: *Daemon,
+        pollfds: []const platform.event.PollFd,
+        start: usize,
+        count: usize,
+    ) void {
+        const cdp = @import("../protocol/cdp.zig");
+        var to_close: std.ArrayList(usize) = .empty;
+        defer to_close.deinit(self.allocator);
+
+        var i: usize = 0;
+        while (i < count and start + i < pollfds.len and i < self.external_windows.items.len) : (i += 1) {
+            const rev = pollfds[start + i].revents;
+            if (rev == 0) continue;
+            if (isClientDisconnected(self.external_windows.items[i].fd, rev)) {
+                to_close.append(self.allocator, i) catch {};
+            }
+        }
+
+        // Remove in descending index order so swapRemove never invalidates earlier indices.
+        var j = to_close.items.len;
+        while (j > 0) {
+            j -= 1;
+            const idx = to_close.items[j];
+            if (idx >= self.external_windows.items.len) continue;
+            const tid = self.external_windows.items[idx].target_id;
+            if (self.cdp.isAlive()) {
+                _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
+                    .targetId = tid,
+                }) catch {};
+            }
+            self.closeExternalWindowByIndex(idx, false);
+        }
+    }
+
     fn removeTarget(self: *Daemon, target_id: []const u8) void {
         const now = time_mod.milliTimestamp();
-        const kv = self.target_to_slug.fetchRemove(target_id) orelse return;
+        const kv = self.target_to_slug.fetchRemove(target_id) orelse {
+            if (self.findExternalWindowIndex(target_id)) |idx| {
+                self.closeExternalWindowByIndex(idx, true);
+            }
+            return;
+        };
         const slug = kv.value;
         defer self.allocator.free(kv.key);
         defer self.allocator.free(slug);
@@ -760,6 +987,8 @@ pub const Daemon = struct {
         }
         for (to_unload.items) |app| self.detachApp(app);
         self.failAllPendingLaunches("browser_disconnected", "Chromium disconnected during launch");
+        self.failAllPendingWindows("browser_disconnected", "Chromium disconnected while opening window");
+        self.closeAllExternalWindows();
         self.idle_timer.onAllWindowsLost(now);
     }
 
@@ -857,18 +1086,182 @@ pub const Daemon = struct {
         self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
     }
 
-    fn onCdpResponse(ctx: *anyopaque, id: u32, raw_json: []const u8) void {
+    fn onTargetInfo(
+        ctx: *anyopaque,
+        target_id: []const u8,
+        target_type: []const u8,
+        url: []const u8,
+    ) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, target_type, "page")) return;
+        if (target_id.len == 0 or url.len == 0) return;
+        if (self.target_to_slug.contains(target_id)) return;
+        if (self.findExternalWindowIndex(target_id) != null) return;
+
         var idx_opt: ?usize = null;
-        for (self.pending_launches.items, 0..) |pl, i| {
-            if (pl.pending_cdp_id != 0 and pl.pending_cdp_id == id) {
+        for (self.pending_windows.items, 0..) |pw, i| {
+            if (pw.stage != .waiting_target) continue;
+            if (pw.existing_targets.contains(target_id)) continue;
+            if (window_url.windowUrlMatches(pw.url, url)) {
                 idx_opt = i;
                 break;
             }
         }
         const idx = idx_opt orelse return;
-        const pl = self.pending_launches.swapRemove(idx);
-        self.advancePendingLaunch(pl, raw_json);
+        const pw = self.pending_windows.swapRemove(idx);
+        defer pw.deinit();
+
+        if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) {
+            const cdp = @import("../protocol/cdp.zig");
+            if (self.cdp.isAlive()) {
+                _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
+                    .targetId = target_id,
+                }) catch {};
+            }
+            return;
+        }
+
+        const owned_tid = self.allocator.dupe(u8, target_id) catch {
+            self.writeError(pw.client_fd, "oom", "OutOfMemory");
+            return;
+        };
+
+        const reply = protocol.encodeLine(self.allocator, protocol.WindowResponse{
+            .targetId = owned_tid,
+        }) catch {
+            self.allocator.free(owned_tid);
+            self.writeError(pw.client_fd, "oom", "OutOfMemory");
+            return;
+        };
+        defer self.allocator.free(reply);
+
+        if (!writeBestEffort(pw.client_fd, reply)) {
+            const cdp = @import("../protocol/cdp.zig");
+            if (self.cdp.isAlive()) {
+                _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
+                    .targetId = owned_tid,
+                }) catch {};
+            }
+            self.allocator.free(owned_tid);
+            return;
+        }
+
+        const fd = pw.client_fd;
+        pw.client_fd = platform.invalid_handle;
+        self.external_windows.append(self.allocator, .{
+            .target_id = owned_tid,
+            .fd = fd,
+        }) catch {
+            const cdp = @import("../protocol/cdp.zig");
+            if (self.cdp.isAlive()) {
+                _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
+                    .targetId = owned_tid,
+                }) catch {};
+            }
+            platform.handle.close(fd);
+            self.allocator.free(owned_tid);
+            return;
+        };
+        self.idle_timer.onWindowOpened();
+        log_mod.logger.info("[daemon] Opened external app window targetId={s} url={s} ({d} total)", .{
+            owned_tid, pw.url, self.idle_timer.active_windows,
+        });
+    }
+
+    fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const u8) void {
+        if (pw.stage != .get_targets) return;
+        const cdp = @import("../protocol/cdp.zig");
+        const Parsed = struct {
+            result: ?cdp.GetTargetsResult = null,
+            @"error": ?cdp.CdpErrorDetail = null,
+        };
+        const parsed = std.json.parseFromSlice(Parsed, self.allocator, raw_json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            self.failPendingWindow(pw, "window_open_failed", "InvalidCdpResponse");
+            return;
+        };
+        defer parsed.deinit();
+
+        if (parsed.value.@"error") |e| {
+            self.failPendingWindow(pw, "window_open_failed", e.message orelse "GetTargetsFailed");
+            return;
+        }
+
+        if (parsed.value.result) |res| {
+            for (res.targetInfos) |ti| {
+                if (ti.targetId.len == 0) continue;
+                const key = self.allocator.dupe(u8, ti.targetId) catch {
+                    self.failPendingWindow(pw, "oom", "OutOfMemory");
+                    return;
+                };
+                const gop = pw.existing_targets.getOrPut(key) catch {
+                    self.allocator.free(key);
+                    self.failPendingWindow(pw, "oom", "OutOfMemory");
+                    return;
+                };
+                if (gop.found_existing) self.allocator.free(key);
+            }
+        }
+
+        if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) {
+            pw.deinit();
+            return;
+        }
+
+        const browser_path = self.cdp.browser_path orelse {
+            self.failPendingWindow(pw, "browser_not_running", "Browser path unavailable");
+            return;
+        };
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const udir_arg = std.fmt.allocPrint(a, "--user-data-dir={s}", .{self.profile_dir}) catch {
+            self.failPendingWindow(pw, "oom", "OutOfMemory");
+            return;
+        };
+        const app_arg = std.fmt.allocPrint(a, "--app={s}", .{pw.url}) catch {
+            self.failPendingWindow(pw, "oom", "OutOfMemory");
+            return;
+        };
+        // Spawn the browser directly (NOT through the wrapper) so it hands the
+        // URL off to the already-running daemon browser and exits.
+        const argv = [_][]const u8{ browser_path, udir_arg, app_arg };
+        log_mod.logger.info("[daemon] Opening external app window: {s} --user-data-dir={s} --app={s}", .{
+            browser_path, self.profile_dir, pw.url,
+        });
+        const pid = platform.process.spawnBackground(a, browser_path, &argv, self.paths.log) catch |err| {
+            self.failPendingWindow(pw, "window_open_failed", @errorName(err));
+            return;
+        };
+        self.helper_pids.append(self.allocator, pid) catch {};
+
+        pw.stage = .waiting_target;
+        pw.pending_cdp_id = 0;
+        self.pending_windows.append(self.allocator, pw) catch {
+            self.failPendingWindow(pw, "oom", "OutOfMemory");
+            return;
+        };
+    }
+
+    fn onCdpResponse(ctx: *anyopaque, id: u32, raw_json: []const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        for (self.pending_launches.items, 0..) |pl, i| {
+            if (pl.pending_cdp_id != 0 and pl.pending_cdp_id == id) {
+                const taken = self.pending_launches.swapRemove(i);
+                self.advancePendingLaunch(taken, raw_json);
+                return;
+            }
+        }
+        for (self.pending_windows.items, 0..) |pw, i| {
+            if (pw.pending_cdp_id != 0 and pw.pending_cdp_id == id) {
+                const taken = self.pending_windows.swapRemove(i);
+                self.advancePendingWindow(taken, raw_json);
+                return;
+            }
+        }
     }
 
     fn sendCreateTarget(self: *Daemon, pl: *PendingLaunch) !void {
@@ -1301,8 +1694,68 @@ pub const Daemon = struct {
             .launch => {
                 owns_fd = !self.handleLaunch(fd, parsed.value());
             },
+            .window => {
+                owns_fd = !self.handleWindow(fd, parsed.value());
+            },
             .close => self.handleClose(fd, parsed.value()),
         }
+    }
+
+    fn handleWindow(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) bool {
+        const url = req.url orelse {
+            self.writeError(fd, "bad_request", "MissingUrl");
+            return false;
+        };
+        window_url.validateWindowUrl(url, self.http_port) catch |err| {
+            const msg: []const u8 = switch (err) {
+                error.ForbiddenDaemonPort => "Window URL must not target the daemon's own port",
+                error.UnsupportedScheme => "Window URL must use the http scheme",
+                error.ForbiddenHost => "Window URL host must be localhost, 127.0.0.1, or *.localhost",
+                else => @errorName(err),
+            };
+            self.writeError(fd, "invalid_url", msg);
+            return false;
+        };
+
+        self.ensureBrowserAlive() catch |err| {
+            self.writeError(fd, "browser_start_failed", @errorName(err));
+            return false;
+        };
+
+        platform.handle.setNonBlocking(fd);
+
+        const url_owned = self.allocator.dupe(u8, url) catch {
+            self.writeError(fd, "oom", "OutOfMemory");
+            return false;
+        };
+        const pw = self.allocator.create(PendingWindow) catch {
+            self.allocator.free(url_owned);
+            self.writeError(fd, "oom", "OutOfMemory");
+            return false;
+        };
+        pw.* = .{
+            .allocator = self.allocator,
+            .client_fd = fd,
+            .url = url_owned,
+            .existing_targets = std.StringHashMap(void).init(self.allocator),
+            .stage = .get_targets,
+            .deadline_ms = time_mod.milliTimestamp() + 15_000,
+        };
+
+        const cdp_id = self.cdp.sendAsync("Target.getTargets", null, null) catch |err| {
+            pw.client_fd = platform.invalid_handle;
+            pw.deinit();
+            self.writeError(fd, "window_open_failed", @errorName(err));
+            return false;
+        };
+        pw.pending_cdp_id = cdp_id;
+        self.pending_windows.append(self.allocator, pw) catch {
+            pw.client_fd = platform.invalid_handle;
+            pw.deinit();
+            self.writeError(fd, "oom", "OutOfMemory");
+            return false;
+        };
+        return true;
     }
 
     fn writeJson(self: *Daemon, fd: platform.Handle, payload: anytype) void {
@@ -1329,6 +1782,7 @@ pub const Daemon = struct {
             .idleExitMs = self.options.idle_timeout_ms,
             .uptimeMs = @max(0, now - self.started_at_ms),
             .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
+            .browserArgs = if (self.browser_args_argv) |a| a else null,
         });
     }
 
@@ -1337,7 +1791,7 @@ pub const Daemon = struct {
             self.writeError(fd, "bad_request", "MissingTargetId");
             return;
         };
-        if (!self.target_to_slug.contains(tid)) {
+        if (!self.target_to_slug.contains(tid) and self.findExternalWindowIndex(tid) == null) {
             self.writeError(fd, "not_found", "Unknown targetId");
             return;
         }
@@ -1377,6 +1831,7 @@ pub const Daemon = struct {
         self.writeJson(fd, protocol.ListResponse{
             .apps = summaries.items,
             .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
+            .browserArgs = if (self.browser_args_argv) |ba| ba else null,
         });
     }
 
@@ -1388,6 +1843,7 @@ pub const Daemon = struct {
             self.profile_dir,
             self.options.browser_path,
             if (self.browser_wrapper_argv) |w| w else null,
+            if (self.browser_args_argv) |a| a else null,
         );
     }
 
@@ -1811,6 +2267,11 @@ pub const Daemon = struct {
 
         self.failAllPendingLaunches("daemon_shutdown", "Daemon shutting down");
         self.pending_launches.deinit(allocator);
+        self.failAllPendingWindows("daemon_shutdown", "Daemon shutting down");
+        self.pending_windows.deinit(allocator);
+        self.closeAllExternalWindows();
+        self.external_windows.deinit(allocator);
+        self.helper_pids.deinit(allocator);
         self.cdp.deinit();
 
         for (self.ws_conns.items) |conn| conn.deinit();
@@ -1844,6 +2305,7 @@ pub const Daemon = struct {
         self.http_server.deinit();
         self.wake.deinit();
         if (self.browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
+        if (self.browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
         allocator.free(self.profile_dir);
         self.paths.deinit(allocator);
         allocator.destroy(self);
@@ -2284,4 +2746,100 @@ test "daemon: config launch.grantArgFiles defaults to none and caps positional a
         try std.testing.expectEqual(@as(usize, 1), entries.items.len);
         try std.testing.expect(entries.items[0].read and !entries.items[0].write);
     }
+}
+
+test "daemon: external window lifecycle updates idle timer and sends closed event" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sock_path = "/tmp/aerogel-test-ext-win.sock";
+    platform.ipc.removeEndpoint(alloc, sock_path);
+    defer platform.ipc.removeEndpoint(alloc, sock_path);
+
+    const listener = try platform.ipc.listen(alloc, sock_path);
+    defer platform.handle.close(listener);
+    const client_fd = try platform.ipc.connect(sock_path);
+    defer platform.handle.close(client_fd);
+    const server_fd = platform.ipc.accept(listener) orelse return error.AcceptFailed;
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+
+    var d = Daemon{
+        .allocator = alloc,
+        .io = io,
+        .environ_map = &env,
+        .options = .{},
+        .paths = .{
+            .dir = try alloc.dupe(u8, "/tmp"),
+            .socket = try alloc.dupe(u8, sock_path),
+            .lock = try alloc.dupe(u8, "/tmp/aerogel-test-ext-win.lock"),
+            .log = try alloc.dupe(u8, "/tmp/aerogel-test-ext-win.log"),
+        },
+        .profile_dir = try alloc.dupe(u8, "/tmp/aerogel-test-ext-win-profile"),
+        .http_server = undefined,
+        .http_port = 23456,
+        .cdp = undefined,
+        .http = undefined,
+        .apps_by_slug = std.StringHashMap(*DaemonApp).init(alloc),
+        .apps_by_config = std.StringHashMap(*DaemonApp).init(alloc),
+        .target_to_slug = std.StringHashMap([]u8).init(alloc),
+        .idle_timer = idle_mod.IdleTimer.init(5000, 100),
+        .started_at_ms = 100,
+    };
+    defer {
+        d.failAllPendingWindows("test", "cleanup");
+        d.pending_windows.deinit(alloc);
+        d.closeAllExternalWindows();
+        d.external_windows.deinit(alloc);
+        d.helper_pids.deinit(alloc);
+        d.apps_by_slug.deinit();
+        d.apps_by_config.deinit();
+        d.target_to_slug.deinit();
+        alloc.free(d.profile_dir);
+        d.paths.deinit(alloc);
+    }
+
+    const pw = try alloc.create(PendingWindow);
+    pw.* = .{
+        .allocator = alloc,
+        .client_fd = server_fd,
+        .url = try alloc.dupe(u8, "http://localhost:45678/page.html"),
+        .existing_targets = std.StringHashMap(void).init(alloc),
+        .stage = .waiting_target,
+        .deadline_ms = 9999999999,
+    };
+    try pw.existing_targets.put(try alloc.dupe(u8, "OLD-TARGET"), {});
+    try d.pending_windows.append(alloc, pw);
+
+    // Pre-existing target and wrong URL are ignored.
+    Daemon.onTargetInfo(&d, "OLD-TARGET", "page", "http://localhost:45678/page.html");
+    Daemon.onTargetInfo(&d, "NEW-OTHER", "page", "http://localhost:45678/other.html");
+    Daemon.onTargetInfo(&d, "NEW-IFRAME", "iframe", "http://localhost:45678/page.html");
+    try std.testing.expectEqual(@as(usize, 1), d.pending_windows.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.idle_timer.active_windows);
+
+    // Matching new page target completes the open and counts for idle exit.
+    Daemon.onTargetInfo(&d, "NEW-PAGE-1", "page", "http://localhost:45678/page.html#ready");
+    try std.testing.expectEqual(@as(usize, 0), d.pending_windows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), d.external_windows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), d.idle_timer.active_windows);
+    try std.testing.expect(!d.idle_timer.shouldExit(100_000));
+
+    const open_line = (try protocol.readLineFd(alloc, client_fd, 4096)).?;
+    defer alloc.free(open_line);
+    const open_parsed = try std.json.parseFromSlice(protocol.ClientResponse, alloc, open_line, .{ .ignore_unknown_fields = true });
+    defer open_parsed.deinit();
+    try std.testing.expect(open_parsed.value.ok);
+    try std.testing.expectEqualStrings("NEW-PAGE-1", open_parsed.value.targetId.?);
+
+    // Target destruction sends {"event":"closed"} and decrements idle count.
+    d.removeTarget("NEW-PAGE-1");
+    try std.testing.expectEqual(@as(usize, 0), d.external_windows.items.len);
+    try std.testing.expectEqual(@as(usize, 0), d.idle_timer.active_windows);
+
+    const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096)).?;
+    defer alloc.free(closed_line);
+    try std.testing.expectEqualStrings("{\"event\":\"closed\"}", closed_line);
+    try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096));
 }
