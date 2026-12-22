@@ -219,19 +219,86 @@ pub fn formatWindowIdentity(allocator: std.mem.Allocator, app_id: []const u8) ![
     return std.fmt.allocPrint(allocator, "chrome-{s}-Default", .{app_id});
 }
 
-/// Look inside Chromium's profile directory for an existing installed PWA App ID (32-character hash).
-pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8) !?[]const u8 {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const manifest_res_path = std.fmt.bufPrint(&path_buf, "{s}/Default/Web Applications/Manifest Resources", .{profile_dir}) catch return null;
+/// The manifest id a page URL installs under: its origin plus "/" (what our installs use).
+pub fn manifestIdForUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
+    const parsed = std.Uri.parse(url) catch return error.InvalidUrl;
+    const host = if (parsed.host) |h| h.percent_encoded else return error.InvalidUrl;
+    if (parsed.port) |p| return std.fmt.allocPrint(allocator, "{s}://{s}:{d}/", .{ parsed.scheme, host, p });
+    return std.fmt.allocPrint(allocator, "{s}://{s}/", .{ parsed.scheme, host });
+}
 
-    var dir = std.Io.Dir.openDirAbsolute(io, manifest_res_path, .{ .iterate = true }) catch return null;
+/// Chromium's app id can be computed (`appIdFromManifestId`), but that hash is a Chromium
+/// internal, so installs also learn the id: the app directory Chromium creates under "Manifest
+/// Resources" is the new one. Learned ids are recorded per manifest id in `aerogel-web-apps.tsv`
+/// inside the profile, as a fallback in case the hash ever changes.
+fn manifestResourcesPath(allocator: std.mem.Allocator, profile_dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/Default/Web Applications/Manifest Resources", .{profile_dir});
+}
+
+/// Names of the app directories Chromium has in this profile right now.
+pub fn listAppDirs(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const path = try manifestResourcesPath(allocator, profile_dir);
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return out.items;
     defer dir.close(io);
-
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind == .directory and entry.name.len == 32) {
-            return try allocator.dupe(u8, entry.name);
+        if (entry.kind == .directory) try out.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    return out.items;
+}
+
+/// Waits (up to about 5 s) for an app directory that is not in `before`, the one our install made.
+pub fn awaitNewAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8, before: []const []const u8) !?[]const u8 {
+    var attempt: usize = 0;
+    while (attempt < 25) : (attempt += 1) {
+        for (try listAppDirs(allocator, io, profile_dir)) |name| {
+            if (!containsName(before, name)) return name;
         }
+        time_mod.sleepMs(200);
+    }
+    return null;
+}
+
+fn containsName(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+const app_map_file = "aerogel-web-apps.tsv";
+
+/// Records `manifest_id` -> `app_id` in the profile (replacing any earlier record for it).
+pub fn recordAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8, manifest_id: []const u8, app_id: []const u8) !void {
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ profile_dir, app_map_file });
+    const old = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch "";
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var lines = std.mem.splitScalar(u8, old, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, manifest_id) and line.len > manifest_id.len and line[manifest_id.len] == '\t') continue;
+        try out.writer.print("{s}\n", .{line});
+    }
+    try out.writer.print("{s}\t{s}\n", .{ manifest_id, app_id });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+}
+
+/// The app id for `manifest_id` if Chromium has that app in this profile: the computed id when
+/// its directory exists, otherwise the recorded one.
+pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8, manifest_id: []const u8) !?[]const u8 {
+    const computed = appIdFromManifestId(manifest_id);
+    if (isAppInstalled(io, profile_dir, &computed)) return try allocator.dupe(u8, &computed);
+
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ profile_dir, app_map_file });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        if (!std.mem.eql(u8, line[0..tab], manifest_id)) continue;
+        const app_id = line[tab + 1 ..];
+        const res = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ try manifestResourcesPath(allocator, profile_dir), app_id });
+        var dir = std.Io.Dir.openDirAbsolute(io, res, .{}) catch return null;
+        dir.close(io);
+        return app_id;
     }
     return null;
 }
@@ -296,6 +363,7 @@ pub fn performHeadlessInstall(
     // Wait for page to load manifest
     time_mod.sleepMs(600);
 
+    const before = try listAppDirs(allocator, io, profile_dir);
     var installed = false;
     var attempt: usize = 0;
     while (attempt < 8) : (attempt += 1) {
@@ -320,8 +388,9 @@ pub fn performHeadlessInstall(
     spawned.kill();
     _ = spawned.wait() catch {};
 
-    // Check disk for registered app_id
-    if (try findInstalledAppId(allocator, io, profile_dir)) |app_id| {
+    // The app directory that appeared during this install is the app's id.
+    if (try awaitNewAppId(allocator, io, profile_dir, before)) |app_id| {
+        try recordAppId(allocator, io, profile_dir, manifest_id, app_id);
         log_mod.logger.info("PWA installed successfully with App ID: {s}", .{app_id});
         return app_id;
     }
