@@ -217,13 +217,13 @@ pub fn inspectPackage(allocator: std.mem.Allocator, io: std.Io, path: []const u8
         else
             "0.0%";
 
-        const cat_str = mime.getFileCategory(e.name);
+        const cat_str = mime.fileKind(e.name).label();
         var buf_mode: [16]u8 = undefined;
         const str_mode = std.fmt.bufPrint(&buf_mode, "0o{o:0>3}", .{e.mode}) catch "0o644";
 
         var name_buf: [64]u8 = undefined;
         const disp_name = formatTruncatedName(&name_buf, e.name, 36);
-        const file_col = mime.getFileColor(e.name);
+        const file_col = mime.fileKind(e.name).color();
 
         std.debug.print(
             C_DIM ++ "│" ++ C_RESET ++ " {s}{s:<36}" ++ C_RESET ++ " " ++
@@ -507,13 +507,13 @@ pub fn createPackage(
         else
             "0.0%";
 
-        const cat_str = mime.getFileCategory(f.name);
+        const cat_str = mime.fileKind(f.name).label();
         var buf_mode: [16]u8 = undefined;
         const str_mode = std.fmt.bufPrint(&buf_mode, "0o{o:0>3}", .{f.mode}) catch "0o644";
 
         var name_buf: [64]u8 = undefined;
         const disp_name = formatTruncatedName(&name_buf, f.name, 36);
-        const file_col = mime.getFileColor(f.name);
+        const file_col = mime.fileKind(f.name).color();
 
         std.debug.print(
             C_DIM ++ "│" ++ C_RESET ++ " {s}{s:<36}" ++ C_RESET ++ " " ++
