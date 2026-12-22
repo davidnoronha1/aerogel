@@ -28,6 +28,12 @@ pub fn close(h: windows.HANDLE) void {
     windows.CloseHandle(h);
 }
 
+/// UNVERIFIED: winsock `shutdown(SD_SEND)` is the intended backend; until the
+/// Windows socket layer exists this is a no-op (the close may then reset).
+pub fn shutdownWrite(h: windows.HANDLE) void {
+    _ = h;
+}
+
 pub fn setNonBlocking(h: windows.HANDLE) void {
     _ = h;
 }

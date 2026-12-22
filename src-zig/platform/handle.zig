@@ -54,6 +54,13 @@ pub fn close(h: Handle) void {
     impl.close(h);
 }
 
+/// Stop sending on a connected socket (FIN) while still allowing reads, so
+/// a peer's unread request bytes can be drained before closing instead of
+/// triggering a reset that could destroy the response. Best effort.
+pub fn shutdownWrite(h: Handle) void {
+    impl.shutdownWrite(h);
+}
+
 /// Put the handle in non-blocking mode (best effort).
 pub fn setNonBlocking(h: Handle) void {
     impl.setNonBlocking(h);

@@ -51,18 +51,20 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | Module | Function(s) | Linux | posix (macOS/BSD) | Windows | Generic fallback |
 |---|---|---|---|---|---|
 | handle | `read`, `write`, `writeAll`, `close`, `setNonBlocking`, `pipe` | libc fd I/O | libc fd I/O | `close` only; rest `Unsupported` | — |
+| handle | `shutdownWrite` (lingering close) | shutdown(SHUT_WR) | shutdown(SHUT_WR) | no-op (winsock `shutdown(SD_SEND)` planned) | — |
 | event | `poll`, `pollFd`, `POLL` | poll | poll | `Unsupported` (WSAPoll planned) | poll |
 | event | `WakeSignal` (`init`/`signal`/`drain`) | eventfd | self-pipe | `Unsupported` (loopback socket pair planned) | self-pipe |
 | fs | `openReadNoFollow`, `openDirNoFollow`, `createExclusive` | O_NOFOLLOW | O_NOFOLLOW | `Unsupported` | O_NOFOLLOW |
 | fs | `fstat` / `stat` (identity, mode, kind, uid) | statx (dev major:minor + inode) | fstat (dev + inode) | `Unsupported` (volume serial + file index planned) | fstat |
 | fs | `pread`, `preadAll`, `writeAll` | pread / write | pread / write | `Unsupported` | — |
 | fs | `sendFileSlice` | sendfile | BSD sendfile (macOS and FreeBSD signatures) | `Unsupported` (TransmitFile planned) | pread + write, one bounded buffer |
+| fs | `adviseWillNeed` (read-ahead hint) | posix_fadvise(WILLNEED) | no-op | no-op | no-op |
 | fs | `copyRange` | copy_file_range | copy_file_range on FreeBSD | `Unsupported` | pread + write |
 | fs | `syncFile`, `syncDir`, `atomicReplace` | fsync, rename | F_FULLFSYNC on macOS, rename | `Unsupported` (FlushFileBuffers, ReplaceFileW/MoveFileExW planned) | fsync, rename |
 | fs | `canonicalize`, `isWritable`, `chmod`, `fchmod`, `unlink`, `symlink` | libc | libc | `Unsupported` | libc |
 | fs | `ensurePrivateDir` | open no-follow + statx, owner + 0700 | open no-follow + fstat, owner + 0700 | `Unsupported` | same as posix |
 | fs | `setExecutable`, `memoryTempDir` | std.Io; `/dev/shm` | std.Io; none | no-op; none | — |
-| ipc | `listen`, `connect`, `accept`, `removeEndpoint` | AF_UNIX | AF_UNIX (FD_CLOEXEC via fcntl where SOCK_CLOEXEC is missing) | `Unsupported` (AF_UNIX or named pipe planned) | AF_UNIX |
+| ipc | `listen`, `connect`, `accept` (any stream listener, incl. the daemon's TCP one; close-on-exec), `removeEndpoint` | AF_UNIX | AF_UNIX (FD_CLOEXEC via fcntl where SOCK_CLOEXEC is missing) | `Unsupported` (AF_UNIX or named pipe planned) | AF_UNIX |
 | ipc | `peerIsSameUser` | SO_PEERCRED | getpeereid | refuses (false) | refuses |
 | ipc | `InstanceLock` | flock | flock | `Unsupported` (named mutex planned) | flock |
 | ipc | `defaultRuntimeDir` | `$XDG_RUNTIME_DIR/aerogel`, else `/tmp/aerogel-<uid>` | same, plus `$TMPDIR/aerogel-<uid>` (per-user on macOS) | `%LOCALAPPDATA%\aerogel\run` | — |

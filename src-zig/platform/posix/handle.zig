@@ -36,6 +36,10 @@ pub fn close(fd: c.fd_t) void {
     _ = c.close(fd);
 }
 
+pub fn shutdownWrite(fd: c.fd_t) void {
+    _ = c.shutdown(fd, c.SHUT.WR);
+}
+
 pub fn setNonBlocking(fd: c.fd_t) void {
     const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
     if (flags < 0) return;

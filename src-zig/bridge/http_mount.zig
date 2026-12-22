@@ -343,6 +343,16 @@ fn responseBody(resp: []const u8) []const u8 {
 }
 
 test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, append, 1GiB sparse" {
+    try fileCapabilityScenario(false);
+}
+
+test "file capability HTTP integration on the daemon's non-blocking event loop" {
+    try fileCapabilityScenario(true);
+}
+
+/// The same requests and expectations against standalone mode's blocking
+/// server and against the daemon's event loop (`daemon/http_conn.zig`).
+fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const pfs = platform.fs;
@@ -396,16 +406,20 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
     try br.setOrigin(orig);
     try srv.setOrigin(orig);
 
+    const http_conn = @import("../daemon/http_conn.zig");
     const ThreadCtx = struct {
         fn run(s: *HTTPServer) void {
             s.run() catch {};
         }
     };
-    var srv_future = try io.concurrent(ThreadCtx.run, .{srv});
-    defer {
+    const loop: ?*http_conn.TestLoop = if (via_event_loop) try http_conn.TestLoop.start(alloc, io, srv) else null;
+    defer if (loop) |l| l.stopAndDestroy();
+    if (loop) |l| try l.run();
+    var srv_future: ?std.Io.Future(void) = if (via_event_loop) null else try io.concurrent(ThreadCtx.run, .{srv});
+    defer if (srv_future) |*f| {
         srv.stop();
-        _ = srv_future.await(io);
-    }
+        _ = f.await(io);
+    };
 
     // 404 unknown token & traversal
     {

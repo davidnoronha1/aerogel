@@ -35,6 +35,7 @@ const cdp_host_mod = @import("cdp_host.zig");
 const CdpHost = cdp_host_mod.CdpHost;
 const ws_conn_mod = @import("ws_conn.zig");
 const WsConn = ws_conn_mod.WsConn;
+const http_conn = @import("http_conn.zig");
 
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 5 * 60 * 1000; // 5 minutes
 /// Explicit small stack size for per-app native worker threads (default is 16 MB).
@@ -370,6 +371,8 @@ pub const Daemon = struct {
     wake: platform.event.WakeSignal = .{},
 
     cdp: CdpHost,
+    /// Non-blocking HTTP connections and the save worker (http_conn.zig).
+    http: http_conn.Engine,
 
     // All state below is owned exclusively by the single event-loop thread.
     apps_by_slug: std.StringHashMap(*DaemonApp),
@@ -442,6 +445,7 @@ pub const Daemon = struct {
             .control_fd = control_fd,
             .wake = wake,
             .cdp = undefined,
+            .http = undefined,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
@@ -456,6 +460,11 @@ pub const Daemon = struct {
             .on_browser_disconnected = onBrowserDisconnected,
             .on_response = onCdpResponse,
         });
+
+        self.http = try http_conn.Engine.init(allocator, io, http_server, self, onWorkerNotify);
+        errdefer self.http.deinit();
+        self.http.released_ctx = self;
+        self.http.released_fn = onHttpSocketReleased;
 
         try http_server.useNamed("daemon_router", self, daemonRouterMiddleware);
 
@@ -488,10 +497,24 @@ pub const Daemon = struct {
             conn.deinit();
             return;
         };
-        // Process any bytes that arrived right after the HTTP 101 headers.
-        if (conn.rx_buf.items.len > 0) {
-            conn.processBufferedFrames();
+        // The 101 head is still in the HTTP connection's output; frames that
+        // arrived with it are processed in `onHttpSocketReleased`, after it.
+    }
+
+    /// The HTTP connection on `fd` was upgraded to a WebSocket: send the 101
+    /// head first, then process frames that arrived with the request.
+    fn onHttpSocketReleased(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
+        for (self.ws_conns.items) |conn| {
+            if (conn.fd != fd or conn.closed) continue;
+            conn.queueRawEncoded(pending) catch {
+                conn.closed = true;
+                return;
+            };
+            if (conn.rx_buf.items.len > 0) conn.processBufferedFrames();
+            return;
         }
+        // Not found: `onWsUpgrade` failed and already closed `fd`.
     }
 
     pub fn run(self: *Daemon) !void {
@@ -513,6 +536,7 @@ pub const Daemon = struct {
             self.reapClosedWsConns();
             self.reapPendingUnloads();
             self.sweepPendingLaunches();
+            self.http.sweep();
 
             const now = time_mod.milliTimestamp();
             if (self.pending_launches.items.len == 0 and self.idle_timer.shouldExit(now)) {
@@ -538,6 +562,7 @@ pub const Daemon = struct {
                 if (conn.hasPendingWrite()) ev |= POLL.OUT;
                 try pollfds.append(self.allocator, pollFd(conn.fd, ev));
             }
+            try self.http.appendPollFds(&pollfds, self.allocator);
 
             const timeout_ms: i32 = blk: {
                 if (self.pending_launches.items.len > 0) break :blk 50;
@@ -555,6 +580,7 @@ pub const Daemon = struct {
             if ((pollfds.items[2].revents & POLL.IN) != 0) {
                 self.wake.drain();
                 self.flushBridgeQueues();
+                self.http.onWake();
             }
 
             // 2. WebSocket connections.
@@ -573,9 +599,11 @@ pub const Daemon = struct {
                 if ((rev & POLL.OUT) != 0) conn.flushWritable();
             }
 
-            // 3. HTTP listener (accept all queued connections synchronously; zero threads spawned).
+            // 3. HTTP connections advance one step each (never block), then
+            //    newly queued connections are accepted.
+            self.http.processReady(pollfds.items);
             if ((pollfds.items[1].revents & POLL.IN) != 0) {
-                self.acceptHttpConnections();
+                self.http.acceptReady();
             }
 
             // 4. CDP pipe (events & crash detection).
@@ -593,17 +621,6 @@ pub const Daemon = struct {
                     self.handleControlClient(client_fd);
                 }
             }
-        }
-    }
-
-    fn acceptHttpConnections(self: *Daemon) void {
-        const listener = if (self.http_server.listener) |*l| l else return;
-        while (true) {
-            const sock = listener.accept(self.io) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => break,
-            };
-            self.http_server.handleConnection(sock) catch {};
         }
     }
 
@@ -1151,6 +1168,7 @@ pub const Daemon = struct {
         for (batch) |app| {
             log_mod.logger.info("[daemon:{s}] Unloading native module (unloadOnClose)", .{app.slug});
             self.closeConnsForBridge(app.bridge);
+            self.http.forgetGrants(app.files);
             app.deinit();
         }
     }
@@ -1658,6 +1676,8 @@ pub const Daemon = struct {
 
         for (self.ws_conns.items) |conn| conn.deinit();
         self.ws_conns.deinit(allocator);
+        // Before apps go: finishes an in-flight save and frees upload jobs.
+        self.http.deinit();
 
         self.reapPendingUnloads();
 

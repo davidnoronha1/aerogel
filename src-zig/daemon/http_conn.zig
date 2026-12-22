@@ -1,0 +1,1055 @@
+//! Non-blocking HTTP/1.1 connections for the daemon's event loop.
+//!
+//! Every HTTP connection is a small state record advanced by the single poll
+//! loop, so a slow peer or a large file never blocks other windows:
+//!
+//! - `head`:    read the request head into an 8 KiB buffer (30 s deadline).
+//! - `body`:    read a small request body (≤ 8 MiB) into memory.
+//! - `upload`:  feed a file-grant PUT body into its temp file as it arrives.
+//! - `saving`:  the save worker runs the blocking part (base hash and copy,
+//!              fsync, atomic replace); no reads, no deadline.
+//! - `respond`: write the response; a deferred file is sent in 256 KiB
+//!              `platform.fs.sendFileSlice` slices, one per POLLOUT.
+//!
+//! The request is handed to the same middleware stack standalone mode uses
+//! (`HTTPServer.dispatchFrom`) once its head (and small body) is buffered:
+//! `std.http.Server` parses the buffered head and writes the response into
+//! memory, so handlers are unchanged. Handlers with large bodies see
+//! `Response.can_defer` and return their work in `Response.deferred`.
+//!
+//! Memory per connection is the record plus the 8 KiB head buffer, plus the
+//! response head; file bodies are never buffered. Threads: none here, plus at
+//! most one save worker while a save is in progress (`save_worker.zig`).
+//! Only `platform.handle`, `platform.event` and `platform.fs` are used for I/O.
+
+const std = @import("std");
+const platform = @import("../platform/platform.zig");
+const server_mod = @import("../server/http_server.zig");
+const HTTPServer = server_mod.HTTPServer;
+const files_mod = @import("../files/grants.zig");
+const socket_mod = @import("../net/socket.zig");
+const log_mod = @import("../util/log.zig");
+const http_parse = @import("http_parse.zig");
+const save_worker = @import("save_worker.zig");
+
+pub const default_header_timeout_ms: i64 = 30 * 1000;
+pub const default_transfer_timeout_ms: i64 = 60 * 1000;
+/// Largest file slice sent per POLLOUT.
+pub const default_slice_bytes: usize = files_mod.ChunkSize;
+/// In-memory request bodies (everything except file-grant PUT) are capped
+/// like standalone mode.
+pub const max_body_bytes: usize = 8 * 1024 * 1024;
+pub const max_connections: usize = 256;
+/// Shared read buffer and generic send-file scratch (the loop is one thread).
+const scratch_bytes: usize = 64 * 1024;
+/// Most body bytes read from one connection per readiness event, so one fast
+/// uploader cannot starve the others.
+const max_read_per_event: usize = 256 * 1024;
+
+const continue_100 = "HTTP/1.1 100 Continue\r\n\r\n";
+
+/// Called when a handler took over the socket (WebSocket upgrade). `pending`
+/// is the response written so far (the 101 head), which the new owner must
+/// send before anything else.
+pub const ReleasedFn = *const fn (ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void;
+
+const Phase = enum { head, body, upload, saving, respond, linger };
+
+/// After replying without reading the whole request (errors), keep reading
+/// and discarding input this long so the reply is not lost to a reset.
+const linger_ms: i64 = 2 * 1000;
+
+const SaveTask = struct {
+    job: save_worker.Job = .{ .run = run },
+    conn: *Conn,
+
+    fn run(job: *save_worker.Job, scratch: []u8) void {
+        const self: *SaveTask = @fieldParentPtr("job", job);
+        self.conn.upload.?.runBlocking(scratch);
+    }
+};
+
+const Conn = struct {
+    sock: socket_mod.Socket,
+    fd: platform.Handle,
+    phase: Phase = .head,
+    closed: bool = false,
+    /// The socket now belongs to someone else (WebSocket); do not close it.
+    released: bool = false,
+    deadline_ms: i64,
+
+    head_fill: usize = 0,
+    head_len: usize = 0,
+    head: http_parse.Head = undefined,
+    /// Bytes after the head that arrived with it have been consumed.
+    head_extra_fed: bool = false,
+    upload_candidate: bool = false,
+    /// The whole request body is buffered in `body` (non-upload path).
+    body_done: bool = false,
+    /// Every byte of the request has been read from the socket.
+    input_done: bool = false,
+
+    body: std.ArrayList(u8) = .empty,
+    body_remaining: u64 = 0,
+    chunked: http_parse.ChunkedDecoder = .{},
+
+    out: std.ArrayList(u8) = .empty,
+    out_pos: usize = 0,
+    file: ?server_mod.DeferredFile = null,
+    upload: ?*files_mod.UploadJob = null,
+    task: SaveTask = undefined,
+
+    head_buf: [http_parse.max_head_bytes]u8 = undefined,
+};
+
+pub const Engine = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    server: *HTTPServer,
+    conns: std.ArrayList(*Conn) = .empty,
+    poll_start: usize = 0,
+    polled: usize = 0,
+    scratch: []u8,
+    saver: save_worker.SaveWorker,
+
+    released_ctx: ?*anyopaque = null,
+    released_fn: ?ReleasedFn = null,
+
+    header_timeout_ms: i64 = default_header_timeout_ms,
+    transfer_timeout_ms: i64 = default_transfer_timeout_ms,
+    slice_bytes: usize = default_slice_bytes,
+
+    /// `notify_fn(notify_ctx)` is called from the save worker when a job is
+    /// done; it must wake the loop, which then calls `onWake`.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        server: *HTTPServer,
+        notify_ctx: ?*anyopaque,
+        notify_fn: ?*const fn (ctx: ?*anyopaque) void,
+    ) !Engine {
+        var saver = save_worker.SaveWorker.init(allocator, io);
+        saver.notify_ctx = notify_ctx;
+        saver.notify_fn = notify_fn;
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .server = server,
+            .scratch = try allocator.alloc(u8, scratch_bytes),
+            .saver = saver,
+        };
+    }
+
+    pub fn deinit(self: *Engine) void {
+        // Let an in-flight save finish (its temp file is renamed or removed).
+        self.saver.deinit();
+        _ = self.saver.takeDone();
+        for (self.conns.items) |c| self.destroyConn(c);
+        self.conns.deinit(self.allocator);
+        self.allocator.free(self.scratch);
+    }
+
+    pub fn listenHandle(self: *const Engine) platform.Handle {
+        return self.server.listener.?.server.socket.handle;
+    }
+
+    pub fn connectionCount(self: *const Engine) usize {
+        return self.conns.items.len;
+    }
+
+    fn nowMs(self: *const Engine) i64 {
+        return std.Io.Clock.awake.now(self.io).toMilliseconds();
+    }
+
+    /// Append one poll entry per connection. Call `processReady` with the
+    /// same array after polling.
+    pub fn appendPollFds(self: *Engine, list: *std.ArrayList(platform.event.PollFd), a: std.mem.Allocator) !void {
+        const POLL = platform.event.POLL;
+        self.poll_start = list.items.len;
+        for (self.conns.items) |c| {
+            var ev: i16 = switch (c.phase) {
+                .head, .body, .upload, .linger => POLL.IN,
+                .respond => POLL.OUT,
+                .saving => {
+                    // Not polled at all while the worker owns it, so a peer
+                    // that hangs up mid-save cannot make poll spin on HUP.
+                    try list.append(a, platform.event.pollFd(platform.invalid_handle, 0));
+                    continue;
+                },
+            };
+            if (c.out_pos < c.out.items.len) ev |= POLL.OUT;
+            try list.append(a, platform.event.pollFd(c.fd, ev));
+        }
+        self.polled = self.conns.items.len;
+    }
+
+    pub fn processReady(self: *Engine, fds: []const platform.event.PollFd) void {
+        const POLL = platform.event.POLL;
+        var i: usize = 0;
+        while (i < self.polled and self.poll_start + i < fds.len) : (i += 1) {
+            const rev = fds[self.poll_start + i].revents;
+            if (rev == 0) continue;
+            const c = self.conns.items[i];
+            if (c.closed or c.phase == .saving) continue;
+            if ((rev & (POLL.ERR | POLL.NVAL)) != 0) {
+                self.closeConn(c);
+                continue;
+            }
+            if ((rev & POLL.OUT) != 0) self.flush(c);
+            if (c.closed) continue;
+            if ((rev & (POLL.IN | POLL.HUP)) != 0) {
+                switch (c.phase) {
+                    .head, .body, .upload => self.onReadable(c),
+                    .linger => self.drainLinger(c),
+                    .respond => if ((rev & POLL.OUT) == 0) self.closeConn(c),
+                    .saving => {},
+                }
+            }
+        }
+    }
+
+    /// Accept every queued connection (the listener is non-blocking).
+    pub fn acceptReady(self: *Engine) void {
+        if (self.server.listener == null) return;
+        const listen_fd = self.listenHandle();
+        while (platform.ipc.accept(listen_fd)) |fd| {
+            if (self.conns.items.len >= max_connections) {
+                platform.handle.close(fd);
+                continue;
+            }
+            platform.handle.setNonBlocking(fd);
+            const c = self.allocator.create(Conn) catch {
+                platform.handle.close(fd);
+                continue;
+            };
+            // Handlers only read the handle from `sock` (WebSocket upgrade).
+            const sock: socket_mod.Socket = .{ .stream = .{ .socket = .{
+                .handle = fd,
+                .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) },
+            } } };
+            c.* = .{ .sock = sock, .fd = fd, .deadline_ms = self.nowMs() + self.header_timeout_ms };
+            self.conns.append(self.allocator, c) catch {
+                self.allocator.destroy(c);
+                platform.handle.close(fd);
+                continue;
+            };
+        }
+    }
+
+    /// Collect finished save-worker steps (call when the wake handle fires).
+    pub fn onWake(self: *Engine) void {
+        var job = self.saver.takeDone();
+        while (job) |j| {
+            job = j.next;
+            const task: *SaveTask = @fieldParentPtr("job", j);
+            const c = task.conn;
+            const up = c.upload.?;
+            switch (up.stage) {
+                .receive => self.beginReceive(c),
+                .finished => self.finishUpload(c),
+                .prepare, .commit => self.finishUpload(c), // not reached: the worker always advances the stage
+            }
+        }
+    }
+
+    /// An app's grant registry is going away: uploads into it still finish
+    /// (the file is saved) but no longer update the registry.
+    pub fn forgetGrants(self: *Engine, fg: *files_mod.FileGrants) void {
+        for (self.conns.items) |c| {
+            if (c.upload) |up| {
+                if (up.grants == fg) up.grants = null;
+            }
+        }
+    }
+
+    /// Close connections past their no-progress deadline and free closed ones.
+    pub fn sweep(self: *Engine) void {
+        const now = self.nowMs();
+        for (self.conns.items) |c| {
+            if (!c.closed and c.phase != .saving and now > c.deadline_ms) {
+                log_mod.logger.debug("[HTTP] closing stalled connection (phase={s})", .{@tagName(c.phase)});
+                self.closeConn(c);
+            }
+        }
+        var i: usize = 0;
+        while (i < self.conns.items.len) {
+            const c = self.conns.items[i];
+            if (c.closed) {
+                _ = self.conns.orderedRemove(i);
+                self.destroyConn(c);
+            } else i += 1;
+        }
+        self.polled = 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Connection steps
+    // ------------------------------------------------------------------
+
+    fn progress(self: *Engine, c: *Conn) void {
+        const t = if (c.phase == .head) self.header_timeout_ms else self.transfer_timeout_ms;
+        c.deadline_ms = self.nowMs() + t;
+    }
+
+    fn closeConn(self: *Engine, c: *Conn) void {
+        _ = self;
+        c.closed = true;
+    }
+
+    fn destroyConn(self: *Engine, c: *Conn) void {
+        if (c.file) |f| platform.handle.close(f.handle);
+        if (c.upload) |up| up.destroy();
+        if (!c.released) platform.handle.close(c.fd);
+        c.body.deinit(self.allocator);
+        c.out.deinit(self.allocator);
+        self.allocator.destroy(c);
+    }
+
+    fn onReadable(self: *Engine, c: *Conn) void {
+        if (c.phase == .head) return self.readHead(c);
+        var total: usize = 0;
+        while (total < max_read_per_event and !c.closed and (c.phase == .body or c.phase == .upload)) {
+            const n = platform.handle.read(c.fd, self.scratch) catch |err| {
+                if (err != error.WouldBlock) self.closeConn(c);
+                return;
+            };
+            if (n == 0) return self.closeConn(c);
+            total += n;
+            self.progress(c);
+            self.feedBody(c, self.scratch[0..n]);
+        }
+    }
+
+    /// Discard input until the peer closes (or the linger deadline passes).
+    fn drainLinger(self: *Engine, c: *Conn) void {
+        var total: usize = 0;
+        while (total < max_read_per_event) {
+            const n = platform.handle.read(c.fd, self.scratch) catch |err| {
+                if (err != error.WouldBlock) self.closeConn(c);
+                return;
+            };
+            if (n == 0) return self.closeConn(c);
+            total += n;
+        }
+    }
+
+    fn readHead(self: *Engine, c: *Conn) void {
+        while (c.phase == .head and !c.closed) {
+            if (c.head_fill == c.head_buf.len) return self.replyStatus(c, 431);
+            const n = platform.handle.read(c.fd, c.head_buf[c.head_fill..]) catch |err| {
+                if (err != error.WouldBlock) self.closeConn(c);
+                return;
+            };
+            if (n == 0) return self.closeConn(c);
+            c.head_fill += n;
+            self.progress(c);
+            switch (http_parse.findHeadEnd(c.head_buf[0..c.head_fill], c.head_buf.len)) {
+                .incomplete => {},
+                .too_large => return self.replyStatus(c, 431),
+                .bad => return self.replyStatus(c, 400),
+                .complete => |len| return self.onHead(c, len),
+            }
+        }
+    }
+
+    fn onHead(self: *Engine, c: *Conn, len: usize) void {
+        c.head_len = len;
+        c.head = http_parse.parseHead(c.head_buf[0..len]) catch |err| return self.replyStatus(c, switch (err) {
+            error.BadRequest => 400,
+            error.TooManyHeaders => 431,
+            error.UnsupportedTransferEncoding => 501,
+            error.ExpectationFailed => 417,
+        });
+        c.body_remaining = c.head.content_length orelse 0;
+        c.input_done = !c.head.hasBody();
+        c.phase = .body;
+        self.progress(c);
+
+        // File-grant PUTs are dispatched before their body: the handler checks
+        // the grant and preconditions and returns an UploadJob to stream into.
+        const path_end = std.mem.indexOfScalar(u8, c.head.target, '?') orelse c.head.target.len;
+        c.upload_candidate = std.mem.eql(u8, c.head.method, "PUT") and
+            std.mem.startsWith(u8, c.head.target[0..path_end], files_mod.FilePathPrefix);
+        if (c.upload_candidate or !c.head.hasBody()) return self.dispatch(c);
+
+        if ((c.head.content_length orelse 0) > max_body_bytes) return self.replyStatus(c, 413);
+        if (c.head.expect_continue) self.queueOut(c, continue_100);
+        c.head_extra_fed = true;
+        self.feedBody(c, c.head_buf[c.head_len..c.head_fill]);
+        if (c.phase == .body and !c.closed) self.flush(c);
+    }
+
+    /// Feed request body bytes (Content-Length or chunked) to the current
+    /// consumer: the in-memory body or the upload's temp file.
+    fn feedBody(self: *Engine, c: *Conn, bytes: []const u8) void {
+        var rest = bytes;
+        if (c.head.chunked) {
+            while (rest.len > 0 and !c.chunked.isDone()) {
+                const step = c.chunked.feed(rest) catch return self.bodyError(c, 400, "Bad chunked body");
+                rest = rest[step.consumed..];
+                if (step.data.len > 0) {
+                    self.consumeBody(c, step.data);
+                    if (c.closed or (c.phase != .body and c.phase != .upload)) return;
+                }
+            }
+            if (c.chunked.isDone()) self.bodyComplete(c);
+        } else {
+            if (c.body_remaining > 0 and rest.len > 0) {
+                const take: usize = @intCast(@min(c.body_remaining, rest.len));
+                c.body_remaining -= take;
+                self.consumeBody(c, rest[0..take]);
+                if (c.closed or (c.phase != .body and c.phase != .upload)) return;
+            }
+            if (c.body_remaining == 0) self.bodyComplete(c);
+        }
+    }
+
+    fn consumeBody(self: *Engine, c: *Conn, data: []const u8) void {
+        switch (c.phase) {
+            .body => {
+                if (c.body.items.len + data.len > max_body_bytes) return self.replyStatus(c, 413);
+                c.body.appendSlice(self.allocator, data) catch return self.closeConn(c);
+            },
+            .upload => {
+                const up = c.upload.?;
+                up.writeBody(data);
+                if (up.stage == .finished) self.finishUpload(c);
+            },
+            else => {},
+        }
+    }
+
+    fn bodyComplete(self: *Engine, c: *Conn) void {
+        c.input_done = true;
+        switch (c.phase) {
+            .body => {
+                c.body_done = true;
+                self.dispatch(c);
+            },
+            .upload => {
+                const up = c.upload.?;
+                up.finishBody();
+                self.runOnWorker(c);
+            },
+            else => {},
+        }
+    }
+
+    fn bodyError(self: *Engine, c: *Conn, status: u16, msg: []const u8) void {
+        if (c.upload) |up| {
+            up.fail(status, msg);
+            return self.finishUpload(c);
+        }
+        self.replyStatus(c, status);
+    }
+
+    /// Hand the buffered request to the middleware stack.
+    fn dispatch(self: *Engine, c: *Conn) void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        var reader = std.Io.Reader.fixed(c.head_buf[0..c.head_fill]);
+        var std_server = std.http.Server.init(&reader, &aw.writer);
+        var http_req = std_server.receiveHead() catch return self.replyStatus(c, 400);
+        // The body (if any) is already read and "100 Continue" already sent;
+        // keep std from sending another.
+        if (!c.upload_candidate) http_req.head.expect = null;
+
+        const raw_url = http_req.head.target;
+        const path_end = std.mem.indexOfScalar(u8, raw_url, '?') orelse raw_url.len;
+        const decoded_path = server_mod.decodeUrlPath(arena, raw_url[0..path_end]) catch return self.replyStatus(c, 400);
+        log_mod.logger.debug("[HTTP] {s} {s}", .{ @tagName(http_req.head.method), raw_url });
+
+        var req = server_mod.Request{
+            .server = self.server,
+            .arena = arena,
+            .method = @tagName(http_req.head.method),
+            .raw_url = raw_url,
+            .path = decoded_path,
+            .query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "",
+            .headers = http_req.head_buffer,
+            .body = c.body.items,
+            .body_deferred = c.upload_candidate,
+            .http = &http_req,
+        };
+        var res = server_mod.Response{
+            .server = self.server,
+            .arena = arena,
+            .http = &http_req,
+            .sock = c.sock,
+            .can_defer = true,
+        };
+
+        self.server.dispatchFrom(0, &req, &res) catch |err| {
+            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
+            if (!res.sent and res.deferred == .none) {
+                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
+            }
+        };
+        if (!res.sent and res.deferred == .none) {
+            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
+        }
+
+        if (res.socket_released) {
+            c.released = true;
+            c.closed = true;
+            if (self.released_fn) |f| f(self.released_ctx, c.fd, aw.written());
+            return;
+        }
+
+        self.queueOut(c, aw.written());
+        switch (res.deferred) {
+            .none => c.phase = .respond,
+            .file => |f| {
+                c.file = f;
+                c.phase = .respond;
+                platform.fs.adviseWillNeed(f.handle, f.offset, @min(f.length, self.slice_bytes));
+            },
+            .upload => |up| {
+                c.upload = up;
+                c.task = .{ .conn = c };
+                // A body already buffered (the path was spelled so that the
+                // PUT was not recognised before dispatch) is written in
+                // `beginReceive`, after any base copy.
+                if (c.head.expect_continue and !c.body_done) {
+                    self.queueOut(c, continue_100);
+                    self.flush(c);
+                    if (c.closed) return;
+                }
+                if (up.needsWorker()) return self.runOnWorker(c);
+                return self.beginReceive(c);
+            },
+        }
+        self.progress(c);
+        self.flush(c);
+    }
+
+    fn runOnWorker(self: *Engine, c: *Conn) void {
+        const up = c.upload.?;
+        if (up.stage == .finished) return self.finishUpload(c);
+        c.phase = .saving;
+        c.deadline_ms = std.math.maxInt(i64);
+        self.saver.submit(&c.task.job) catch {
+            up.fail(500, "Save worker unavailable");
+            self.finishUpload(c);
+        };
+    }
+
+    /// The upload is ready for body bytes (after dispatch, or after the
+    /// worker verified and copied the append base).
+    fn beginReceive(self: *Engine, c: *Conn) void {
+        const up = c.upload.?;
+        c.phase = .upload;
+        self.progress(c);
+        if (c.body_done) {
+            up.writeBody(c.body.items);
+            c.body.clearRetainingCapacity();
+            if (up.stage == .finished) return self.finishUpload(c);
+            up.finishBody();
+            return self.runOnWorker(c);
+        }
+        if (!c.head_extra_fed) {
+            c.head_extra_fed = true;
+            self.feedBody(c, c.head_buf[c.head_len..c.head_fill]);
+        }
+        if (!c.closed and c.phase == .upload) self.flush(c);
+    }
+
+    fn finishUpload(self: *Engine, c: *Conn) void {
+        const up = c.upload.?;
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        up.writeResponse(&aw.writer) catch return self.closeConn(c);
+        up.destroy();
+        c.upload = null;
+        // Drop any unsent "100 Continue"; the final status replaces it.
+        if (c.out_pos == 0) c.out.clearRetainingCapacity();
+        self.queueOut(c, aw.written());
+        c.phase = .respond;
+        self.progress(c);
+        self.flush(c);
+    }
+
+    fn queueOut(self: *Engine, c: *Conn, bytes: []const u8) void {
+        c.out.appendSlice(self.allocator, bytes) catch self.closeConn(c);
+    }
+
+    fn replyStatus(self: *Engine, c: *Conn, status: u16) void {
+        const st: std.http.Status = @fromBackingInt(@intCast(status));
+        var buf: [160]u8 = undefined;
+        const head = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", .{ status, st.phrase() orelse "" }) catch return self.closeConn(c);
+        c.out.clearRetainingCapacity();
+        c.out_pos = 0;
+        self.queueOut(c, head);
+        c.phase = .respond;
+        self.progress(c);
+        self.flush(c);
+    }
+
+    /// Write pending bytes, then (in `respond`) at most one file slice. Closes
+    /// the connection once the response is complete.
+    fn flush(self: *Engine, c: *Conn) void {
+        while (c.out_pos < c.out.items.len) {
+            const n = platform.handle.write(c.fd, c.out.items[c.out_pos..]) catch |err| {
+                if (err != error.WouldBlock) self.closeConn(c);
+                return;
+            };
+            if (n == 0) return self.closeConn(c);
+            c.out_pos += n;
+            self.progress(c);
+        }
+        c.out.clearRetainingCapacity();
+        c.out_pos = 0;
+        if (c.phase != .respond) return;
+
+        if (c.file) |*f| {
+            if (f.length > 0) {
+                const want: usize = @intCast(@min(f.length, self.slice_bytes));
+                const n = platform.fs.sendFileSlice(c.fd, f.handle, f.offset, want, self.scratch) catch |err| {
+                    if (err != error.WouldBlock) self.closeConn(c);
+                    return;
+                };
+                // 0 = the file shrank under us; the peer sees a short body.
+                if (n == 0) return self.closeConn(c);
+                f.offset += n;
+                f.length -= n;
+                self.progress(c);
+                if (f.length > 0) {
+                    platform.fs.adviseWillNeed(f.handle, f.offset, @min(f.length, self.slice_bytes));
+                    return; // next slice on the next POLLOUT
+                }
+            }
+            platform.handle.close(f.handle);
+            c.file = null;
+        }
+        // Response complete; the connection is not reused (Connection: close).
+        if (!c.input_done) {
+            platform.handle.shutdownWrite(c.fd);
+            c.phase = .linger;
+            c.deadline_ms = self.nowMs() + linger_ms;
+            return;
+        }
+        self.closeConn(c);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Test harness: a poll loop around one Engine on its own thread.
+// ---------------------------------------------------------------------------
+
+pub const TestLoop = struct {
+    engine: Engine,
+    wake: platform.event.WakeSignal,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    fn notify(ctx: ?*anyopaque) void {
+        const self: *TestLoop = @ptrCast(@alignCast(ctx.?));
+        self.wake.signal();
+    }
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, server: *HTTPServer) !*TestLoop {
+        const self = try allocator.create(TestLoop);
+        errdefer allocator.destroy(self);
+        self.* = .{ .engine = undefined, .wake = try platform.event.WakeSignal.init() };
+        self.engine = try Engine.init(allocator, io, server, self, notify);
+        self.engine.saver.stack_size = save_worker.test_stack_size;
+        platform.handle.setNonBlocking(self.engine.listenHandle());
+        return self;
+    }
+
+    pub fn run(self: *TestLoop) !void {
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn loop(self: *TestLoop) void {
+        const POLL = platform.event.POLL;
+        var fds: std.ArrayList(platform.event.PollFd) = .empty;
+        defer fds.deinit(self.engine.allocator);
+        while (!self.stop.load(.acquire)) {
+            self.engine.sweep();
+            fds.clearRetainingCapacity();
+            fds.append(self.engine.allocator, platform.event.pollFd(self.engine.listenHandle(), POLL.IN)) catch return;
+            fds.append(self.engine.allocator, platform.event.pollFd(self.wake.pollHandle(), POLL.IN)) catch return;
+            self.engine.appendPollFds(&fds, self.engine.allocator) catch return;
+            const n = platform.event.poll(fds.items, 20) catch continue;
+            if (n == 0) continue;
+            if ((fds.items[1].revents & POLL.IN) != 0) {
+                self.wake.drain();
+                self.engine.onWake();
+            }
+            self.engine.processReady(fds.items);
+            if ((fds.items[0].revents & POLL.IN) != 0) self.engine.acceptReady();
+        }
+    }
+
+    pub fn stopAndDestroy(self: *TestLoop) void {
+        const a = self.engine.allocator;
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.engine.deinit();
+        self.wake.deinit();
+        a.destroy(self);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn testConnect(io: std.Io, port: u16) !std.Io.net.Stream {
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+    return addr.connect(io, .{ .mode = .stream });
+}
+
+fn testSend(io: std.Io, stream: *std.Io.net.Stream, bytes: []const u8) !void {
+    var wbuf: [1024]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(bytes);
+    try w.interface.flush();
+}
+
+/// Read until EOF (or reset); returns everything received.
+fn testReadAll(alloc: std.mem.Allocator, io: std.Io, stream: *std.Io.net.Stream) ![]u8 {
+    var rbuf: [64 * 1024]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var tmp: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = r.interface.readSliceShort(&tmp) catch break;
+        if (n == 0) break;
+        try out.appendSlice(alloc, tmp[0..n]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn testExchange(alloc: std.mem.Allocator, io: std.Io, port: u16, req: []const u8) ![]u8 {
+    var s = try testConnect(io, port);
+    defer s.close(io);
+    try testSend(io, &s, req);
+    return testReadAll(alloc, io, &s);
+}
+
+fn bodyOf(resp: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return "";
+    return resp[sep + 4 ..];
+}
+
+fn nowMsTest(io: std.Io) i64 {
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
+const StaticFixture = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    srv: *HTTPServer,
+    loop: *TestLoop,
+    port: u16,
+
+    fn init(alloc: std.mem.Allocator, io: std.Io) !StaticFixture {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        errdefer alloc.free(root);
+        const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+        errdefer srv.deinit();
+        try srv.addDefaultMiddleware();
+        const loop = try TestLoop.start(alloc, io, srv);
+        return .{ .tmp = tmp, .root = root, .srv = srv, .loop = loop, .port = srv.port };
+    }
+
+    fn deinit(self: *StaticFixture, alloc: std.mem.Allocator) void {
+        self.loop.stopAndDestroy();
+        self.srv.deinit();
+        alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+test "http_conn: sliced file send is byte-identical, for native and small slices" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+
+    // 3 MiB + 17 bytes of non-repeating content; .bin is not compressed.
+    const size: usize = 3 * 1024 * 1024 + 17;
+    const data = try alloc.alloc(u8, size);
+    defer alloc.free(data);
+    var prng = std.Random.DefaultPrng.init(0xA3_06E1);
+    prng.random().bytes(data);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = data });
+
+    // Odd slice size so slice boundaries never line up with anything.
+    fx.loop.engine.slice_bytes = 100_003;
+    try fx.loop.run();
+
+    const resp = try testExchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n");
+    defer alloc.free(resp);
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    try testing.expect(std.mem.indexOf(u8, resp, "content-length: 3145745\r\n") != null);
+    try testing.expectEqual(size, bodyOf(resp).len);
+    try testing.expect(std.mem.eql(u8, data, bodyOf(resp)));
+
+    // HEAD: same head, no body, no deferred file.
+    const head = try testExchange(alloc, io, fx.port, "HEAD /big.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+    defer alloc.free(head);
+    try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 "));
+    try testing.expectEqual(@as(usize, 0), bodyOf(head).len);
+}
+
+test "http_conn: a stalled reader does not block a second request" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+
+    {
+        // 256 MiB sparse file: far more than socket buffers hold.
+        var f = try fx.tmp.dir.createFile(io, "huge.bin", .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, 256 * 1024 * 1024);
+    }
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "small.txt", .data = "hello from window 2" });
+    try fx.loop.run();
+
+    // Client 1 asks for the huge file and never reads.
+    var stalled = try testConnect(io, fx.port);
+    defer stalled.close(io);
+    try testSend(io, &stalled, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+    std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+
+    // Client 2 is served promptly.
+    const t0 = nowMsTest(io);
+    const resp = try testExchange(alloc, io, fx.port, "GET /small.txt HTTP/1.1\r\nHost: x\r\n\r\n");
+    defer alloc.free(resp);
+    const elapsed = nowMsTest(io) - t0;
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    try testing.expectEqualStrings("hello from window 2", bodyOf(resp));
+    try testing.expect(elapsed < 1000);
+}
+
+test "http_conn: deadlines close slow heads and stalled transfers" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    {
+        var f = try fx.tmp.dir.createFile(io, "huge.bin", .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, 256 * 1024 * 1024);
+    }
+    fx.loop.engine.header_timeout_ms = 150;
+    fx.loop.engine.transfer_timeout_ms = 300;
+    try fx.loop.run();
+
+    // A head that never completes is closed after the header deadline.
+    {
+        var s = try testConnect(io, fx.port);
+        defer s.close(io);
+        try testSend(io, &s, "GET /never-finished HTTP/1.1\r\nHost: x\r\n");
+        const t0 = nowMsTest(io);
+        const got = try testReadAll(alloc, io, &s);
+        defer alloc.free(got);
+        const elapsed = nowMsTest(io) - t0;
+        try testing.expectEqual(@as(usize, 0), got.len);
+        try testing.expect(elapsed >= 100 and elapsed < 3000);
+    }
+
+    // A reader that stops reading mid-transfer is closed after the transfer
+    // deadline: it receives what was buffered, then EOF, never the whole file.
+    {
+        var s = try testConnect(io, fx.port);
+        defer s.close(io);
+        try testSend(io, &s, "GET /huge.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+        std.Io.sleep(io, .fromMilliseconds(1000), .awake) catch {};
+        const got = try testReadAll(alloc, io, &s);
+        defer alloc.free(got);
+        try testing.expect(got.len < 256 * 1024 * 1024);
+    }
+
+    // Both records are gone.
+    var waited: u32 = 0;
+    while (fx.loop.engine.connectionCount() != 0 and waited < 100) : (waited += 1) {
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expectEqual(@as(usize, 0), fx.loop.engine.connectionCount());
+}
+
+test "http_conn: bad, oversized and body-carrying requests" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var fx = try StaticFixture.init(alloc, io);
+    defer fx.deinit(alloc);
+    try fx.loop.run();
+
+    {
+        const r = try testExchange(alloc, io, fx.port, "BAD REQUEST\r\n\r\n");
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 "));
+    }
+    {
+        var big: [http_parse.max_head_bytes + 100]u8 = undefined;
+        @memset(&big, 'a');
+        @memcpy(big[0..20], "GET / HTTP/1.1\r\nX-A:");
+        const r = try testExchange(alloc, io, fx.port, &big);
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 431 "));
+    }
+    {
+        const r = try testExchange(alloc, io, fx.port, "POST /x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n");
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 413 "));
+    }
+    {
+        // Chunked body to an unknown route: body is read, then 404.
+        const r = try testExchange(alloc, io, fx.port, "POST /nothing HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+    {
+        // Head split across writes.
+        var s = try testConnect(io, fx.port);
+        defer s.close(io);
+        try testSend(io, &s, "GET /miss");
+        std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
+        try testSend(io, &s, "ing HTTP/1.1\r\nHo");
+        std.Io.sleep(io, .fromMilliseconds(30), .awake) catch {};
+        try testSend(io, &s, "st: x\r\n\r\n");
+        const r = try testReadAll(alloc, io, &s);
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+    }
+}
+
+const GrantRoute = struct {
+    fg: *files_mod.FileGrants,
+
+    fn handle(ctx: ?*anyopaque, req: *server_mod.Request, res: *server_mod.Response, next: *const server_mod.Next) anyerror!void {
+        const self: *GrantRoute = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, req.path, files_mod.FilePathPrefix)) return next.run();
+        return self.fg.handleRequest(req, res, req.path[files_mod.FilePathPrefix.len..], "http://localhost:1", false);
+    }
+};
+
+fn headerValue(resp: []const u8, name: []const u8) ?[]const u8 {
+    const end = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse resp.len;
+    var lines = std.mem.splitSequence(u8, resp[0..end], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return null;
+}
+
+test "http_conn: streamed chunked PUT with 100-continue saves during a stalled transfer; save worker exits when idle" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.bin", .data = "old" });
+    {
+        var f = try tmp.dir.createFile(io, "huge.bin", .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, 256 * 1024 * 1024);
+    }
+    const doc_path = try std.fs.path.join(alloc, &.{ root, "doc.bin" });
+    defer alloc.free(doc_path);
+    const huge_path = try std.fs.path.join(alloc, &.{ root, "huge.bin" });
+    defer alloc.free(huge_path);
+
+    const fg = try files_mod.FileGrants.init(alloc, io);
+    defer fg.deinit();
+    const doc_tok = try fg.grant(doc_path, .{ .read = true, .write = true });
+    const huge_tok = try fg.grant(huge_path, .{ .read = true, .write = false });
+
+    const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    defer srv.deinit();
+    var route: GrantRoute = .{ .fg = fg };
+    try srv.use(&route, GrantRoute.handle);
+    const loop = try TestLoop.start(alloc, io, srv);
+    defer loop.stopAndDestroy();
+    loop.engine.saver.idle_exit_ms = 150;
+    try loop.run();
+    const port = srv.port;
+
+    // A reader that never reads holds a 256 MiB grant transfer open.
+    var stalled = try testConnect(io, port);
+    defer stalled.close(io);
+    {
+        const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{huge_tok});
+        defer alloc.free(req);
+        try testSend(io, &stalled, req);
+    }
+
+    // Current ETag.
+    const etag = blk: {
+        const req = try std.fmt.allocPrint(alloc, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{doc_tok});
+        defer alloc.free(req);
+        const r = try testExchange(alloc, io, port, req);
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        break :blk try alloc.dupe(u8, headerValue(r, "ETag").?);
+    };
+    defer alloc.free(etag);
+
+    // 6 MiB in 64 KiB chunks: never buffered whole by the daemon.
+    const chunk_len: usize = 64 * 1024;
+    const chunks: usize = 96;
+    var expected = try alloc.alloc(u8, chunk_len * chunks);
+    defer alloc.free(expected);
+    var prng = std.Random.DefaultPrng.init(7);
+    prng.random().bytes(expected);
+
+    var s = try testConnect(io, port);
+    defer s.close(io);
+    {
+        const head = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nIf-Match: {s}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n", .{ doc_tok, etag });
+        defer alloc.free(head);
+        try testSend(io, &s, head);
+        var i: usize = 0;
+        while (i < chunks) : (i += 1) {
+            var size_line: [16]u8 = undefined;
+            try testSend(io, &s, try std.fmt.bufPrint(&size_line, "{x}\r\n", .{chunk_len}));
+            try testSend(io, &s, expected[i * chunk_len .. (i + 1) * chunk_len]);
+            try testSend(io, &s, "\r\n");
+        }
+        try testSend(io, &s, "0\r\n\r\n");
+    }
+    const resp = try testReadAll(alloc, io, &s);
+    defer alloc.free(resp);
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 "));
+    const disk = try tmp.dir.readFileAlloc(io, "doc.bin", alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(disk);
+    try testing.expect(std.mem.eql(u8, expected, disk));
+
+    // The save used the worker, which exits once idle; only ever one thread.
+    try testing.expectEqual(@as(u32, 1), loop.engine.saver.starts);
+    var waited: u32 = 0;
+    while (loop.engine.saver.isRunning() and waited < 200) : (waited += 1) {
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(!loop.engine.saver.isRunning());
+
+    // A stale If-Match is refused with 412 before the body is read.
+    {
+        const req = try std.fmt.allocPrint(alloc, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: x\r\nIf-Match: {s}\r\nContent-Length: 5\r\n\r\nhello", .{ doc_tok, etag });
+        defer alloc.free(req);
+        const r = try testExchange(alloc, io, port, req);
+        defer alloc.free(r);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 412 "));
+    }
+    // No temp files left behind.
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |e| try testing.expect(std.mem.indexOf(u8, e.name, ".tmp") == null);
+}

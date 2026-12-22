@@ -87,9 +87,15 @@ pub fn connect(path: []const u8) !c.fd_t {
 }
 
 pub fn accept(listener: c.fd_t) ?c.fd_t {
-    const fd = c.accept(listener, null, null);
-    if (fd < 0) return null;
-    return fd;
+    while (true) {
+        const fd = c.accept(listener, null, null);
+        if (fd >= 0) {
+            posix_handle.setCloseOnExec(fd);
+            return fd;
+        }
+        if (std.posix.errno(fd) == .INTR) continue;
+        return null;
+    }
 }
 
 pub fn peerIsSameUser(fd: c.fd_t) bool {

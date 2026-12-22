@@ -430,4 +430,7 @@ test {
     _ = @import("daemon/socket_util.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/daemon.zig");
+    _ = @import("daemon/http_parse.zig");
+    _ = @import("daemon/http_conn.zig");
+    _ = @import("daemon/save_worker.zig");
 }

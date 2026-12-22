@@ -12,6 +12,14 @@
 //! `rename`s, and `fsync`s the parent directory. Append-style incremental PUTs
 //! verify `X-Aerogel-Base-Length` + `X-Aerogel-Base-Sha256` and reuse the
 //! verified prefix via `copy_file_range(2)`.
+//!
+//! In daemon mode the response is driven by a non-blocking event loop
+//! (`daemon/http_conn.zig`). When the response object allows it
+//! (`res.can_defer`), GET hands the open file and range back to the loop
+//! (`res.deferred = .file`), which sends it in 256 KiB slices, and PUT hands
+//! back an `UploadJob`: the loop feeds it the body as it arrives and the slow
+//! steps (base hash and copy, fsync, atomic replace) run on the save worker.
+//! Standalone mode keeps the blocking, thread-per-connection path below.
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
@@ -350,6 +358,39 @@ fn writeRawHeadResponse(
     try out.flush();
 }
 
+fn canDefer(res: anytype) bool {
+    const T = @TypeOf(res.*);
+    return @hasField(T, "can_defer") and res.can_defer;
+}
+
+/// Minimal response writer for replies produced outside the middleware stack
+/// (the deferred PUT completes on a later loop iteration). Same wire format as
+/// `std.http.Server.Request.respond` with `keep_alive = false`.
+pub const RawResponse = struct {
+    out: *std.Io.Writer,
+    sent: bool = false,
+
+    pub fn sendWithHeaderSlice(self: *RawResponse, status: u16, body: []const u8, headers: []const std.http.Header) !void {
+        if (self.sent) return error.ResponseAlreadySent;
+        self.sent = true;
+        const st: std.http.Status = @fromBackingInt(@intCast(status));
+        try self.out.print("HTTP/1.1 {d} {s}\r\nconnection: close\r\ncontent-length: {d}\r\n", .{ status, st.phrase() orelse "", body.len });
+        for (headers) |h| {
+            try self.out.writeAll(h.name);
+            try self.out.writeAll(": ");
+            try self.out.writeAll(h.value);
+            try self.out.writeAll("\r\n");
+        }
+        try self.out.writeAll("\r\n");
+        try self.out.writeAll(body);
+    }
+
+    pub fn send(self: *RawResponse, status: u16, content_type: []const u8, body: []const u8) !void {
+        const hdrs = [_]std.http.Header{.{ .name = "Content-Type", .value = content_type }};
+        try self.sendWithHeaderSlice(status, body, &hdrs);
+    }
+};
+
 pub const FileGrants = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -605,42 +646,7 @@ pub const FileGrants = struct {
         cors_origin: ?[]const u8,
     ) !void {
         _ = self;
-        var raw_tag: [96]u8 = undefined;
-        var quoted_tag: [98]u8 = undefined;
-        const etag_raw = current_id.formatTag(&raw_tag);
-        const etag_q = current_id.formatQuoted(&quoted_tag);
-        var size_buf: [32]u8 = undefined;
-        var mtime_buf: [32]u8 = undefined;
-        const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{current_id.size}) catch "0";
-        const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{current_id.mtimeMs()}) catch "0";
-        var body_buf: [256]u8 = undefined;
-        const body = std.fmt.bufPrint(
-            &body_buf,
-            "{{\"ok\":false,\"error\":\"{s}\",\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d}}}",
-            .{ err_code, etag_raw, current_id.size, current_id.mtimeMs() },
-        ) catch "{\"ok\":false,\"error\":\"conflict\"}";
-
-        var hdrs: [8]std.http.Header = undefined;
-        var n: usize = 0;
-        hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
-        n += 1;
-        hdrs[n] = .{ .name = "ETag", .value = etag_q };
-        n += 1;
-        hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
-        n += 1;
-        hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
-        n += 1;
-        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-        n += 1;
-        if (cors_origin) |co| {
-            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-            n += 1;
-            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
-            n += 1;
-            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-            n += 1;
-        }
-        try res.sendWithHeaderSlice(status, body, hdrs[0..n]);
+        return sendConflictResponse(res, status, err_code, current_id, cors_origin);
     }
 
     fn serveGetOrHead(
@@ -664,7 +670,8 @@ pub const FileGrants = struct {
                 else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
             };
         };
-        defer pfs.close(fd);
+        var fd_owned = true;
+        defer if (fd_owned) pfs.close(fd);
 
         const st = statFd(fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
@@ -790,6 +797,16 @@ pub const FileGrants = struct {
             return;
         }
 
+        if (canDefer(res)) {
+            // Event loop: write the head now, hand the open file and range to
+            // the loop, which sends it in slices between other connections.
+            const phrase = if (status == 206) "Partial Content" else "OK";
+            try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
+            res.deferred = .{ .file = .{ .handle = fd, .offset = start, .length = length } };
+            fd_owned = false;
+            return;
+        }
+
         if (res.sent) return error.ResponseAlreadySent;
         res.sent = true;
 
@@ -855,7 +872,8 @@ pub const FileGrants = struct {
                 else => res.send(500, "text/plain; charset=utf-8", "Open Failed"),
             };
         };
-        defer pfs.close(orig_fd);
+        var orig_owned = true;
+        defer if (orig_owned) pfs.close(orig_fd);
 
         const st = statFd(orig_fd) catch {
             try res.send(500, "text/plain; charset=utf-8", "Stat Failed");
@@ -878,69 +896,57 @@ pub const FileGrants = struct {
             }
         }
 
-        const scratch = try self.allocator.alloc(u8, ChunkSize);
-        defer self.allocator.free(scratch);
-
         var append_base_len: ?u64 = null;
+        var want_sha: [64]u8 = undefined;
         if (base_len_hdr) |bl_s| {
             const base_len = std.fmt.parseInt(u64, std.mem.trim(u8, bl_s, " \t"), 10) catch {
                 try res.send(400, "text/plain; charset=utf-8", "Invalid X-Aerogel-Base-Length");
                 return;
             };
-            const want_sha = std.mem.trim(u8, base_sha_hdr.?, " \t");
-            if (want_sha.len != 64) {
+            const sha_trimmed = std.mem.trim(u8, base_sha_hdr.?, " \t");
+            if (sha_trimmed.len != 64) {
                 try res.send(400, "text/plain; charset=utf-8", "Invalid X-Aerogel-Base-Sha256");
                 return;
             }
             if (base_len > st.id.size) {
                 return self.sendConflict(res, 409, "base_length_exceeds_size", st.id, cors_origin);
             }
+            @memcpy(&want_sha, sha_trimmed);
+            append_base_len = base_len;
+        }
+
+        if (canDefer(res)) {
+            // Event loop: create the temp file now; the base check and copy,
+            // the body and the commit continue in `UploadJob`.
+            const job = UploadJob.create(self, token, snap, orig_fd, st, append_base_len, want_sha, cors_origin) catch |err| {
+                return res.send(500, "text/plain; charset=utf-8", tempErrorText(err));
+            };
+            orig_owned = false;
+            res.deferred = .{ .upload = job };
+            return;
+        }
+
+        const scratch = try self.allocator.alloc(u8, ChunkSize);
+        defer self.allocator.free(scratch);
+
+        if (append_base_len) |base_len| {
             const got_sha = hashPrefixSha256(orig_fd, base_len, scratch) catch {
                 try res.send(500, "text/plain; charset=utf-8", "Failed to hash base file");
                 return;
             };
-            if (!std.ascii.eqlIgnoreCase(&got_sha, want_sha)) {
+            if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
                 return self.sendConflict(res, 409, "base_hash_mismatch", st.id, cors_origin);
             }
-            append_base_len = base_len;
         }
 
         // Create temp file in same directory so rename(2) is atomic.
         var tmp_buf: [PATH_MAX]u8 = undefined;
-        var tmp_fd: pfs.Fd = platform.invalid_handle;
-        var tmp_path_z: [:0]const u8 = "";
-        const pid = platform.process.currentPid();
-        const sep: []const u8 = if (std.mem.eql(u8, snap.dir_path, "/")) "" else "/";
-        var attempt: usize = 0;
-        while (attempt < 16) : (attempt += 1) {
-            const seq = self.temp_seq.fetchAdd(1, .monotonic);
-            const candidate = std.fmt.bufPrint(
-                &tmp_buf,
-                "{s}{s}.{s}.ag.{d}.{d}.tmp\x00",
-                .{ snap.dir_path, sep, snap.basename, pid, seq },
-            ) catch std.fmt.bufPrint(
-                &tmp_buf,
-                "{s}{s}.ag.{d}.{d}.tmp\x00",
-                .{ snap.dir_path, sep, pid, seq },
-            ) catch {
-                try res.send(500, "text/plain; charset=utf-8", "Temp path too long");
-                return;
-            };
-            tmp_path_z = candidate[0 .. candidate.len - 1 :0];
-            if (pfs.createExclusive(tmp_path_z.ptr, st.mode)) |fd| {
-                tmp_fd = fd;
-                break;
-            } else |err| {
-                if (err != error.PathAlreadyExists) {
-                    try res.send(500, "text/plain; charset=utf-8", "Failed to create temp file");
-                    return;
-                }
-            }
-        }
-        if (!platform.handle.isValid(tmp_fd)) {
-            try res.send(500, "text/plain; charset=utf-8", "Failed to allocate temp file");
+        const tmp = self.createTemp(snap, st.mode, &tmp_buf) catch |err| {
+            try res.send(500, "text/plain; charset=utf-8", tempErrorText(err));
             return;
-        }
+        };
+        const tmp_fd = tmp.fd;
+        const tmp_path_z = tmp.path;
 
         var renamed = false;
         defer {
@@ -950,8 +956,6 @@ pub const FileGrants = struct {
         defer {
             if (tmp_open) pfs.close(tmp_fd);
         }
-
-        pfs.fchmod(tmp_fd, st.mode) catch {};
 
         if (append_base_len) |base_len| {
             try copyPrefixToFd(orig_fd, tmp_fd, base_len, scratch);
@@ -995,8 +999,58 @@ pub const FileGrants = struct {
         renamed = true;
         fsyncDir(snap.dir_path.ptr);
 
-        self.updateIdentity(token, new_st.id, new_st.mode);
+        try self.sendSaved(res, token, new_st, cors_origin);
+    }
 
+    const TempFile = struct { fd: pfs.Fd, path: [:0]const u8 };
+    const TempError = error{ TempPathTooLong, TempCreateFailed, TempExhausted };
+
+    fn tempErrorText(err: anyerror) []const u8 {
+        return switch (err) {
+            error.TempPathTooLong => "Temp path too long",
+            error.TempCreateFailed => "Failed to create temp file",
+            error.TempExhausted => "Failed to allocate temp file",
+            else => "Failed to create temp file",
+        };
+    }
+
+    /// Create `.{basename}.ag.{pid}.{seq}.tmp` next to the target (same
+    /// directory, so the final rename is atomic), exclusively, with `mode`.
+    fn createTemp(self: *FileGrants, snap: *const GrantSnapshot, mode: u32, buf: *[PATH_MAX]u8) TempError!TempFile {
+        const pid = platform.process.currentPid();
+        const sep: []const u8 = if (std.mem.eql(u8, snap.dir_path, "/")) "" else "/";
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const seq = self.temp_seq.fetchAdd(1, .monotonic);
+            const candidate = std.fmt.bufPrint(
+                buf,
+                "{s}{s}.{s}.ag.{d}.{d}.tmp\x00",
+                .{ snap.dir_path, sep, snap.basename, pid, seq },
+            ) catch std.fmt.bufPrint(
+                buf,
+                "{s}{s}.ag.{d}.{d}.tmp\x00",
+                .{ snap.dir_path, sep, pid, seq },
+            ) catch return error.TempPathTooLong;
+            const path_z = candidate[0 .. candidate.len - 1 :0];
+            if (pfs.createExclusive(path_z.ptr, mode)) |fd| {
+                pfs.fchmod(fd, mode) catch {};
+                return .{ .fd = fd, .path = path_z };
+            } else |err| {
+                if (err != error.PathAlreadyExists) return error.TempCreateFailed;
+            }
+        }
+        return error.TempExhausted;
+    }
+
+    /// Record the saved file's identity and reply 200 with its new ETag.
+    fn sendSaved(self: *FileGrants, res: anytype, token: []const u8, new_st: StatResult, cors_origin: ?[]const u8) !void {
+        self.updateIdentity(token, new_st.id, new_st.mode);
+        return sendSavedResponse(res, new_st, cors_origin);
+    }
+};
+
+fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {
+    {
         var new_raw_tag: [96]u8 = undefined;
         var new_quoted_tag: [98]u8 = undefined;
         const new_etag_raw = new_st.id.formatTag(&new_raw_tag);
@@ -1033,6 +1087,220 @@ pub const FileGrants = struct {
             n += 1;
         }
         try res.sendWithHeaderSlice(200, resp_body, hdrs[0..n]);
+    }
+}
+
+fn sendConflictResponse(
+    res: anytype,
+    status: u16,
+    err_code: []const u8,
+    current_id: FileIdentity,
+    cors_origin: ?[]const u8,
+) !void {
+    var raw_tag: [96]u8 = undefined;
+    var quoted_tag: [98]u8 = undefined;
+    const etag_raw = current_id.formatTag(&raw_tag);
+    const etag_q = current_id.formatQuoted(&quoted_tag);
+    var size_buf: [32]u8 = undefined;
+    var mtime_buf: [32]u8 = undefined;
+    const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{current_id.size}) catch "0";
+    const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{current_id.mtimeMs()}) catch "0";
+    var body_buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "{{\"ok\":false,\"error\":\"{s}\",\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d}}}",
+        .{ err_code, etag_raw, current_id.size, current_id.mtimeMs() },
+    ) catch "{\"ok\":false,\"error\":\"conflict\"}";
+
+    var hdrs: [8]std.http.Header = undefined;
+    var n: usize = 0;
+    hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
+    n += 1;
+    hdrs[n] = .{ .name = "ETag", .value = etag_q };
+    n += 1;
+    hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
+    n += 1;
+    hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
+    n += 1;
+    hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
+    n += 1;
+    if (cors_origin) |co| {
+        hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
+        n += 1;
+        hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
+        n += 1;
+        hdrs[n] = .{ .name = "Vary", .value = "Origin" };
+        n += 1;
+    }
+    try res.sendWithHeaderSlice(status, body, hdrs[0..n]);
+}
+
+/// A file-grant PUT in progress on the daemon's event loop.
+///
+/// Created by `servePut` (all checks that need only headers and a stat are
+/// already done, and the temp file exists). Then:
+/// 1. `.prepare` (append saves only, on the save worker): verify the base
+///    prefix hash and copy it into the temp file.
+/// 2. `.receive` (loop): `writeBody` with each chunk as it arrives.
+/// 3. `.commit` (save worker): fsync, atomic replace, sync the directory.
+/// 4. `.finished` (loop): `writeResponse`, then `destroy`.
+/// A failure at any step sets `outcome` and jumps to `.finished`.
+pub const UploadJob = struct {
+    allocator: std.mem.Allocator,
+    /// Null once the owning app unloaded (`daemon/http_conn.zig` forgetGrants):
+    /// the save still completes, the registry is just not updated.
+    grants: ?*FileGrants,
+    token: Token,
+    target_path: [:0]u8,
+    dir_path: [:0]u8,
+    tmp_path: [:0]u8,
+    orig_fd: pfs.Fd,
+    tmp_fd: pfs.Fd,
+    tmp_open: bool = true,
+    renamed: bool = false,
+    orig_id: FileIdentity,
+    append_base_len: ?u64,
+    want_sha: [64]u8,
+    cors_origin: ?[]u8,
+    stage: Stage,
+    outcome: Outcome = .pending,
+    new_st: StatResult = undefined,
+
+    pub const Stage = enum { prepare, receive, commit, finished };
+    pub const Outcome = union(enum) {
+        pending,
+        ok,
+        conflict: struct { status: u16, code: []const u8 },
+        failed: struct { status: u16, msg: []const u8 },
+    };
+
+    fn create(
+        fg: *FileGrants,
+        token: []const u8,
+        snap: *const GrantSnapshot,
+        orig_fd: pfs.Fd,
+        st: StatResult,
+        append_base_len: ?u64,
+        want_sha: [64]u8,
+        cors_origin: ?[]const u8,
+    ) !*UploadJob {
+        const a = fg.allocator;
+        var tmp_buf: [PATH_MAX]u8 = undefined;
+        const tmp = try fg.createTemp(snap, st.mode, &tmp_buf);
+        errdefer {
+            pfs.close(tmp.fd);
+            pfs.unlink(tmp.path.ptr);
+        }
+        const job = try a.create(UploadJob);
+        errdefer a.destroy(job);
+        const tmp_path = try a.dupeSentinel(u8, tmp.path, 0);
+        errdefer a.free(tmp_path);
+        const target_path = try a.dupeSentinel(u8, snap.path, 0);
+        errdefer a.free(target_path);
+        const dir_path = try a.dupeSentinel(u8, snap.dir_path, 0);
+        errdefer a.free(dir_path);
+        const cors = if (cors_origin) |co| try a.dupe(u8, co) else null;
+
+        var tok: Token = undefined;
+        @memcpy(&tok, token[0..TokenLen]);
+        job.* = .{
+            .allocator = a,
+            .grants = fg,
+            .token = tok,
+            .target_path = target_path,
+            .dir_path = dir_path,
+            .tmp_path = tmp_path,
+            .orig_fd = orig_fd,
+            .tmp_fd = tmp.fd,
+            .orig_id = st.id,
+            .append_base_len = append_base_len,
+            .want_sha = want_sha,
+            .cors_origin = cors,
+            .stage = if (append_base_len != null) .prepare else .receive,
+        };
+        return job;
+    }
+
+    /// Whether the job is waiting for the save worker (`.prepare`/`.commit`).
+    pub fn needsWorker(self: *const UploadJob) bool {
+        return self.stage == .prepare or self.stage == .commit;
+    }
+
+    /// Append one chunk of the request body (loop thread, `.receive`).
+    pub fn writeBody(self: *UploadJob, bytes: []const u8) void {
+        if (self.stage != .receive) return;
+        pfs.writeAll(self.tmp_fd, bytes) catch self.fail(500, "Write failed");
+    }
+
+    /// The whole body has arrived: queue the commit for the save worker.
+    pub fn finishBody(self: *UploadJob) void {
+        if (self.stage == .receive) self.stage = .commit;
+    }
+
+    /// Abort with a response (e.g. the body was malformed).
+    pub fn fail(self: *UploadJob, status: u16, msg: []const u8) void {
+        self.outcome = .{ .failed = .{ .status = status, .msg = msg } };
+        self.stage = .finished;
+    }
+
+    /// The blocking step for the current stage. Runs on the save worker.
+    pub fn runBlocking(self: *UploadJob, scratch: []u8) void {
+        switch (self.stage) {
+            .prepare => {
+                const base_len = self.append_base_len.?;
+                const got_sha = hashPrefixSha256(self.orig_fd, base_len, scratch) catch {
+                    return self.fail(500, "Failed to hash base file");
+                };
+                if (!std.ascii.eqlIgnoreCase(&got_sha, &self.want_sha)) {
+                    self.outcome = .{ .conflict = .{ .status = 409, .code = "base_hash_mismatch" } };
+                    self.stage = .finished;
+                    return;
+                }
+                copyPrefixToFd(self.orig_fd, self.tmp_fd, base_len, scratch) catch {
+                    return self.fail(500, "Failed to copy base file");
+                };
+                self.stage = .receive;
+            },
+            .commit => {
+                pfs.syncFile(self.tmp_fd) catch return self.fail(500, "fsync failed");
+                self.new_st = statFd(self.tmp_fd) catch return self.fail(500, "fstat failed");
+                pfs.close(self.tmp_fd);
+                self.tmp_open = false;
+                pfs.atomicReplace(self.tmp_path.ptr, self.target_path.ptr) catch return self.fail(500, "rename failed");
+                self.renamed = true;
+                fsyncDir(self.dir_path.ptr);
+                self.outcome = .ok;
+                self.stage = .finished;
+            },
+            .receive, .finished => {},
+        }
+    }
+
+    /// Write the final response (loop thread, `.finished`).
+    pub fn writeResponse(self: *UploadJob, out: *std.Io.Writer) !void {
+        var res: RawResponse = .{ .out = out };
+        switch (self.outcome) {
+            .ok => {
+                if (self.grants) |g| g.updateIdentity(&self.token, self.new_st.id, self.new_st.mode);
+                try sendSavedResponse(&res, self.new_st, self.cors_origin);
+            },
+            .conflict => |c| try sendConflictResponse(&res, c.status, c.code, self.orig_id, self.cors_origin),
+            .failed => |f| try res.send(f.status, "text/plain; charset=utf-8", f.msg),
+            .pending => try res.send(500, "text/plain; charset=utf-8", "Save interrupted"),
+        }
+    }
+
+    /// Close files, remove the temp file unless it replaced the target, free.
+    pub fn destroy(self: *UploadJob) void {
+        const a = self.allocator;
+        if (self.tmp_open) pfs.close(self.tmp_fd);
+        if (!self.renamed) pfs.unlink(self.tmp_path.ptr);
+        pfs.close(self.orig_fd);
+        a.free(self.tmp_path);
+        a.free(self.target_path);
+        a.free(self.dir_path);
+        if (self.cors_origin) |co| a.free(co);
+        a.destroy(self);
     }
 };
 

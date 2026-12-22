@@ -215,6 +215,14 @@ pub fn sendFileSlice(out: handle.Handle, in: c.fd_t, offset: u64, count: usize, 
     return sendFileSliceGeneric(out, in, offset, count, scratch);
 }
 
+/// No portable read-ahead hint on macOS; FreeBSD's posix_fadvise is not
+/// worth a separate code path for a hint.
+pub fn adviseWillNeed(fd: c.fd_t, offset: u64, len: u64) void {
+    _ = fd;
+    _ = offset;
+    _ = len;
+}
+
 pub fn memoryTempDir(io: std.Io) ?[]const u8 {
     _ = io;
     return null;

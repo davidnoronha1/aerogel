@@ -38,7 +38,9 @@ pub fn connect(path: []const u8) !handle.Handle {
     return impl.connect(path);
 }
 
-/// Accept one pending connection on a non-blocking listener, or null.
+/// Accept one pending connection on a non-blocking stream listener (the
+/// control socket, or the daemon's TCP listener), or null. The returned
+/// handle is close-on-exec, so spawned browsers never inherit it.
 pub fn accept(listener: handle.Handle) ?handle.Handle {
     return impl.accept(listener);
 }

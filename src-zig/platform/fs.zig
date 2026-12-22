@@ -6,6 +6,7 @@
 //! |------------------|-----------------------|--------------------------------|-------------|-----------------------|
 //! | file identity    | statx dev+inode       | fstat dev+inode                | unsupported | fstat                 |
 //! | send file slice  | sendfile              | BSD sendfile (macOS/FreeBSD)   | unsupported | pread + write         |
+//! | read-ahead hint  | posix_fadvise         | no-op                          | no-op       | no-op                 |
 //! | copy range       | copy_file_range       | copy_file_range on FreeBSD     | unsupported | pread + write         |
 //! | atomic save      | rename + fsync        | rename + F_FULLFSYNC on macOS  | unsupported | rename + fsync        |
 //! | private dir      | O_NOFOLLOW + statx    | O_NOFOLLOW + fstat             | unsupported | O_NOFOLLOW + fstat    |
@@ -178,6 +179,13 @@ pub fn copyRange(src: Fd, src_offset: u64, dst: Fd, count: u64, scratch: []u8) C
 /// fallback reads at most `scratch.len` bytes per call.
 pub fn sendFileSlice(out: handle.Handle, in: Fd, offset: u64, count: usize, scratch: []u8) SendError!usize {
     return impl.sendFileSlice(out, in, offset, count, scratch);
+}
+
+/// Hint that `[offset, offset+len)` of `fd` will be read soon, so the kernel
+/// can start read-ahead (posix_fadvise WILLNEED on Linux). A no-op where the
+/// OS has no such hint; never fails.
+pub fn adviseWillNeed(fd: Fd, offset: u64, len: u64) void {
+    impl.adviseWillNeed(fd, offset, len);
 }
 
 /// Ensure `path` exists as a directory owned by us with mode `0700`.

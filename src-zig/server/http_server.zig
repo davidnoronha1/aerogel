@@ -8,6 +8,8 @@ const Listener = socket_mod.Listener;
 const log_mod = @import("../util/log.zig");
 const compress_mod = @import("../util/compress.zig");
 const sync = @import("../util/sync.zig");
+const platform = @import("../platform/platform.zig");
+const files_mod = @import("../files/grants.zig");
 
 const arena_retain_limit: usize = 32 * 1024;
 const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
@@ -58,6 +60,24 @@ pub const Request = struct {
     }
 };
 
+/// An open file range whose bytes the daemon's event loop sends after the
+/// response head (see `Response.can_defer`). The loop owns and closes `handle`.
+pub const DeferredFile = struct {
+    handle: platform.Handle,
+    offset: u64,
+    length: u64,
+};
+
+/// Work a handler handed back to the daemon's event loop instead of finishing
+/// inline. Only produced when `Response.can_defer` is set.
+pub const Deferred = union(enum) {
+    none,
+    /// The head is written; send this file range as the body.
+    file: DeferredFile,
+    /// A file-grant PUT: the loop feeds the body and sends the reply later.
+    upload: *files_mod.UploadJob,
+};
+
 pub const Response = struct {
     server: *HTTPServer,
     arena: std.mem.Allocator,
@@ -65,6 +85,12 @@ pub const Response = struct {
     sock: Socket,
     sent: bool = false,
     socket_released: bool = false,
+    /// Set by the daemon's non-blocking connection loop (`daemon/http_conn.zig`).
+    /// Handlers with large bodies (file grants, static files) then return the
+    /// work in `deferred` instead of blocking on the socket. Standalone mode
+    /// leaves it false and keeps the blocking path.
+    can_defer: bool = false,
+    deferred: Deferred = .none,
 
     /// Send a response with already-parsed headers (no allocation).
     pub fn sendWithHeaderSlice(self: *Response, status: u16, body: []const u8, extra_headers: []const std.http.Header) !void {
@@ -183,7 +209,7 @@ fn statusFromU16(status: u16) std.http.Status {
     return @fromBackingInt(@intCast(@as(u10, @intCast(status))));
 }
 
-fn decodeUrlPath(allocator: std.mem.Allocator, raw_path: []const u8) ![]const u8 {
+pub fn decodeUrlPath(allocator: std.mem.Allocator, raw_path: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, raw_path, '%') == null) return raw_path;
     const owned = try allocator.dupe(u8, raw_path);
     return std.Uri.percentDecodeInPlace(owned);
@@ -828,7 +854,8 @@ pub const HTTPServer = struct {
 
     fn tryServeDiskFile(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, rel_path: []const u8, accept_gzip: bool, is_head: bool, label: []const u8) !bool {
         var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
-        defer file.close(self.io);
+        // A deferred response (daemon event loop) takes ownership of the handle.
+        defer if (res.deferred != .file) file.close(self.io);
         const st = file.stat(self.io) catch return false;
         const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
         log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s}{s} ({s}, {d} bytes)", .{ req.raw_url, label, abs_path, content_type, st.size });
@@ -1138,8 +1165,20 @@ pub const HTTPServer = struct {
 
         var headers_buf: [5]std.http.Header = undefined;
         const hdrs = self.buildContentHeaders(&headers_buf, content_type, null);
-        var body_buf: [16 * 1024]u8 = undefined;
         var empty_buf: [0]u8 = .{};
+
+        if (res.can_defer and !is_head) {
+            // Daemon event loop: write the head only; the loop sends the file
+            // in slices so a large asset never blocks other connections.
+            _ = try res.http.respondStreaming(&empty_buf, .{
+                .content_length = file_size,
+                .respond_options = .{ .keep_alive = false, .extra_headers = hdrs },
+            });
+            res.deferred = .{ .file = .{ .handle = file.handle, .offset = 0, .length = file_size } };
+            return;
+        }
+
+        var body_buf: [16 * 1024]u8 = undefined;
         var body = try res.http.respondStreaming(if (is_head) &empty_buf else &body_buf, .{
             .content_length = file_size,
             .respond_options = .{

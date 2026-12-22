@@ -81,6 +81,10 @@ pub fn sendFileSlice(out: handle.Handle, in: linux.fd_t, offset: u64, count: usi
     }
 }
 
+pub fn adviseWillNeed(fd: linux.fd_t, offset: u64, len: u64) void {
+    _ = linux.fadvise(fd, @intCast(offset), @intCast(len), linux.POSIX_FADV.WILLNEED);
+}
+
 pub fn memoryTempDir(io: std.Io) ?[]const u8 {
     var d = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return null;
     d.close(io);
