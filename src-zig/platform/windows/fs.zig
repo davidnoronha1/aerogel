@@ -91,6 +91,21 @@ pub fn symlink(target: [*:0]const u8, link: [*:0]const u8) error{ SymlinkFailed,
     _ = link;
     return error.Unsupported;
 }
+pub fn linkNoReplace(old: [*:0]const u8, new: [*:0]const u8) error{ PathAlreadyExists, LinkFailed, Unsupported }!void {
+    _ = old;
+    _ = new;
+    return error.Unsupported;
+}
+pub fn fdPath(fd: H, out: *fs.PathBuf) error{ PathFailed, Unsupported }![]const u8 {
+    _ = fd;
+    _ = out;
+    return error.Unsupported;
+}
+pub fn readDirNames(allocator: std.mem.Allocator, dir: H) error{ ListFailed, OutOfMemory, Unsupported }![][]u8 {
+    _ = allocator;
+    _ = dir;
+    return error.Unsupported;
+}
 pub fn copyRange(src: H, src_offset: u64, dst: H, count: u64, scratch: []u8) fs.CopyError!void {
     _ = src;
     _ = src_offset;

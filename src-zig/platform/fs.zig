@@ -32,6 +32,13 @@ pub const backends = struct {
 };
 
 pub const Fd = handle.Handle;
+/// Whether `fdPath` can report where an open descriptor lives. Code that must
+/// confirm "the file I opened is inside this root" refuses to run where this is
+/// false, instead of trusting the path it checked before the open.
+pub const verifies_open_paths: bool = switch (builtin.os.tag) {
+    .linux, .macos => true,
+    else => false,
+};
 pub const max_path_bytes: usize = 4096;
 pub const PathBuf = [max_path_bytes]u8;
 
@@ -159,6 +166,27 @@ pub fn atomicReplace(src: [*:0]const u8, dst: [*:0]const u8) error{ RenameFailed
 
 pub fn unlink(path: [*:0]const u8) void {
     impl.unlink(path);
+}
+
+/// Hard-link `new` to `old`, failing with `PathAlreadyExists` if `new` exists
+/// (never replaces). Used for no-clobber commits: link the temp file, then unlink it.
+pub fn linkNoReplace(old: [*:0]const u8, new: [*:0]const u8) error{ PathAlreadyExists, LinkFailed, Unsupported }!void {
+    return impl.linkNoReplace(old, new);
+}
+
+/// The path the kernel reports for the object behind an open descriptor, with
+/// every symlink already resolved. Callers use it to confirm what they opened is
+/// where they checked it. `error.Unsupported` where the OS has no such query; a
+/// caller that needs the answer must then refuse the operation.
+pub fn fdPath(fd: Fd, out: *PathBuf) error{ PathFailed, Unsupported }![]const u8 {
+    return impl.fdPath(fd, out);
+}
+
+/// Names of the entries in an open directory, excluding `.` and `..`. Consumes
+/// `dir` (it is closed on return, success or failure). Caller frees each name
+/// and the slice.
+pub fn readDirNames(allocator: std.mem.Allocator, dir: Fd) error{ ListFailed, OutOfMemory, Unsupported }![][]u8 {
+    return impl.readDirNames(allocator, dir);
 }
 
 pub fn symlink(target: [*:0]const u8, link: [*:0]const u8) error{ SymlinkFailed, Unsupported }!void {

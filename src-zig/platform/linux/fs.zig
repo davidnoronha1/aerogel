@@ -23,6 +23,8 @@ pub const syncDir = posix.syncDir;
 pub const atomicReplace = posix.atomicReplace;
 pub const unlink = posix.unlink;
 pub const symlink = posix.symlink;
+pub const linkNoReplace = posix.linkNoReplace;
+pub const readDirNames = posix.readDirNames;
 
 pub fn fstat(fd: linux.fd_t) fs.StatError!fs.Stat {
     var st: linux.Statx = std.mem.zeroes(linux.Statx);
@@ -89,4 +91,12 @@ pub fn memoryTempDir(io: std.Io) ?[]const u8 {
     var d = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return null;
     d.close(io);
     return "/dev/shm";
+}
+
+pub fn fdPath(fd: linux.fd_t, out: *fs.PathBuf) error{ PathFailed, Unsupported }![]const u8 {
+    var proc_buf: [64]u8 = undefined;
+    const proc = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0) catch return error.PathFailed;
+    const rc = linux.readlink(proc.ptr, out, out.len);
+    if (linux.errno(rc) != .SUCCESS) return error.PathFailed;
+    return out[0..rc];
 }

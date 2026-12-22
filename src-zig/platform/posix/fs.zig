@@ -138,6 +138,42 @@ pub fn symlink(target: [*:0]const u8, link: [*:0]const u8) error{ SymlinkFailed,
     if (c.symlink(target, link) != 0) return error.SymlinkFailed;
 }
 
+pub fn linkNoReplace(old: [*:0]const u8, new: [*:0]const u8) error{ PathAlreadyExists, LinkFailed, Unsupported }!void {
+    const rc = c.link(old, new);
+    if (rc == 0) return;
+    if (std.posix.errno(rc) == .EXIST) return error.PathAlreadyExists;
+    return error.LinkFailed;
+}
+
+/// macOS asks the kernel for the path of a descriptor (F_GETPATH). Other POSIX
+/// systems have no portable equivalent here, so they report `Unsupported`.
+pub fn fdPath(fd: c.fd_t, out: *fs.PathBuf) error{ PathFailed, Unsupported }![]const u8 {
+    if (!is_darwin) return error.Unsupported;
+    if (c.fcntl(fd, c.F.GETPATH, &out.*) != 0) return error.PathFailed;
+    return std.mem.sliceTo(out, 0);
+}
+
+pub fn readDirNames(allocator: std.mem.Allocator, dir: c.fd_t) error{ ListFailed, OutOfMemory, Unsupported }![][]u8 {
+    // fdopendir takes ownership of `dir`: closedir closes it, and a failed
+    // call must close it here.
+    const d = c.fdopendir(dir) orelse {
+        _ = c.close(dir);
+        return error.ListFailed;
+    };
+    defer _ = c.closedir(d);
+    var names = std.array_list.Managed([]u8).init(allocator);
+    errdefer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit();
+    }
+    while (c.readdir(d)) |ent| {
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        try names.append(try allocator.dupe(u8, name));
+    }
+    return names.toOwnedSlice();
+}
+
 /// Generic pread + write copy. Writes at `dst`'s current position.
 pub fn copyRangeGeneric(src: c.fd_t, src_offset: u64, dst: c.fd_t, count: u64, scratch: []u8) fs.CopyError!void {
     var offset = src_offset;
