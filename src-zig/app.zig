@@ -433,7 +433,10 @@ pub const App = struct {
                 &self.browser_pid,
             );
             if (self.browser_pid != platform.process.no_pid) {
-                if (self.bridge) |b| b.browser_pid = self.browser_pid;
+                if (self.bridge) |b| b.watchBrowser(self.browser_pid) catch |err| {
+                    platform.process.terminate(self.browser_pid);
+                    return err;
+                };
             }
         } else {
             log_mod.logger.info("Host ready (no browser launch requested)", .{});

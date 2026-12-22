@@ -71,6 +71,7 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | process | `spawnBrowserWithPipes` (CDP on fds 3/4) | fork + dup2 + execve | same | `UnsupportedOs` | — |
 | process | `spawnDetached` | fork + setsid + execve, output to log | same | `UnsupportedOs` (DETACHED_PROCESS planned) | — |
 | process | `hasExited`, `waitExit`, `terminate`, `forceKill` | waitpid(WNOHANG), SIGTERM, SIGKILL | same | WaitForSingleObject, TerminateProcess (unverified) | — |
+| process | `ExitWaiter` (one thread that blocks until the child exits, then calls back; reaps it) | waitpid(0) on a 1 MiB thread | same | WaitForSingleObject on a thread (unverified) | — |
 | process | `installStopHandler` | sigaction INT/TERM | same | not installed | — |
 | process | `currentPid`, `effectiveUserId`, `getCacheDir`, `getTempDir`, `userDataDir`, `findExecutable` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
 | browser | `findBrowser`, `resolveFirefoxProfileDir` | bin dirs + `$PATH`, snap Firefox | `/Applications` on macOS | Program Files / LocalAppData | — |

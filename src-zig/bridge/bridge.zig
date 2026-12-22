@@ -307,6 +307,13 @@ pub const ExitWatch = struct {
         };
         return now_ms - since >= if (self.connected_once) reconnect_grace_ms else first_connect_grace_ms;
     }
+
+    /// When the grace period pending after `shouldExit` set `idle_since_ms` ends,
+    /// or null when no grace period is pending (nothing to time out).
+    pub fn deadlineMs(self: *const ExitWatch) ?i64 {
+        const since = self.idle_since_ms orelse return null;
+        return since + if (self.connected_once) reconnect_grace_ms else first_connect_grace_ms;
+    }
 };
 
 test "bridge: a browser exit ends standalone mode only once no page is connected" {
@@ -332,6 +339,20 @@ test "bridge: a browser exit ends standalone mode only once no page is connected
     try std.testing.expect(never.shouldExit(10_000, true, 0));
 }
 
+test "bridge: ExitWatch exposes its grace deadline only while one is pending" {
+    var w: ExitWatch = .{};
+    try std.testing.expectEqual(@as(?i64, null), w.deadlineMs());
+    // Browser gone, nobody connected: the grace starts at the first look.
+    _ = w.shouldExit(500, true, 0);
+    try std.testing.expectEqual(@as(?i64, 10_500), w.deadlineMs());
+    // A page connects: nothing pending.
+    _ = w.shouldExit(600, true, 1);
+    try std.testing.expectEqual(@as(?i64, null), w.deadlineMs());
+    // The page leaves: the reconnect grace applies from now.
+    _ = w.shouldExit(700, true, 0);
+    try std.testing.expectEqual(@as(?i64, 2_700), w.deadlineMs());
+}
+
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -340,13 +361,19 @@ pub const BridgeServer = struct {
     origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
+    /// Set once `watchBrowser` has been called; the browser's pid is owned by `browser_waiter`.
     browser_pid: ?platform.process.Pid = null,
+    /// Blocked on the browser's pid; reaps it. Joined in `deinit`.
+    browser_waiter: ?platform.process.ExitWaiter = null,
+    /// Stored by the waiter thread when the browser has exited.
+    browser_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     exit_watch: ExitWatch = .{},
     /// Per-instance callback slot (isolates native callbacks across daemon apps).
     callback_slot: ?usize = null,
     /// Set by `stopWorker()` (used in daemon mode) to exit `waitForNativeCall()`.
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// True in daemon mode so worker threads do not poll a shared `browser_pid`.
+    /// True in daemon mode. The waiter no longer reads it: a daemon bridge has no
+    /// `browser_pid`, so it only ever stops through `stopWorker`.
     managed_lifecycle: bool = false,
     /// True when driven by the daemon's single-threaded `poll()` event loop.
     event_loop_mode: bool = false,
@@ -668,13 +695,35 @@ pub const BridgeServer = struct {
         return self.connections.items.len;
     }
 
-    fn browserGone(self: *BridgeServer) bool {
-        const pid = self.browser_pid orelse return false;
-        const exited = platform.process.hasExited(pid);
-        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        return self.exit_watch.shouldExit(now, exited, self.connectionCount());
+    /// Start blocking on the browser's exit. The browser exiting (and every page
+    /// connecting or disconnecting) wakes `waitForNativeCall`; nothing polls.
+    pub fn watchBrowser(self: *BridgeServer, pid: platform.process.Pid) !void {
+        if (self.browser_waiter != null) return error.AlreadyWatching;
+        self.browser_waiter = try platform.process.ExitWaiter.start(pid, self, onBrowserExit);
+        self.browser_pid = pid;
     }
 
+    fn onBrowserExit(ctx: *anyopaque) void {
+        const self: *BridgeServer = @ptrCast(@alignCast(ctx));
+        self.browser_exited.store(true, .release);
+        self.wakeWaiter();
+    }
+
+    /// Wake `waitForNativeCall` so it re-checks its state. Takes the queue lock,
+    /// so a waiter between its check and its wait cannot miss the signal.
+    fn wakeWaiter(self: *BridgeServer) void {
+        self.native_work_lock.lock(self.io) catch {
+            self.native_work_cond.broadcast(self.io);
+            return;
+        };
+        self.native_work_cond.broadcast(self.io);
+        self.native_work_lock.unlock(self.io);
+    }
+
+    /// Blocks until a native call is queued (returns it), or until the bridge
+    /// should stop: `stopWorker` was called, or standalone mode has seen the
+    /// browser exit with no page connected for the grace period. The wait is
+    /// untimed, except while a grace deadline is pending.
     pub fn waitForNativeCall(self: *BridgeServer) ?NativeCallRequest {
         self.native_work_lock.lock(self.io) catch return null;
         while (self.native_work_queue.items.len == 0) {
@@ -682,27 +731,28 @@ pub const BridgeServer = struct {
                 self.native_work_lock.unlock(self.io);
                 return null;
             }
-            // Use a 1-second timed wait (shorter in daemon mode for crisp shutdown)
-            // so we can periodically check stop flags or browser liveness.
-            const wait_ns: i96 = if (self.managed_lifecycle) 200_000_000 else 1_000_000_000;
-            self.native_work_cond.waitTimeout(self.io, &self.native_work_lock, .{
-                .duration = .{
-                    .raw = .{ .nanoseconds = wait_ns },
-                    .clock = .awake,
-                },
-            }) catch {
-                if (self.stopping.load(.acquire)) {
-                    self.native_work_lock.unlock(self.io);
-                    return null;
-                }
-                if (self.managed_lifecycle) continue;
-                if (self.browserGone()) {
+            if (self.browser_waiter != null) {
+                const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                const clients = self.connectionCount();
+                const exited = self.browser_exited.load(.acquire);
+                if (self.exit_watch.shouldExit(now, exited, clients)) {
                     log_mod.logger.info("Browser process exited and no window is connected, shutting down", .{});
                     self.native_work_lock.unlock(self.io);
                     return null;
                 }
-                continue;
-            };
+                if (self.exit_watch.deadlineMs()) |deadline| {
+                    // Only a pending grace period needs a timed wait.
+                    const wait_ms = @max(deadline - now, 1);
+                    self.native_work_cond.waitTimeout(self.io, &self.native_work_lock, .{
+                        .duration = .{
+                            .raw = .{ .nanoseconds = wait_ms * std.time.ns_per_ms },
+                            .clock = .awake,
+                        },
+                    }) catch {};
+                    continue;
+                }
+            }
+            self.native_work_cond.waitUncancelable(self.io, &self.native_work_lock);
         }
         const req = self.native_work_queue.orderedRemove(0);
         self.native_work_lock.unlock(self.io);
@@ -819,6 +869,16 @@ pub const BridgeServer = struct {
 
     pub fn deinit(self: *BridgeServer) void {
         self.stopWorker();
+        // The waiter thread holds `self`: stop it before freeing anything. A
+        // browser still running here is one we launched for this window, so it
+        // is asked to exit; the waiter reaps it and then returns.
+        if (self.browser_waiter) |*w| {
+            if (self.browser_pid) |pid| {
+                if (!self.browser_exited.load(.acquire)) platform.process.terminate(pid);
+            }
+            w.join();
+            self.browser_waiter = null;
+        }
         if (global_bridge == self) {
             global_bridge = null;
         }
@@ -1138,6 +1198,7 @@ pub const BridgeServer = struct {
         self.connections_lock.lock();
         try self.connections.append(ws);
         self.connections_lock.unlock();
+        self.wakeWaiter();
 
         defer {
             self.connections_lock.lock();
@@ -1148,6 +1209,7 @@ pub const BridgeServer = struct {
                 }
             }
             self.connections_lock.unlock();
+            self.wakeWaiter();
 
             self.pending_async_lock.lock();
             var it = self.pending_async.iterator();
@@ -1428,4 +1490,54 @@ test "bridge: callback slots isolate messages across multiple bridges" {
     try std.testing.expectEqualStrings("topic_a", a_topic);
     try std.testing.expectEqual(@as(usize, 1), b_len);
     try std.testing.expectEqualStrings("topic_b", b_topic);
+}
+
+const StopLater = struct {
+    fn run(br: *BridgeServer) void {
+        std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+        br.stopWorker();
+    }
+};
+
+test "bridge: stopWorker wakes a waiter that is blocked on a running browser" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const br = try BridgeServer.init(alloc, io, null, "http://stop.localhost:5000", null);
+    defer br.deinit();
+
+    const spawned = try platform.process.spawnBrowserWithPipes(alloc, &.{ "/bin/sleep", "30" });
+    platform.handle.close(spawned.read_fd);
+    platform.handle.close(spawned.write_fd);
+    try br.watchBrowser(spawned.pid);
+
+    // No page and a browser that runs for 30 s: only the stop can end the wait.
+    const stopper = try std.Thread.spawn(.{}, StopLater.run, .{br});
+    const start = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expect(br.waitForNativeCall() == null);
+    const took = std.Io.Clock.awake.now(io).toMilliseconds() - start;
+    stopper.join();
+    try std.testing.expect(took < 5_000);
+    // deinit terminates the still-running browser and reaps it through the waiter.
+}
+
+test "bridge: a browser exit ends the wait after the first-connect grace, with no page" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const br = try BridgeServer.init(alloc, io, null, "http://exit.localhost:5000", null);
+    defer br.deinit();
+
+    const spawned = try platform.process.spawnBrowserWithPipes(alloc, &.{ "/bin/sh", "-c", "exit 0" });
+    platform.handle.close(spawned.read_fd);
+    platform.handle.close(spawned.write_fd);
+    try br.watchBrowser(spawned.pid);
+
+    const start = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expect(br.waitForNativeCall() == null);
+    const took = std.Io.Clock.awake.now(io).toMilliseconds() - start;
+    // Exited at once; the waiter returns only after the 10 s first-connect grace.
+    try std.testing.expect(took >= ExitWatch.first_connect_grace_ms - 100);
+    try std.testing.expect(took < ExitWatch.first_connect_grace_ms + 5_000);
+    try std.testing.expect(br.browser_exited.load(.acquire));
 }

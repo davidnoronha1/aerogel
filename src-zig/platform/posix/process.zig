@@ -26,9 +26,10 @@ pub fn hasExited(pid: Pid) bool {
     return c.waitpid(pid, &status, WNOHANG) != 0;
 }
 
+/// Blocks until `pid` has exited and is reaped (returns at once if it already was).
 pub fn waitExit(pid: Pid) void {
     var status: c_int = 0;
-    _ = c.waitpid(pid, &status, 0);
+    while (c.waitpid(pid, &status, 0) < 0 and c.errno(-1) == .INTR) {}
 }
 
 pub fn terminate(pid: Pid) void {
