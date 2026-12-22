@@ -16,8 +16,8 @@
 //! The request is handed to the same middleware stack standalone mode uses
 //! (`HTTPServer.dispatchFrom`) once its head (and small body) is buffered:
 //! `std.http.Server` parses the buffered head and writes the response into
-//! memory, so handlers are unchanged. Handlers with large bodies see
-//! `Response.can_defer` and return their work in `Response.deferred`.
+//! memory, so handlers are unchanged. Slow work comes back in
+//! `Response.deferred`.
 //!
 //! Memory per connection is the record plus the 8 KiB head buffer, plus the
 //! response head; file bodies are never buffered (an upload holds at most one
@@ -660,24 +660,14 @@ pub const Engine = struct {
             .arena = arena,
             .http = &http_req,
             .sock = c.sock,
-            .can_defer = true,
             .keep_alive = reusable(c.head) and c.input_done,
-            .can_defer_gzip = c.gzip == null,
             .gzipped = c.gzip,
         };
         // The body was consumed here, not by std: tell it there is nothing to
         // discard, or it would mark the connection for closing.
         if (res.keep_alive and c.head.content_length != null) std_server.reader.state = .ready;
 
-        self.server.dispatchFrom(0, &req, &res) catch |err| {
-            log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
-            if (!res.sent and res.deferred == .none) {
-                res.send(500, "text/plain; charset=utf-8", "Internal Server Error") catch {};
-            }
-        };
-        if (!res.sent and res.deferred == .none) {
-            res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
-        }
+        self.server.handle(&req, &res);
 
         if (res.deferred == .gzip) {
             c.gzip = res.deferred.gzip;

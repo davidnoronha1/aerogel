@@ -13,13 +13,11 @@
 //! verify `X-Aerogel-Base-Length` + `X-Aerogel-Base-Sha256` and reuse the
 //! verified prefix via `copy_file_range(2)`.
 //!
-//! In daemon mode the response is driven by a non-blocking event loop
-//! (`daemon/http_conn.zig`). When the response object allows it
-//! (`res.can_defer`), GET hands the open file and range back to the loop
-//! (`res.deferred = .file`), which sends it in 256 KiB slices, and PUT hands
-//! back an `UploadJob`: the loop feeds it the body as it arrives and the slow
-//! steps (base hash and copy, fsync, atomic replace) run on the save worker.
-//! Standalone mode keeps the blocking, thread-per-connection path below.
+//! Handlers do not transfer file bytes themselves. GET returns the open file and
+//! range (`res.deferred = .file`), PUT returns an `UploadJob`. The daemon feeds
+//! and drains these from its event loop, with the slow steps (base hash and
+//! copy, fsync, atomic replace) on the save worker; standalone mode runs the
+//! same steps in place on the connection's thread.
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
@@ -356,11 +354,6 @@ fn writeRawHeadResponse(
     }
     try out.writeAll("\r\n");
     try out.flush();
-}
-
-fn canDefer(res: anytype) bool {
-    const T = @TypeOf(res.*);
-    return @hasField(T, "can_defer") and res.can_defer;
 }
 
 /// Minimal response writer for replies produced outside the middleware stack
@@ -795,48 +788,14 @@ pub const FileGrants = struct {
 
         if (is_head) {
             const phrase = if (status == 206) "Partial Content" else "OK";
-            try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
-            return;
+            return writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
         }
 
-        if (canDefer(res)) {
-            // Event loop: write the head now, hand the open file and range to
-            // the loop, which sends it in slices between other connections.
-            const phrase = if (status == 206) "Partial Content" else "OK";
-            try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
-            res.deferred = .{ .file = .{ .handle = fd, .offset = start, .length = length } };
-            fd_owned = false;
-            return;
-        }
-
-        if (res.sent) return error.ResponseAlreadySent;
-        res.sent = true;
-
-        var body_buf: [16 * 1024]u8 = undefined;
-        var body = try res.http.respondStreaming(&body_buf, .{
-            .content_length = length,
-            .respond_options = .{
-                .status = if (status == 206) .partial_content else .ok,
-                .keep_alive = res.keep_alive,
-                .extra_headers = hdrs[0..n],
-            },
-        });
-
-        const chunk = try self.allocator.alloc(u8, ChunkSize);
-        defer self.allocator.free(chunk);
-
-        var offset: u64 = start;
-        var remaining: u64 = length;
-        while (remaining > 0) {
-            const to_read: usize = @intCast(@min(remaining, chunk.len));
-            const nread = try preadAll(fd, chunk[0..to_read], offset);
-            if (nread == 0) break;
-            try body.writer.writeAll(chunk[0..nread]);
-            offset += nread;
-            remaining -= nread;
-        }
-        if (remaining != 0) return error.UnexpectedEof;
-        try body.end();
+        // Write the head; the server sends the range (`Response.deferred`).
+        const phrase = if (status == 206) "Partial Content" else "OK";
+        try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
+        res.deferred = .{ .file = .{ .handle = fd, .offset = start, .length = length } };
+        fd_owned = false;
     }
 
     fn servePut(
@@ -917,91 +876,13 @@ pub const FileGrants = struct {
             append_base_len = base_len;
         }
 
-        if (canDefer(res)) {
-            // Event loop: create the temp file now; the base check and copy,
-            // the body and the commit continue in `UploadJob`.
-            const job = UploadJob.create(self, token, snap, orig_fd, st, append_base_len, want_sha, cors_origin) catch |err| {
-                return res.send(500, "text/plain; charset=utf-8", tempErrorText(err));
-            };
-            orig_owned = false;
-            res.deferred = .{ .upload = job };
-            return;
-        }
-
-        const scratch = try self.allocator.alloc(u8, ChunkSize);
-        defer self.allocator.free(scratch);
-
-        if (append_base_len) |base_len| {
-            const got_sha = hashPrefixSha256(orig_fd, base_len, scratch) catch {
-                try res.send(500, "text/plain; charset=utf-8", "Failed to hash base file");
-                return;
-            };
-            if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
-                return self.sendConflict(res, 409, "base_hash_mismatch", st.id, cors_origin);
-            }
-        }
-
-        // Create temp file in same directory so rename(2) is atomic.
-        var tmp_buf: [PATH_MAX]u8 = undefined;
-        const tmp = self.createTemp(snap, st.mode, &tmp_buf) catch |err| {
-            try res.send(500, "text/plain; charset=utf-8", tempErrorText(err));
-            return;
+        // Create the temp file now. The server feeds the body to the job, which
+        // verifies and copies an append base, then commits.
+        const job = UploadJob.create(self, token, snap, orig_fd, st, append_base_len, want_sha, cors_origin) catch |err| {
+            return res.send(500, "text/plain; charset=utf-8", tempErrorText(err));
         };
-        const tmp_fd = tmp.fd;
-        const tmp_path_z = tmp.path;
-
-        var renamed = false;
-        defer {
-            if (!renamed) pfs.unlink(tmp_path_z.ptr);
-        }
-        var tmp_open = true;
-        defer {
-            if (tmp_open) pfs.close(tmp_fd);
-        }
-
-        if (append_base_len) |base_len| {
-            try copyPrefixToFd(orig_fd, tmp_fd, base_len, scratch);
-        }
-
-        // Stream request body directly to tmp_fd in bounded 256 KiB chunks.
-        const has_body = req.http.head.transfer_encoding != .none or (req.http.head.content_length orelse 0) > 0;
-        if (has_body) {
-            var body_transfer_buf: [16 * 1024]u8 = undefined;
-            const body_reader = req.http.readerExpectContinue(&body_transfer_buf) catch |err| switch (err) {
-                error.HttpExpectationFailed => {
-                    try res.send(417, "text/plain; charset=utf-8", "Expectation Failed");
-                    return;
-                },
-                error.WriteFailed => return error.WriteFailed,
-            };
-            while (true) {
-                const n = try body_reader.readSliceShort(scratch);
-                if (n == 0) break;
-                try writeAllFd(tmp_fd, scratch[0..n]);
-            }
-        }
-
-        pfs.syncFile(tmp_fd) catch {
-            try res.send(500, "text/plain; charset=utf-8", "fsync failed");
-            return;
-        };
-
-        const new_st = statFd(tmp_fd) catch {
-            try res.send(500, "text/plain; charset=utf-8", "fstat failed");
-            return;
-        };
-
-        pfs.close(tmp_fd);
-        tmp_open = false;
-
-        pfs.atomicReplace(tmp_path_z.ptr, snap.path.ptr) catch {
-            try res.send(500, "text/plain; charset=utf-8", "rename failed");
-            return;
-        };
-        renamed = true;
-        fsyncDir(snap.dir_path.ptr);
-
-        try self.sendSaved(res, token, new_st, cors_origin);
+        orig_owned = false;
+        res.deferred = .{ .upload = job };
     }
 
     const TempFile = struct { fd: pfs.Fd, path: [:0]const u8 };
@@ -1044,11 +925,6 @@ pub const FileGrants = struct {
         return error.TempExhausted;
     }
 
-    /// Record the saved file's identity and reply 200 with its new ETag.
-    fn sendSaved(self: *FileGrants, res: anytype, token: []const u8, new_st: StatResult, cors_origin: ?[]const u8) !void {
-        self.updateIdentity(token, new_st.id, new_st.mode);
-        return sendSavedResponse(res, new_st, cors_origin);
-    }
 };
 
 fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {
