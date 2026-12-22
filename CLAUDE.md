@@ -18,6 +18,7 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
   helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
 - `diskspace/`, `gsnode/`, `demos/bridge_demo/` (`demos/pb_demo/` legacy) — individual microapps. Each has its own
   `native/` (C or Zig sources) and a Vite+TS frontend.
+- `docs/daemon.md` — shared daemon mode architecture, control socket protocol, origin isolation, lifecycle, and launcher client API.
 - `docs/bridge.md` — deep-dive design doc for the data-plane rewrite (read
   this for full rationale; the summary below is derived from it).
 - `demos/install_demo/` — installer flow prototype.
@@ -225,6 +226,7 @@ and shim injection.
 ## Working in this repo
 
 - Build host binaries: `zig build` (outputs `aerogel-prod`, `aerogel-debug`, `aerogel`, `aerogel-tool` in `zig-out/bin/`)
+- Run daemon host / client: `aerogel daemon [ping|list|shutdown]` and `aerogel launch --config <path> [-- <argv...>]` (see `docs/daemon.md`; `aerogel --config <path>` remains standalone)
 - Run tests: `zig build test`
 - Package an app: `make package` or `zig build package -- ...`
 - Generate typed bindings: `aerogel-tool types --library ./native/libnative.so --output ./js/aerogel-types.ts`

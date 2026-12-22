@@ -5,6 +5,8 @@ const ShimTemplate =
     \\{s}
     \\(function() {{
     \\  "use strict";
+    \\  if (typeof location !== "undefined" && location.href === "about:blank") return;
+    \\  if (window["🦆"] && window.aerogel) return;
     \\  let _token = "{s}";
     \\  try {{
     \\    if (typeof document !== "undefined") {{
@@ -19,12 +21,14 @@ const ShimTemplate =
     \\
     \\  const _url = "{s}";
     \\  const _origin = "{s}";
+    \\  let _launchArgs = {s};
     \\  let _ws = null;
     \\  let _fns = null;
     \\  let _schema = null;
     \\  let _manifest = null;
     \\  const _pending = new Map();
     \\  const _messageHandlers = new Map();
+    \\  const _launchHandlers = new Set();
     \\  let _tok = 0;
     \\
     \\  function _nextToken() {{
@@ -71,6 +75,13 @@ const ShimTemplate =
     \\      if (10 + topicLen > frame.byteLength) return;
     \\      const topic = new TextDecoder().decode(new Uint8Array(frame, 10, topicLen));
     \\      const data = new Uint8Array(frame, 10 + topicLen);
+    \\      if (topic === "launch") {{
+    \\        try {{
+    \\          const parsed = JSON.parse(new TextDecoder().decode(data));
+    \\          _launchArgs = parsed;
+    \\          for (const cb of _launchHandlers) {{ try {{ cb(parsed); }} catch(e){{ console.error(e); }} }}
+    \\        }} catch (e) {{ console.error("[🦆] invalid launch payload", e); }}
+    \\      }}
     \\      const handlers = _messageHandlers.get(topic);
     \\      if (handlers) for (const cb of handlers) {{ try {{ cb(data); }} catch(e){{ console.error(e); }} }}
     \\      return;
@@ -136,6 +147,11 @@ const ShimTemplate =
     \\
     \\  const bridgeApi = {{
     \\    ready: readyPromise,
+    \\    get launchArgs() {{ return _launchArgs; }},
+    \\    onLaunch(cb) {{
+    \\      _launchHandlers.add(cb);
+    \\      return () => _launchHandlers.delete(cb);
+    \\    }},
     \\    async callFn(name, params) {{
     \\      await readyPromise;
     \\      const fn = _fns ? _fns.get(name) : null;
@@ -239,11 +255,22 @@ pub fn buildJSApiSource(
     bridge_origin: []const u8,
     bridge_token: ?[]const u8,
 ) ![]u8 {
+    return buildJSApiSourceWithLaunch(allocator, bridge_url, bridge_origin, bridge_token, null);
+}
+
+pub fn buildJSApiSourceWithLaunch(
+    allocator: std.mem.Allocator,
+    bridge_url: []const u8,
+    bridge_origin: []const u8,
+    bridge_token: ?[]const u8,
+    launch_args_json: ?[]const u8,
+) ![]u8 {
     return std.fmt.allocPrint(allocator, ShimTemplate, .{
         runtime_js,
         bridge_token orelse "",
         bridge_url,
         bridge_origin,
+        launch_args_json orelse "null",
     });
 }
 

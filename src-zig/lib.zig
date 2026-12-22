@@ -42,6 +42,9 @@ const package_mod = @import("package.zig");
 const installer_mod = @import("installer.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 const files_mod = @import("files/grants.zig");
+const daemon_mod = @import("daemon/daemon.zig");
+const client_mod = @import("daemon/client.zig");
+const daemon_protocol_mod = @import("daemon/protocol.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
@@ -85,3 +88,8 @@ pub const AG_FILE_WRITE = files_mod.AG_FILE_WRITE;
 
 /// Installer helpers used by the default install/uninstall hooks.
 pub const installer = installer_mod;
+
+/// Shared daemon host and thin client API for launchers.
+pub const daemon = daemon_mod;
+pub const client = client_mod;
+pub const daemon_protocol = daemon_protocol_mod;

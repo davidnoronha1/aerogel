@@ -8,6 +8,11 @@ const time_mod = @import("util/time.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
+/// Disable Zig's default per-thread 256 KB signal-stack TLS buffer. It is
+/// allocated for every thread in the process (and in each loaded native .so)
+/// and dominates daemon RSS. Backtraces on normal crashes are unaffected.
+pub const std_options: std.Options = .{ .signal_stack_size = null };
+
 pub fn printBanner() void {
     const esc = "\x1b";
     std.debug.print(
@@ -33,7 +38,6 @@ pub fn printBanner() void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    printBanner();
     time_mod.setIo(init.io);
     const allocator = init.gpa;
 
@@ -45,6 +49,21 @@ pub fn main(init: std.process.Init) !void {
     defer args_iter.deinit();
     _ = args_iter.next(); // skip argv[0]
 
+    // Peek first arg to dispatch daemon/launch subcommands without banner noise.
+    const first_arg = args_iter.next();
+    if (first_arg) |fa| {
+        if (std.mem.eql(u8, fa, "daemon")) {
+            try runDaemonCli(init, arena, &args_iter);
+            return;
+        }
+        if (std.mem.eql(u8, fa, "launch")) {
+            try runLaunchCli(init, arena, &args_iter);
+            return;
+        }
+    }
+
+    printBanner();
+
     var config_path: ?[]const u8 = null;
     var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
@@ -55,7 +74,9 @@ pub fn main(init: std.process.Init) !void {
     var ignore_files: std.ArrayList([]const u8) = .empty;
     var saw_arg = false;
 
-    while (args_iter.next()) |a| {
+    var pending_arg = first_arg;
+    while (pending_arg orelse args_iter.next()) |a| {
+        pending_arg = null;
         saw_arg = true;
         if (std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) {
             if (args_iter.next()) |v| config_path = v;
@@ -201,12 +222,147 @@ pub fn main(init: std.process.Init) !void {
     try app.run();
 }
 
+fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
+    const daemon_mod = @import("daemon/daemon.zig");
+    const client_mod = @import("daemon/client.zig");
+    const protocol = @import("daemon/protocol.zig");
+
+    var opts: daemon_mod.Options = .{};
+    var subcmd: ?[]const u8 = null;
+
+    while (args_iter.next()) |a| {
+        if (std.mem.eql(u8, a, "--socket")) {
+            opts.socket_path = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--socket=")) {
+            opts.socket_path = a["--socket=".len..];
+        } else if (std.mem.eql(u8, a, "--port")) {
+            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.startsWith(u8, a, "--port=")) {
+            opts.port = try std.fmt.parseInt(u16, a["--port=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--idle-timeout")) {
+            if (args_iter.next()) |v| opts.idle_timeout_ms = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.startsWith(u8, a, "--idle-timeout=")) {
+            opts.idle_timeout_ms = try std.fmt.parseInt(u64, a["--idle-timeout=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--profile-dir")) {
+            opts.profile_dir = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--profile-dir=")) {
+            opts.profile_dir = a["--profile-dir=".len..];
+        } else if (std.mem.eql(u8, a, "--browser")) {
+            opts.browser_path = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--browser=")) {
+            opts.browser_path = a["--browser=".len..];
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            printUsage();
+            return;
+        } else if (subcmd == null and (std.mem.eql(u8, a, "ping") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "shutdown"))) {
+            subcmd = a;
+        } else {
+            log_mod.logger.warn("Unknown daemon arg: {s}", .{a});
+        }
+    }
+
+    if (subcmd) |sc| {
+        const resp = if (std.mem.eql(u8, sc, "ping"))
+            try client_mod.ping(arena, init.environ_map, opts.socket_path)
+        else if (std.mem.eql(u8, sc, "list"))
+            try client_mod.list(arena, init.environ_map, opts.socket_path)
+        else
+            try client_mod.shutdown(arena, init.environ_map, opts.socket_path);
+        defer resp.deinit();
+
+        const out = try protocol.encodeLine(arena, resp.value);
+        try protocol.writeAllFd(1, out);
+        if (!resp.value.ok) return error.DaemonCommandFailed;
+        return;
+    }
+
+    const d = try daemon_mod.Daemon.init(init, opts);
+    defer d.deinit();
+    try d.run();
+}
+
+fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
+    const client_mod = @import("daemon/client.zig");
+    const protocol = @import("daemon/protocol.zig");
+
+    var opts: client_mod.LaunchOptions = .{};
+    var app_argv: std.ArrayList([]const u8) = .empty;
+    var after_dash_dash = false;
+
+    while (args_iter.next()) |a| {
+        if (after_dash_dash) {
+            try app_argv.append(arena, a);
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--")) {
+            after_dash_dash = true;
+        } else if (std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) {
+            opts.config_path = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--config=")) {
+            opts.config_path = a["--config=".len..];
+        } else if (std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) {
+            opts.variant = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--variant=")) {
+            opts.variant = a["--variant=".len..];
+        } else if (std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--appDir")) {
+            opts.app_dir = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--workingDir=")) {
+            opts.app_dir = a["--workingDir=".len..];
+        } else if (std.mem.startsWith(u8, a, "--appDir=")) {
+            opts.app_dir = a["--appDir=".len..];
+        } else if (std.mem.eql(u8, a, "--socket")) {
+            opts.socket_path = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--socket=")) {
+            opts.socket_path = a["--socket=".len..];
+        } else if (std.mem.eql(u8, a, "--instance-key")) {
+            opts.instance_key = args_iter.next();
+        } else if (std.mem.startsWith(u8, a, "--instance-key=")) {
+            opts.instance_key = a["--instance-key=".len..];
+        } else if (std.mem.eql(u8, a, "--idle-timeout")) {
+            if (args_iter.next()) |v| opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.startsWith(u8, a, "--idle-timeout=")) {
+            opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, a["--idle-timeout=".len..], 10);
+        } else if (std.mem.eql(u8, a, "--no-daemon")) {
+            opts.no_daemon = true;
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            printUsage();
+            return;
+        } else {
+            try app_argv.append(arena, a);
+        }
+    }
+
+    opts.argv = app_argv.items;
+    var res = try client_mod.launch(init, opts);
+    defer res.deinit(init.gpa);
+
+    const Out = struct {
+        mode: []const u8,
+        appId: []const u8,
+        origin: []const u8,
+        url: []const u8,
+        targetId: []const u8,
+        reused: bool,
+    };
+    const line = try protocol.encodeLine(arena, Out{
+        .mode = @tagName(res.mode),
+        .appId = res.app_id,
+        .origin = res.origin,
+        .url = res.url,
+        .targetId = res.target_id,
+        .reused = res.reused,
+    });
+    try protocol.writeAllFd(1, line);
+}
+
 fn printUsage() void {
     std.debug.print(
         \\aerogel (zig) — microapp host
         \\
         \\Usage:
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
+        \\  aerogel daemon [ping|list|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>]
+        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--no-daemon] [-- <argv...>]
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
@@ -244,4 +400,9 @@ test {
     _ = @import("server/http_server.zig");
     _ = @import("installer.zig");
     _ = @import("security/sandbox.zig");
+    _ = @import("daemon/protocol.zig");
+    _ = @import("daemon/origin.zig");
+    _ = @import("daemon/idle.zig");
+    _ = @import("daemon/socket_util.zig");
+    _ = @import("daemon/client.zig");
 }

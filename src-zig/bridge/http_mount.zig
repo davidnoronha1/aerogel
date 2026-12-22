@@ -30,6 +30,10 @@ pub const BridgeMount = struct {
     server: *HTTPServer,
     bridge: *BridgeServer,
 
+    exact_origin: bool = false,
+    ws_upgrade_ctx: ?*anyopaque = null,
+    ws_upgrade_cb: ?WsUpgradeCallback = null,
+
     /// Guards the shim cache below. Requests build it lazily on first use.
     lock: sync.Mutex = .{},
     shim_js: ?[]u8 = null,
@@ -57,8 +61,16 @@ pub const BridgeMount = struct {
         }
         self.clearShim();
 
-        var url_buf: [128]u8 = undefined;
-        const url = std.fmt.bufPrint(&url_buf, "ws://localhost:{d}{s}", .{ server.port, bridge_mod.WsPath }) catch "";
+        var url_buf: [256]u8 = undefined;
+        const url = blk: {
+            if (std.mem.startsWith(u8, server.origin, "https://")) {
+                break :blk std.fmt.bufPrint(&url_buf, "wss://{s}{s}", .{ server.origin["https://".len..], bridge_mod.WsPath }) catch "";
+            }
+            if (std.mem.startsWith(u8, server.origin, "http://")) {
+                break :blk std.fmt.bufPrint(&url_buf, "ws://{s}{s}", .{ server.origin["http://".len..], bridge_mod.WsPath }) catch "";
+            }
+            break :blk std.fmt.bufPrint(&url_buf, "ws://localhost:{d}{s}", .{ server.port, bridge_mod.WsPath }) catch "";
+        };
         const js = try js_api.buildJSApiSource(self.allocator, url, server.origin, null);
         errdefer self.allocator.free(js);
         const origin = try self.allocator.dupe(u8, server.origin);
@@ -107,11 +119,14 @@ pub const BridgeMount = struct {
             };
             const localhost = "http://localhost:";
             const loopback = "http://127.0.0.1:";
-            const match = std.ascii.eqlIgnoreCase(orig, br.origin) or
-                (std.mem.startsWith(u8, br.origin, localhost) and std.mem.startsWith(u8, orig, loopback) and
-                    std.mem.eql(u8, br.origin[localhost.len..], orig[loopback.len..])) or
-                (std.mem.startsWith(u8, br.origin, loopback) and std.mem.startsWith(u8, orig, localhost) and
-                    std.mem.eql(u8, br.origin[loopback.len..], orig[localhost.len..]));
+            const match = if (self.exact_origin)
+                std.ascii.eqlIgnoreCase(orig, br.origin)
+            else
+                std.ascii.eqlIgnoreCase(orig, br.origin) or
+                    (std.mem.startsWith(u8, br.origin, localhost) and std.mem.startsWith(u8, orig, loopback) and
+                        std.mem.eql(u8, br.origin[localhost.len..], orig[loopback.len..])) or
+                    (std.mem.startsWith(u8, br.origin, loopback) and std.mem.startsWith(u8, orig, localhost) and
+                        std.mem.eql(u8, br.origin[loopback.len..], orig[localhost.len..]));
             if (!match) {
                 log_mod.logger.warn("Rejected bridge connection from disallowed origin '{s}' (expected '{s}')", .{ orig, br.origin });
             }
@@ -152,6 +167,10 @@ pub const BridgeMount = struct {
         res.socket_released = true;
 
         const leftover = std_ws.input.buffered();
+        if (self.ws_upgrade_cb) |cb| {
+            cb(self.ws_upgrade_ctx, self.bridge, res.sock.stream.socket.handle, leftover);
+            return;
+        }
         var ws = WebSocket.fromUpgraded(self.server.io, res.sock, leftover);
         defer ws.close();
         try self.bridge.handleWebSocketConnection(&ws);
@@ -204,14 +223,42 @@ pub const BridgeMount = struct {
     }
 };
 
+pub const WsUpgradeCallback = *const fn (
+    ctx: ?*anyopaque,
+    bridge: *BridgeServer,
+    fd: std.posix.fd_t,
+    leftover: []const u8,
+) void;
+
+pub const MountOptions = struct {
+    /// Require an exact (case-insensitive) Origin match without aliasing
+    /// `localhost` <-> `127.0.0.1`. Used by daemon mode for strict per-app isolation.
+    exact_origin: bool = false,
+    /// When set, upgraded WebSocket sockets are handed off to this callback
+    /// instead of blocking the calling thread (used by the daemon event loop).
+    ws_upgrade_ctx: ?*anyopaque = null,
+    ws_upgrade_cb: ?WsUpgradeCallback = null,
+};
+
 /// Attach `bridge` to `server`. Registers the `"bridge"` middleware at the
 /// current end of the middleware list, so call this before
 /// `server.addDefaultMiddleware()` to have bridge routes win over static files.
 /// The mount is owned by the server and freed in `server.deinit()`.
 pub fn mount(allocator: std.mem.Allocator, server: *HTTPServer, bridge: *BridgeServer) !void {
+    return mountWithOptions(allocator, server, bridge, .{});
+}
+
+pub fn mountWithOptions(allocator: std.mem.Allocator, server: *HTTPServer, bridge: *BridgeServer, options: MountOptions) !void {
     const self = try allocator.create(BridgeMount);
     errdefer allocator.destroy(self);
-    self.* = .{ .allocator = allocator, .server = server, .bridge = bridge };
+    self.* = .{
+        .allocator = allocator,
+        .server = server,
+        .bridge = bridge,
+        .exact_origin = options.exact_origin,
+        .ws_upgrade_ctx = options.ws_upgrade_ctx,
+        .ws_upgrade_cb = options.ws_upgrade_cb,
+    };
 
     var tag_buf: [256]u8 = undefined;
     const tag = try std.fmt.bufPrint(

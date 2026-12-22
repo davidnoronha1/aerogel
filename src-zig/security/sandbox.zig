@@ -183,16 +183,24 @@ pub fn applySandbox(
 
     if (base_allowed_paths) |paths| {
         for (paths) |p| {
-            if (std.fs.path.resolve(allocator, &[_][]const u8{p})) |abs_p| {
-                try read_paths.append(abs_p);
+            const abs_p = if (working_dir != null and !std.fs.path.isAbsolute(p))
+                std.fs.path.resolve(allocator, &[_][]const u8{ working_dir.?, p })
+            else
+                std.fs.path.resolve(allocator, &[_][]const u8{p});
+            if (abs_p) |resolved| {
+                try read_paths.append(resolved);
             } else |_| {}
         }
     }
 
     if (config.filesystem.allowRead) |paths| {
         for (paths) |p| {
-            if (std.fs.path.resolve(allocator, &[_][]const u8{p})) |abs_p| {
-                try read_paths.append(abs_p);
+            const abs_p = if (working_dir != null and !std.fs.path.isAbsolute(p))
+                std.fs.path.resolve(allocator, &[_][]const u8{ working_dir.?, p })
+            else
+                std.fs.path.resolve(allocator, &[_][]const u8{p});
+            if (abs_p) |resolved| {
+                try read_paths.append(resolved);
             } else |_| {}
         }
     }
@@ -228,7 +236,10 @@ pub fn applySandbox(
             LANDLOCK_ACCESS_FS_TRUNCATE;
 
         for (wpaths) |wp| {
-            const abs_wp = std.fs.path.resolve(allocator, &[_][]const u8{wp}) catch continue;
+            const abs_wp = (if (working_dir != null and !std.fs.path.isAbsolute(wp))
+                std.fs.path.resolve(allocator, &[_][]const u8{ working_dir.?, wp })
+            else
+                std.fs.path.resolve(allocator, &[_][]const u8{wp})) catch continue;
             defer allocator.free(abs_wp);
 
             var null_term_buf: [std.fs.max_path_bytes + 1]u8 = undefined;

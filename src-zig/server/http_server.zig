@@ -10,6 +10,14 @@ const compress_mod = @import("../util/compress.zig");
 const sync = @import("../util/sync.zig");
 
 const arena_retain_limit: usize = 32 * 1024;
+const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
+const gzip_cache_max_entry_bytes: usize = 2 * 1024 * 1024;
+
+const GzipCacheEntry = struct {
+    mtime_ns: i96,
+    orig_size: u64,
+    gz: []u8,
+};
 
 pub const AssetSource = union(enum) {
     disk: []const u8,
@@ -226,6 +234,9 @@ pub const HTTPServer = struct {
     csp: ?[]u8 = null,
     arena_lock: sync.Mutex = .{},
     cached_arena: ?std.heap.ArenaAllocator = null,
+    gzip_cache_lock: sync.Mutex = .{},
+    gzip_cache: std.StringHashMap(GzipCacheEntry),
+    gzip_cache_bytes: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -235,6 +246,34 @@ pub const HTTPServer = struct {
         assets: AssetSource,
         working_dir: ?[]const u8,
         allowed_paths: ?[]const []const u8,
+    ) !*HTTPServer {
+        return initInternal(allocator, io, port, origin, assets, working_dir, allowed_paths, true);
+    }
+
+    /// Create a request dispatcher without binding a TCP listener. Used by
+    /// daemon mode so each app reuses the full middleware, bridge, HTML
+    /// injection, manifest rewriting, and path-access stack on one shared port.
+    pub fn initUnbound(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        port: u16,
+        origin: []const u8,
+        assets: AssetSource,
+        working_dir: ?[]const u8,
+        allowed_paths: ?[]const []const u8,
+    ) !*HTTPServer {
+        return initInternal(allocator, io, port, origin, assets, working_dir, allowed_paths, false);
+    }
+
+    fn initInternal(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        port: u16,
+        origin: []const u8,
+        assets: AssetSource,
+        working_dir: ?[]const u8,
+        allowed_paths: ?[]const []const u8,
+        bind_listener: bool,
     ) !*HTTPServer {
         const self = try allocator.create(HTTPServer);
         errdefer allocator.destroy(self);
@@ -279,7 +318,10 @@ pub const HTTPServer = struct {
 
         if (allowed_paths) |paths| {
             for (paths) |p| {
-                const abs_p = try std.fs.path.resolve(allocator, &.{ cwd_path, p });
+                const abs_p = if (working_dir != null and !std.fs.path.isAbsolute(p))
+                    try std.fs.path.resolve(allocator, &.{ cwd_path, working_dir.?, p })
+                else
+                    try std.fs.path.resolve(allocator, &.{ cwd_path, p });
                 errdefer allocator.free(abs_p);
                 try allowed_roots.append(abs_p);
             }
@@ -296,21 +338,28 @@ pub const HTTPServer = struct {
             middlewares.deinit();
         }
 
-        const listener = try Listener.bindAndListenWithFallback(io, port);
+        const listener: ?Listener = if (bind_listener)
+            try Listener.bindAndListenWithFallback(io, port)
+        else
+            null;
+        const actual_port = if (listener) |l| l.port else port;
 
         self.* = HTTPServer{
             .allocator = allocator,
             .io = io,
-            .port = listener.port,
+            .port = actual_port,
             .origin = owned_origin,
             .assets = owned_assets,
             .allowed_roots = allowed_roots,
             .listener = listener,
-            .running = true,
+            .running = bind_listener,
             .tasks = .init,
             .middlewares = middlewares,
+            .gzip_cache = std.StringHashMap(GzipCacheEntry).init(allocator),
         };
-        log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
+        if (bind_listener) {
+            log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
+        }
         return self;
     }
 
@@ -359,6 +408,8 @@ pub const HTTPServer = struct {
             a.deinit();
             self.cached_arena = null;
         }
+        self.clearGzipCache();
+        self.gzip_cache.deinit();
         self.allocator.free(self.origin);
         switch (self.assets) {
             .disk => |d| self.allocator.free(d),
@@ -587,7 +638,63 @@ pub const HTTPServer = struct {
         if (!stored) arena.deinit();
     }
 
-    fn handleConnection(self: *HTTPServer, sock: Socket) !void {
+    fn clearGzipCache(self: *HTTPServer) void {
+        self.gzip_cache_lock.lock();
+        defer self.gzip_cache_lock.unlock();
+        var it = self.gzip_cache.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            self.allocator.free(kv.value_ptr.gz);
+        }
+        self.gzip_cache.clearRetainingCapacity();
+        self.gzip_cache_bytes = 0;
+    }
+
+    fn lookupGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64) ?[]u8 {
+        self.gzip_cache_lock.lock();
+        defer self.gzip_cache_lock.unlock();
+        const entry = self.gzip_cache.get(abs_path) orelse return null;
+        if (entry.mtime_ns != mtime_ns or entry.orig_size != orig_size) return null;
+        return self.allocator.dupe(u8, entry.gz) catch null;
+    }
+
+    fn storeGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64, gz: []const u8) void {
+        if (gz.len > gzip_cache_max_entry_bytes or gz.len > gzip_cache_max_bytes) return;
+        self.gzip_cache_lock.lock();
+        defer self.gzip_cache_lock.unlock();
+        if (self.gzip_cache.fetchRemove(abs_path)) |old| {
+            self.gzip_cache_bytes -= old.value.gz.len;
+            self.allocator.free(old.key);
+            self.allocator.free(old.value.gz);
+        }
+        if (self.gzip_cache_bytes + gz.len > gzip_cache_max_bytes) {
+            // Simple bounded eviction: clear the cache if adding this entry would exceed cap.
+            var it = self.gzip_cache.iterator();
+            while (it.next()) |kv| {
+                self.allocator.free(kv.key_ptr.*);
+                self.allocator.free(kv.value_ptr.gz);
+            }
+            self.gzip_cache.clearRetainingCapacity();
+            self.gzip_cache_bytes = 0;
+        }
+        const key = self.allocator.dupe(u8, abs_path) catch return;
+        const val = self.allocator.dupe(u8, gz) catch {
+            self.allocator.free(key);
+            return;
+        };
+        self.gzip_cache.put(key, .{
+            .mtime_ns = mtime_ns,
+            .orig_size = orig_size,
+            .gz = val,
+        }) catch {
+            self.allocator.free(key);
+            self.allocator.free(val);
+            return;
+        };
+        self.gzip_cache_bytes += val.len;
+    }
+
+    pub fn handleConnection(self: *HTTPServer, sock: Socket) !void {
         var close_socket = true;
         defer {
             if (close_socket) sock.close(self.io);
@@ -725,7 +832,29 @@ pub const HTTPServer = struct {
         const st = file.stat(self.io) catch return false;
         const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
         log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s}{s} ({s}, {d} bytes)", .{ req.raw_url, label, abs_path, content_type, st.size });
-        try self.streamFile(res, content_type, &file, st.size, accept_gzip, is_head);
+        if (accept_gzip and !is_head and compress_mod.isCompressibleMime(content_type) and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
+            if (self.lookupGzipCache(abs_path, st.mtime.nanoseconds, st.size)) |cached_gz| {
+                defer self.allocator.free(cached_gz);
+                try self.sendWithSecurityHeaders(res, content_type, cached_gz, "gzip");
+                return true;
+            }
+            const buf = self.allocator.alloc(u8, @intCast(st.size)) catch null;
+            if (buf) |data| {
+                defer self.allocator.free(data);
+                const n = file.readPositionalAll(self.io, data, 0) catch 0;
+                if (n == st.size) {
+                    if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
+                        defer self.allocator.free(gz);
+                        self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
+                        try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
+                        return true;
+                    }
+                    try self.sendWithSecurityHeaders(res, content_type, data, null);
+                    return true;
+                }
+            }
+        }
+        try self.streamFile(res, content_type, &file, st.size, false, is_head);
         return true;
     }
 
@@ -795,12 +924,9 @@ pub const HTTPServer = struct {
                     }
                 }
 
-                // If HTML file, read and inject shim
+                // If HTML file, read and inject shim (using mtime-keyed gzip cache)
                 if (is_html) {
-                    const html_data_opt = std.Io.Dir.cwd().readFileAlloc(self.io, abs_full, self.allocator, .limited(10 * 1024 * 1024)) catch null;
-                    if (html_data_opt) |html_data| {
-                        defer self.allocator.free(html_data);
-                        try self.sendHtml(res, req.raw_url, abs_full, html_data, accept_gzip, is_head);
+                    if (try self.tryServeDiskHtml(req, res, abs_full, accept_gzip, is_head)) {
                         return;
                     }
                 }
@@ -827,10 +953,7 @@ pub const HTTPServer = struct {
                 const idx_path = std.fmt.bufPrint(&path_buf, "{s}/index.html", .{abs_full}) catch return;
                 if (std.fs.path.resolve(req.arena, &.{idx_path})) |ai_path| {
                     if (self.isPathAllowed(ai_path)) {
-                        const idx_html_opt = std.Io.Dir.cwd().readFileAlloc(self.io, ai_path, self.allocator, .limited(10 * 1024 * 1024)) catch null;
-                        if (idx_html_opt) |idx_html| {
-                            defer self.allocator.free(idx_html);
-                            try self.sendHtml(res, req.raw_url, ai_path, idx_html, accept_gzip, is_head);
+                        if (try self.tryServeDiskHtml(req, res, ai_path, accept_gzip, is_head)) {
                             return;
                         }
                     }
@@ -865,6 +988,44 @@ pub const HTTPServer = struct {
 
         log_mod.logger.debug("[HTTP] not found, passing to next middleware: {s}", .{req.raw_url});
         try next.run();
+    }
+
+    fn tryServeDiskHtml(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, accept_gzip: bool, is_head: bool) !bool {
+        var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
+        defer file.close(self.io);
+        const st = file.stat(self.io) catch return false;
+        if (st.size > 10 * 1024 * 1024) return false;
+        if (accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
+            if (self.lookupGzipCache(abs_path, st.mtime.nanoseconds, st.size)) |cached_gz| {
+                defer self.allocator.free(cached_gz);
+                try self.sendWithSecurityHeaders(res, "text/html", cached_gz, "gzip");
+                return true;
+            }
+        }
+        const html_data = self.allocator.alloc(u8, @intCast(st.size)) catch return false;
+        defer self.allocator.free(html_data);
+        const n = file.readPositionalAll(self.io, html_data, 0) catch return false;
+        if (n != st.size) return false;
+
+        if (accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes) {
+            if (self.html_injection) |tag| {
+                const split = splitForShim(html_data);
+                const slices = [_][]const u8{ split.prefix, tag, split.suffix };
+                if (compress_mod.tryCompressGzipSlices(self.allocator, &slices)) |gz| {
+                    defer self.allocator.free(gz);
+                    self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
+                    try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
+                    return true;
+                }
+            } else if (compress_mod.tryCompressGzip(self.allocator, html_data)) |gz| {
+                defer self.allocator.free(gz);
+                self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
+                try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
+                return true;
+            }
+        }
+        try self.sendHtml(res, req.raw_url, abs_path, html_data, false, is_head);
+        return true;
     }
 
     fn sendHtml(self: *HTTPServer, res: *Response, raw_url: []const u8, source_desc: []const u8, html: []const u8, accept_gzip: bool, is_head: bool) !void {

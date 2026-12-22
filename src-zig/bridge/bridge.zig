@@ -76,7 +76,97 @@ pub const Manifest = struct {
     messages: []const MessageManifest,
 };
 
+pub const MaxBridgeSlots: usize = 64;
+
+/// Legacy pointer kept pointing at the most recently initialized bridge (used
+/// only when a slot cannot be allocated). Prefer per-slot trampolines below so
+/// multiple daemon-hosted apps never hijack each other's native callbacks.
 pub var global_bridge: ?*BridgeServer = null;
+
+var slot_lock: sync.Mutex = .{};
+var slot_bridges: [MaxBridgeSlots]?*BridgeServer = @splat(null);
+
+fn makePublishBlobCb(comptime slot: usize) *const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64 {
+    return &struct {
+        fn cb(data: ?*anyopaque, len: u32, mime_ptr: [*:0]const u8, owned: c_int) callconv(.c) u64 {
+            slot_lock.lock();
+            const bridge = slot_bridges[slot];
+            slot_lock.unlock();
+            const br = bridge orelse return 0;
+            if (data == null or len == 0) return 0;
+            const mime_str = std.mem.span(mime_ptr);
+            return br.registerBlob(data, len, mime_str, owned != 0);
+        }
+    }.cb;
+}
+
+fn makeSendMessageCb(comptime slot: usize) *const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void {
+    return &struct {
+        fn cb(topic_ptr: [*:0]const u8, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {
+            slot_lock.lock();
+            const bridge = slot_bridges[slot];
+            slot_lock.unlock();
+            const br = bridge orelse return;
+            const topic_str = std.mem.span(topic_ptr);
+            const data_slice: []const u8 = if (data_ptr != null and len > 0)
+                @as([*]const u8, @ptrCast(data_ptr.?))[0..len]
+            else
+                &[_]u8{};
+            br.enqueueMessage(topic_str, data_slice);
+        }
+    }.cb;
+}
+
+fn makeAsyncResultCb(comptime slot: usize) *const fn (u32, ?*const anyopaque, u32) callconv(.c) void {
+    return &struct {
+        fn cb(token: u32, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {
+            slot_lock.lock();
+            const bridge = slot_bridges[slot];
+            slot_lock.unlock();
+            const br = bridge orelse return;
+            br.deliverAsyncResult(token, data_ptr, len);
+        }
+    }.cb;
+}
+
+const slot_publish_blob_cbs: [MaxBridgeSlots]*const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64 = blk: {
+    var arr: [MaxBridgeSlots]*const fn (?*anyopaque, u32, [*:0]const u8, c_int) callconv(.c) u64 = undefined;
+    for (0..MaxBridgeSlots) |i| arr[i] = makePublishBlobCb(i);
+    break :blk arr;
+};
+
+const slot_send_message_cbs: [MaxBridgeSlots]*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void = blk: {
+    var arr: [MaxBridgeSlots]*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void = undefined;
+    for (0..MaxBridgeSlots) |i| arr[i] = makeSendMessageCb(i);
+    break :blk arr;
+};
+
+const slot_async_result_cbs: [MaxBridgeSlots]*const fn (u32, ?*const anyopaque, u32) callconv(.c) void = blk: {
+    var arr: [MaxBridgeSlots]*const fn (u32, ?*const anyopaque, u32) callconv(.c) void = undefined;
+    for (0..MaxBridgeSlots) |i| arr[i] = makeAsyncResultCb(i);
+    break :blk arr;
+};
+
+fn allocateBridgeSlot(bridge: *BridgeServer) ?usize {
+    slot_lock.lock();
+    defer slot_lock.unlock();
+    for (0..MaxBridgeSlots) |i| {
+        if (slot_bridges[i] == null) {
+            slot_bridges[i] = bridge;
+            return i;
+        }
+    }
+    return null;
+}
+
+fn releaseBridgeSlot(slot: ?usize, bridge: *BridgeServer) void {
+    const idx = slot orelse return;
+    slot_lock.lock();
+    defer slot_lock.unlock();
+    if (slot_bridges[idx] == bridge) {
+        slot_bridges[idx] = null;
+    }
+}
 
 export fn publishBlobCallback(data: ?*anyopaque, len: u32, mime_ptr: [*:0]const u8, owned: c_int) callconv(.c) u64 {
     const bridge = global_bridge orelse return 0;
@@ -92,10 +182,6 @@ export fn sendMessageCallback(topic_ptr: [*:0]const u8, data_ptr: ?*const anyopa
         @as([*]const u8, @ptrCast(data_ptr.?))[0..len]
     else
         &[_]u8{};
-    // Enqueue instead of direct broadcast — direct ws.send from the
-    // native GStreamer pthread uses the main-thread's std.Io and is not
-    // thread-safe (silently fails via catch {}). The main Io thread
-    // (handleWebSocketConnection) will drain the queue.
     bridge.enqueueMessage(topic_str, data_slice);
 }
 
@@ -104,8 +190,7 @@ export fn asyncResultCallback(token: u32, data_ptr: ?*const anyopaque, len: u32)
     bridge.deliverAsyncResult(token, data_ptr, len);
 }
 
-export fn grantFileCallback(path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) callconv(.c) c_int {
-    const bridge = global_bridge orelse return -1;
+fn grantFileFor(bridge: *BridgeServer, path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) c_int {
     const fg = bridge.files orelse return -1;
     if (out_cap < files_mod.TokenLen) return -1;
     const path = std.mem.span(path_ptr);
@@ -115,14 +200,67 @@ export fn grantFileCallback(path_ptr: [*:0]const u8, flags: c_int, out_token: [*
     return 0;
 }
 
-export fn revokeFileCallback(token_ptr: [*:0]const u8) callconv(.c) c_int {
-    const bridge = global_bridge orelse return -1;
+fn revokeFileFor(bridge: *BridgeServer, token_ptr: [*:0]const u8) c_int {
     const fg = bridge.files orelse return -1;
     return if (fg.revoke(std.mem.span(token_ptr))) 0 else -1;
 }
 
+export fn grantFileCallback(path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) callconv(.c) c_int {
+    const bridge = global_bridge orelse return -1;
+    return grantFileFor(bridge, path_ptr, flags, out_token, out_cap);
+}
+
+export fn revokeFileCallback(token_ptr: [*:0]const u8) callconv(.c) c_int {
+    const bridge = global_bridge orelse return -1;
+    return revokeFileFor(bridge, token_ptr);
+}
+
+// Per-slot file-grant callbacks: in daemon mode each app's native library
+// must grant into its own app's registry, never the last-initialized bridge.
+fn makeGrantFileCb(comptime slot: usize) *const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int {
+    return &struct {
+        fn cb(path_ptr: [*:0]const u8, flags: c_int, out_token: [*]u8, out_cap: u32) callconv(.c) c_int {
+            slot_lock.lock();
+            const bridge = slot_bridges[slot];
+            slot_lock.unlock();
+            const br = bridge orelse return -1;
+            return grantFileFor(br, path_ptr, flags, out_token, out_cap);
+        }
+    }.cb;
+}
+
+fn makeRevokeFileCb(comptime slot: usize) *const fn ([*:0]const u8) callconv(.c) c_int {
+    return &struct {
+        fn cb(token_ptr: [*:0]const u8) callconv(.c) c_int {
+            slot_lock.lock();
+            const bridge = slot_bridges[slot];
+            slot_lock.unlock();
+            const br = bridge orelse return -1;
+            return revokeFileFor(br, token_ptr);
+        }
+    }.cb;
+}
+
+const slot_grant_file_cbs: [MaxBridgeSlots]*const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int = blk: {
+    var arr: [MaxBridgeSlots]*const fn ([*:0]const u8, c_int, [*]u8, u32) callconv(.c) c_int = undefined;
+    for (0..MaxBridgeSlots) |i| arr[i] = makeGrantFileCb(i);
+    break :blk arr;
+};
+
+const slot_revoke_file_cbs: [MaxBridgeSlots]*const fn ([*:0]const u8) callconv(.c) c_int = blk: {
+    var arr: [MaxBridgeSlots]*const fn ([*:0]const u8) callconv(.c) c_int = undefined;
+    for (0..MaxBridgeSlots) |i| arr[i] = makeRevokeFileCb(i);
+    break :blk arr;
+};
+
 const config_mod = @import("../config.zig");
 pub const PermissionsConfig = config_mod.PermissionsConfig;
+
+pub const OutboundFrame = struct {
+    /// Target connection id in event-loop mode (`0` = broadcast to all connections of this app).
+    conn_id: u64,
+    data: []u8,
+};
 
 pub const QueuedMessage = struct {
     topic: []u8,
@@ -135,7 +273,9 @@ pub const NativeCallRequest = struct {
     is_async: bool,
     payload: []const u8,
     msg_data: []u8,
-    ws: *WebSocket,
+    ws: ?*WebSocket = null,
+    /// Used in daemon event-loop mode (zero cross-thread socket writes).
+    conn_id: u64 = 0,
 };
 
 pub const BridgeServer = struct {
@@ -147,6 +287,20 @@ pub const BridgeServer = struct {
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
     browser_pid: ?std.c.pid_t = null,
+    /// Per-instance callback slot (isolates native callbacks across daemon apps).
+    callback_slot: ?usize = null,
+    /// Set by `stopWorker()` (used in daemon mode) to exit `waitForNativeCall()`.
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// True in daemon mode so worker threads do not poll a shared `browser_pid`.
+    managed_lifecycle: bool = false,
+    /// True when driven by the daemon's single-threaded `poll()` event loop.
+    event_loop_mode: bool = false,
+    notify_ctx: ?*anyopaque = null,
+    notify_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+
+    outbound_lock: sync.Mutex = .{},
+    outbound_frames: std.ArrayList(OutboundFrame) = .empty,
+    pending_async_conn: std.AutoHashMap(u32, u64),
 
     connections_lock: sync.Mutex = .{},
     connections: std.array_list.Managed(*WebSocket),
@@ -192,6 +346,7 @@ pub const BridgeServer = struct {
             .permissions = permissions orelse .{},
             .connections = std.array_list.Managed(*WebSocket).init(allocator),
             .pending_async = std.AutoHashMap(u32, AsyncTarget).init(allocator),
+            .pending_async_conn = std.AutoHashMap(u32, u64).init(allocator),
             .blobs = std.AutoHashMap(u64, BlobHandle).init(allocator),
             .native_work_queue = std.array_list.Managed(NativeCallRequest).init(allocator),
             .queued_messages = std.array_list.Managed(QueuedMessage).init(allocator),
@@ -215,6 +370,218 @@ pub const BridgeServer = struct {
         self.origin = duped;
     }
 
+    pub fn setEventLoopNotifier(self: *BridgeServer, ctx: ?*anyopaque, callback: ?*const fn (ctx: ?*anyopaque) void) void {
+        self.event_loop_mode = (callback != null);
+        self.notify_ctx = ctx;
+        self.notify_fn = callback;
+    }
+
+    fn notifyEventLoop(self: *BridgeServer) void {
+        if (self.notify_fn) |f| f(self.notify_ctx);
+    }
+
+    pub fn enqueueOutbound(self: *BridgeServer, conn_id: u64, frame: []const u8) void {
+        const copy = self.allocator.dupe(u8, frame) catch return;
+        self.outbound_lock.lock();
+        self.outbound_frames.append(self.allocator, .{ .conn_id = conn_id, .data = copy }) catch {
+            self.outbound_lock.unlock();
+            self.allocator.free(copy);
+            return;
+        };
+        self.outbound_lock.unlock();
+        self.notifyEventLoop();
+    }
+
+    pub fn drainOutboundFrames(self: *BridgeServer, out: *std.ArrayList(OutboundFrame)) void {
+        self.outbound_lock.lock();
+        defer self.outbound_lock.unlock();
+        if (self.outbound_frames.items.len == 0) return;
+        out.appendSlice(self.allocator, self.outbound_frames.items) catch return;
+        self.outbound_frames.clearRetainingCapacity();
+    }
+
+    pub fn drainQueuedMessages(self: *BridgeServer, out: *std.ArrayList(QueuedMessage)) void {
+        self.queued_lock.lock();
+        defer self.queued_lock.unlock();
+        if (self.queued_messages.items.len == 0) return;
+        out.appendSlice(self.allocator, self.queued_messages.items) catch return;
+        self.queued_messages.clearRetainingCapacity();
+    }
+
+    pub fn removeEventLoopConn(self: *BridgeServer, conn_id: u64) void {
+        self.pending_async_lock.lock();
+        defer self.pending_async_lock.unlock();
+        var to_remove: std.ArrayList(u32) = .empty;
+        defer to_remove.deinit(self.allocator);
+        var it = self.pending_async_conn.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* == conn_id) {
+                to_remove.append(self.allocator, kv.key_ptr.*) catch {};
+            }
+        }
+        for (to_remove.items) |tok| {
+            _ = self.pending_async_conn.remove(tok);
+        }
+    }
+
+    fn sendAckEventLoop(self: *BridgeServer, conn_id: u64, token: u32) void {
+        const header = BridgeFrameHeader{
+            .token = token,
+            .status_or_id = StatusOk,
+            .flags = 0,
+        };
+        self.enqueueOutbound(conn_id, std.mem.asBytes(&header));
+    }
+
+    fn sendErrorEventLoop(self: *BridgeServer, conn_id: u64, token: u32, message: []const u8) void {
+        const frame = self.allocator.alloc(u8, @sizeOf(BridgeFrameHeader) + message.len) catch return;
+        defer self.allocator.free(frame);
+        const header = BridgeFrameHeader{
+            .token = token,
+            .status_or_id = StatusError,
+            .flags = 0,
+        };
+        @memcpy(frame[0..@sizeOf(BridgeFrameHeader)], std.mem.asBytes(&header));
+        @memcpy(frame[@sizeOf(BridgeFrameHeader)..], message);
+        self.enqueueOutbound(conn_id, frame);
+    }
+
+    fn sendResultEventLoop(self: *BridgeServer, conn_id: u64, token: u32, status: u16, payload: []const u8) void {
+        var flags: u16 = 0;
+        var final_payload = payload;
+        var compressed_buf: ?[]u8 = null;
+        defer if (compressed_buf) |b| self.allocator.free(b);
+
+        if (payload.len > CompressionThreshold) {
+            if (compress_mod.tryCompressGzip(self.allocator, payload)) |gz| {
+                if (gz.len < payload.len) {
+                    flags |= FlagCompressed;
+                    compressed_buf = gz;
+                    final_payload = gz;
+                } else {
+                    self.allocator.free(gz);
+                }
+            }
+        }
+
+        const frame = self.allocator.alloc(u8, @sizeOf(BridgeFrameHeader) + final_payload.len) catch return;
+        defer self.allocator.free(frame);
+        const header = BridgeFrameHeader{
+            .token = token,
+            .status_or_id = status,
+            .flags = flags,
+        };
+        @memcpy(frame[0..@sizeOf(BridgeFrameHeader)], std.mem.asBytes(&header));
+        @memcpy(frame[@sizeOf(BridgeFrameHeader)..], final_payload);
+        self.enqueueOutbound(conn_id, frame);
+    }
+
+    /// Process one incoming binary bridge frame from the daemon event loop.
+    /// Takes ownership of `msg_data`.
+    pub fn handleEventLoopFrame(self: *BridgeServer, conn_id: u64, msg_data: []u8) void {
+        if (msg_data.len < @sizeOf(BridgeFrameHeader)) {
+            self.allocator.free(msg_data);
+            return;
+        }
+        const header_ptr: *const BridgeFrameHeader = @ptrCast(@alignCast(msg_data[0..@sizeOf(BridgeFrameHeader)].ptr));
+        const token = header_ptr.token;
+        const fn_id = header_ptr.status_or_id;
+        const flags = header_ptr.flags;
+        const payload = msg_data[@sizeOf(BridgeFrameHeader)..];
+
+        if ((flags & FlagMessage) != 0) {
+            if (payload.len >= 2) {
+                var topic_len: u16 = undefined;
+                @memcpy(std.mem.asBytes(&topic_len), payload[0..2]);
+                if (2 + topic_len <= payload.len) {
+                    const topic = payload[2 .. 2 + topic_len];
+                    const body = payload[2 + topic_len ..];
+                    if (std.mem.eql(u8, topic, "_aerogel/installer/install")) {
+                        if (self.install_handler) |h| h.callback(h.ctx);
+                    } else if (std.mem.eql(u8, topic, "_aerogel/installer/uninstall")) {
+                        if (self.uninstall_handler) |h| h.callback(h.ctx);
+                    }
+                    self.native_lock.lock();
+                    if (self.native) |nat| _ = nat.trySendMessageToNative(topic, body);
+                    self.native_lock.unlock();
+                }
+            }
+            self.sendAckEventLoop(conn_id, token);
+            self.allocator.free(msg_data);
+            return;
+        }
+
+        const nat = self.native orelse {
+            self.sendErrorEventLoop(conn_id, token, "No native capabilities loaded");
+            self.allocator.free(msg_data);
+            return;
+        };
+
+        const fns_list = nat.allFunctions(self.allocator) catch {
+            self.sendErrorEventLoop(conn_id, token, "Failed to enumerate functions");
+            self.allocator.free(msg_data);
+            return;
+        };
+        defer self.allocator.free(fns_list);
+
+        if (fn_id >= fns_list.len) {
+            self.sendErrorEventLoop(conn_id, token, "Unknown function id");
+            self.allocator.free(msg_data);
+            return;
+        }
+        const target_fn = fns_list[fn_id];
+        if (!self.permissions.isFunctionAllowed(target_fn.name)) {
+            log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{target_fn.name});
+            self.sendErrorEventLoop(conn_id, token, "Permission denied for function");
+            self.allocator.free(msg_data);
+            return;
+        }
+
+        if (target_fn.is_async) {
+            self.pending_async_lock.lock();
+            self.pending_async_conn.put(token, conn_id) catch {
+                self.pending_async_lock.unlock();
+                self.sendErrorEventLoop(conn_id, token, "Failed to register async call");
+                self.allocator.free(msg_data);
+                return;
+            };
+            self.pending_async_lock.unlock();
+        }
+
+        const req = NativeCallRequest{
+            .token = token,
+            .fn_id = fn_id,
+            .is_async = target_fn.is_async,
+            .payload = payload,
+            .msg_data = msg_data,
+            .ws = null,
+            .conn_id = conn_id,
+        };
+        self.native_work_lock.lock(self.io) catch {
+            if (target_fn.is_async) {
+                self.pending_async_lock.lock();
+                _ = self.pending_async_conn.remove(token);
+                self.pending_async_lock.unlock();
+            }
+            self.sendErrorEventLoop(conn_id, token, "Failed to dispatch native call");
+            self.allocator.free(msg_data);
+            return;
+        };
+        self.native_work_queue.append(req) catch {
+            self.native_work_lock.unlock(self.io);
+            if (target_fn.is_async) {
+                self.pending_async_lock.lock();
+                _ = self.pending_async_conn.remove(token);
+                self.pending_async_lock.unlock();
+            }
+            self.sendErrorEventLoop(conn_id, token, "Failed to dispatch native call");
+            self.allocator.free(msg_data);
+            return;
+        };
+        self.native_work_lock.unlock(self.io);
+        self.native_work_cond.signal(self.io);
+    }
+
     pub fn submitNativeCall(self: *BridgeServer, token: u32, fn_id: u16, is_async: bool, payload: []const u8, msg_data: []u8, ws: *WebSocket) !void {
         const req = NativeCallRequest{
             .token = token,
@@ -230,17 +597,43 @@ pub const BridgeServer = struct {
         self.native_work_cond.signal(self.io);
     }
 
+    pub fn stopWorker(self: *BridgeServer) void {
+        self.stopping.store(true, .release);
+        self.native_work_lock.lock(self.io) catch {
+            self.native_work_cond.broadcast(self.io);
+            return;
+        };
+        self.native_work_cond.broadcast(self.io);
+        self.native_work_lock.unlock(self.io);
+    }
+
+    pub fn connectionCount(self: *BridgeServer) usize {
+        self.connections_lock.lock();
+        defer self.connections_lock.unlock();
+        return self.connections.items.len;
+    }
+
     pub fn waitForNativeCall(self: *BridgeServer) ?NativeCallRequest {
         self.native_work_lock.lock(self.io) catch return null;
         while (self.native_work_queue.items.len == 0) {
-            // Use a 1-second timed wait so we can periodically check if the
-            // browser process is still alive.
+            if (self.stopping.load(.acquire)) {
+                self.native_work_lock.unlock(self.io);
+                return null;
+            }
+            // Use a 1-second timed wait (shorter in daemon mode for crisp shutdown)
+            // so we can periodically check stop flags or browser liveness.
+            const wait_ns: i96 = if (self.managed_lifecycle) 200_000_000 else 1_000_000_000;
             self.native_work_cond.waitTimeout(self.io, &self.native_work_lock, .{
                 .duration = .{
-                    .raw = .{ .nanoseconds = 1_000_000_000 },
+                    .raw = .{ .nanoseconds = wait_ns },
                     .clock = .awake,
                 },
             }) catch {
+                if (self.stopping.load(.acquire)) {
+                    self.native_work_lock.unlock(self.io);
+                    return null;
+                }
+                if (self.managed_lifecycle) continue;
                 // Timeout — check if browser has exited
                 if (self.browser_pid) |pid| {
                     var status: c_int = 0;
@@ -267,8 +660,15 @@ pub const BridgeServer = struct {
     pub fn executeNativeCall(self: *BridgeServer, req: NativeCallRequest) void {
         defer self.allocator.free(req.msg_data);
 
+        const use_ev = (req.conn_id != 0 and req.ws == null);
+        const reply_err = struct {
+            fn send(br: *BridgeServer, r: NativeCallRequest, ev: bool, msg: []const u8) void {
+                if (ev) br.sendErrorEventLoop(r.conn_id, r.token, msg) else if (r.ws) |w| br.sendError(w, r.token, msg) catch {};
+            }
+        }.send;
+
         if (self.native == null) {
-            self.sendError(req.ws, req.token, "No native capabilities loaded") catch {};
+            reply_err(self, req, use_ev, "No native capabilities loaded");
             return;
         }
         const nat = self.native.?;
@@ -276,12 +676,12 @@ pub const BridgeServer = struct {
         if (req.is_async) {
             const async_offset = nat.functions.items.len;
             if (req.fn_id < async_offset) {
-                self.sendError(req.ws, req.token, "Invalid async function id") catch {};
+                reply_err(self, req, use_ev, "Invalid async function id");
                 return;
             }
             const async_idx = req.fn_id - async_offset;
             if (async_idx >= nat.async_functions.items.len) {
-                self.sendError(req.ws, req.token, "Async function not found") catch {};
+                reply_err(self, req, use_ev, "Async function not found");
                 return;
             }
             const af = nat.async_functions.items[async_idx];
@@ -289,40 +689,58 @@ pub const BridgeServer = struct {
             af.func(in_ptr, @intCast(req.payload.len), req.token);
         } else {
             const fns_list = nat.allFunctions(self.allocator) catch {
-                self.sendError(req.ws, req.token, "Failed to enumerate functions") catch {};
+                reply_err(self, req, use_ev, "Failed to enumerate functions");
                 return;
             };
             defer self.allocator.free(fns_list);
 
             if (req.fn_id >= fns_list.len) {
-                self.sendError(req.ws, req.token, "Unknown function id") catch {};
+                reply_err(self, req, use_ev, "Unknown function id");
                 return;
             }
             const target_fn = fns_list[req.fn_id];
 
             const raw_res = nat.callRaw(target_fn.name, req.payload) catch |err| {
-                self.sendError(req.ws, req.token, @errorName(err)) catch {};
+                reply_err(self, req, use_ev, @errorName(err));
                 return;
             };
             if (raw_res.ptr == null) {
-                self.sendError(req.ws, req.token, "Native function returned null pointer") catch {};
+                reply_err(self, req, use_ev, "Native function returned null pointer");
                 return;
             }
             const out_bytes = @as([*]const u8, @ptrCast(raw_res.ptr.?))[0..raw_res.len];
-            self.sendResult(req.ws, req.token, StatusOk, out_bytes) catch {};
+            if (use_ev) {
+                self.sendResultEventLoop(req.conn_id, req.token, StatusOk, out_bytes);
+            } else if (req.ws) |w| {
+                self.sendResult(w, req.token, StatusOk, out_bytes) catch {};
+            }
             nat.freeOutput(raw_res.ptr);
         }
     }
 
     pub fn installHostApi(self: *BridgeServer) void {
         if (self.native) |nat| {
-            nat.installHostApi(.{
-                .publish_blob = @ptrCast(&publishBlobCallback),
-                .send_message = @ptrCast(&sendMessageCallback),
-                .async_result = @ptrCast(&asyncResultCallback),
-                .grant_file = @ptrCast(&grantFileCallback),
-                .revoke_file = @ptrCast(&revokeFileCallback),
-            });
+            if (self.callback_slot == null) {
+                self.callback_slot = allocateBridgeSlot(self);
+            }
+            if (self.callback_slot) |slot| {
+                nat.installHostApi(.{
+                    .publish_blob = @ptrCast(slot_publish_blob_cbs[slot]),
+                    .send_message = @ptrCast(slot_send_message_cbs[slot]),
+                    .async_result = @ptrCast(slot_async_result_cbs[slot]),
+                    .grant_file = @ptrCast(slot_grant_file_cbs[slot]),
+                    .revoke_file = @ptrCast(slot_revoke_file_cbs[slot]),
+                });
+            } else {
+                log_mod.logger.warn("Bridge: all {d} callback slots in use; falling back to global_bridge", .{MaxBridgeSlots});
+                nat.installHostApi(.{
+                    .publish_blob = @ptrCast(&publishBlobCallback),
+                    .send_message = @ptrCast(&sendMessageCallback),
+                    .async_result = @ptrCast(&asyncResultCallback),
+                    .grant_file = @ptrCast(&grantFileCallback),
+                    .revoke_file = @ptrCast(&revokeFileCallback),
+                });
+            }
 
             const total = nat.functions.items.len + nat.async_functions.items.len;
             if (total > 0) {
@@ -348,11 +766,22 @@ pub const BridgeServer = struct {
     }
 
     pub fn deinit(self: *BridgeServer) void {
+        self.stopWorker();
         if (global_bridge == self) {
             global_bridge = null;
         }
+        releaseBridgeSlot(self.callback_slot, self);
+        self.callback_slot = null;
 
         self.closeAllConnections();
+
+        // Drain any unexecuted queued native requests to avoid leaking msg_data.
+        self.native_work_lock.lock(self.io) catch {};
+        for (self.native_work_queue.items) |req| {
+            self.allocator.free(req.msg_data);
+        }
+        self.native_work_queue.deinit();
+        self.native_work_lock.unlock(self.io);
 
         if (self.native) |nat| {
             nat.installHostApi(.{
@@ -370,7 +799,13 @@ pub const BridgeServer = struct {
 
         self.pending_async_lock.lock();
         self.pending_async.deinit();
+        self.pending_async_conn.deinit();
         self.pending_async_lock.unlock();
+
+        self.outbound_lock.lock();
+        for (self.outbound_frames.items) |f| self.allocator.free(f.data);
+        self.outbound_frames.deinit(self.allocator);
+        self.outbound_lock.unlock();
 
         self.queued_lock.lock();
         for (self.queued_messages.items) |m| {
@@ -520,13 +955,16 @@ pub const BridgeServer = struct {
             return;
         };
         self.queued_lock.lock();
-        defer self.queued_lock.unlock();
         self.queued_messages.append(.{ .topic = t, .data = d }) catch {
+            self.queued_lock.unlock();
             self.allocator.free(t);
             self.allocator.free(d);
             return;
         };
-        log_mod.logger.debug("enqueue topic='{s}' topic_len={d} data_len={d} queue={d}", .{ t, t.len, d.len, self.queued_messages.items.len });
+        const qlen = self.queued_messages.items.len;
+        self.queued_lock.unlock();
+        self.notifyEventLoop();
+        log_mod.logger.debug("enqueue topic='{s}' topic_len={d} data_len={d} queue={d}", .{ t, t.len, d.len, qlen });
         var hdr: [10]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], 0, .little);
         std.mem.writeInt(u16, hdr[4..6], StatusMessage, .little);
@@ -585,6 +1023,27 @@ pub const BridgeServer = struct {
     }
 
     pub fn deliverAsyncResult(self: *BridgeServer, token: u32, data_ptr: ?*const anyopaque, len: u32) void {
+        if (self.event_loop_mode) {
+            self.pending_async_lock.lock();
+            const conn_opt = self.pending_async_conn.fetchRemove(token);
+            self.pending_async_lock.unlock();
+            if (conn_opt) |kv| {
+                const slice: []const u8 = if (data_ptr != null and len > 0)
+                    @as([*]const u8, @ptrCast(data_ptr.?))[0..len]
+                else
+                    &[_]u8{};
+                if (data_ptr == null) {
+                    self.sendErrorEventLoop(kv.value, token, "async call returned no data");
+                } else {
+                    self.sendResultEventLoop(kv.value, token, StatusOk, slice);
+                }
+                if (data_ptr != null and self.native != null) {
+                    self.native.?.freeOutput(@constCast(data_ptr));
+                }
+            }
+            return;
+        }
+
         self.pending_async_lock.lock();
         const target_opt = self.pending_async.fetchRemove(token);
         self.pending_async_lock.unlock();
@@ -883,4 +1342,38 @@ test "bridge: manifest filtering based on permissions" {
     const manifest_json = try bridge.buildManifest();
     defer alloc.free(manifest_json);
     try std.testing.expect(manifest_json.len > 0);
+}
+
+test "bridge: callback slots isolate messages across multiple bridges" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const br_a = try BridgeServer.init(alloc, io, null, "http://app-a.localhost:5000", null);
+    defer br_a.deinit();
+    const br_b = try BridgeServer.init(alloc, io, null, "http://app-b.localhost:5000", null);
+    defer br_b.deinit();
+
+    const slot_a = allocateBridgeSlot(br_a).?;
+    br_a.callback_slot = slot_a;
+    const slot_b = allocateBridgeSlot(br_b).?;
+    br_b.callback_slot = slot_b;
+    try std.testing.expect(slot_a != slot_b);
+
+    slot_send_message_cbs[slot_a]("topic_a", "hello_a", 7);
+    slot_send_message_cbs[slot_b]("topic_b", "hello_b", 7);
+
+    br_a.queued_lock.lock();
+    const a_len = br_a.queued_messages.items.len;
+    const a_topic = if (a_len > 0) br_a.queued_messages.items[0].topic else "";
+    br_a.queued_lock.unlock();
+
+    br_b.queued_lock.lock();
+    const b_len = br_b.queued_messages.items.len;
+    const b_topic = if (b_len > 0) br_b.queued_messages.items[0].topic else "";
+    br_b.queued_lock.unlock();
+
+    try std.testing.expectEqual(@as(usize, 1), a_len);
+    try std.testing.expectEqualStrings("topic_a", a_topic);
+    try std.testing.expectEqual(@as(usize, 1), b_len);
+    try std.testing.expectEqualStrings("topic_b", b_topic);
 }

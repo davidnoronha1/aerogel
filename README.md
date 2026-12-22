@@ -227,6 +227,7 @@ console.log(node.children[0].name);   // "src"
 
 Comprehensive guides and specifications:
 
+- **[Shared Daemon Mode](docs/daemon.md)**: Run many microapp windows inside one warm host + shared Chromium instance with per-app origins, lazy native loading, Landlock worker threads, and `aerogel.client.launch`.
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
 - **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware/routes to `HTTPServer`, and package/install custom host executables.
 - **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, `FIELDS` macro expansions, wire types, and export dispatchers.
@@ -280,8 +281,11 @@ make -C diskspace package
 ### 3. Run in Development Mode
 
 ```bash
-# Run Aerogel with live frontend reload
+# Run Aerogel with live frontend reload (standalone mode)
 ./zig-out/bin/aerogel --config diskspace/aerogel.cfg.json
+
+# Or launch via the shared daemon (autostarts on demand, exits when idle)
+./zig-out/bin/aerogel launch --config demos/bridge_demo/aerogel.cfg.json -- file.txt
 ```
 
 ---
