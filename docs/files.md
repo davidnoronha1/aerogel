@@ -59,6 +59,7 @@ Each daemon-hosted app has its own `FileGrants` registry created when the app is
   }
   ```
   Pages call `window.aerogel.fileUrl(args.files[0].token)` (or `<origin>/_aerogel/file/<token>`) to stream or range-fetch the argument. `files` is omitted when no explicit/config-opted-in file was granted.
+- **Where `launchArgs` comes from**: the page gets it from the copy of the shim that the browser launch injects through CDP (`Page.addScriptToEvaluateOnNewDocument`), which runs before any page script. The HTTP-served `/_aerogel/aerogel.js` is fetchable by any local process on the port, so it never carries launch args, tokens or paths; it is built with `launchArgs` null, and its guard leaves the injected object untouched. Without CDP injection (no injected shim), `launchArgs` stays `null` until a `launch` message arrives over the bridge (the daemon's reuse path); the served script itself never supplies it.
 - **Window scope and revocation**: launcher grants receive a fresh non-zero scope per launch, owned by the requesting window. Reusing a single-instance / `instanceKey` window revokes the old scope before installing the new one; closing a target (`Target.targetDestroyed` / `detachedFromTarget`) or removing it revokes that window's scope, leaving app-wide scope-`0` grants intact. Failed/pending launches revoke their untransferred scope. Unloading the app or exiting the daemon revokes everything in its registry.
 
 ## HTTP Semantics

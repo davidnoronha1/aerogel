@@ -72,7 +72,13 @@ pub const BridgeMount = struct {
             }
             break :blk std.fmt.bufPrint(&url_buf, "ws://localhost:{d}{s}", .{ server.port, bridge_mod.WsPath }) catch "";
         };
-        const js = try js_api.buildJSApiSourceWithLaunch(self.allocator, url, server.origin, null, self.bridge.launch_args_json);
+        // The served script is fetchable by any local process on the port, so
+        // it carries no launch args (file grant tokens and paths), just like
+        // the bridge secret above. A page gets its `launchArgs` from the
+        // CDP-injected copy, which runs first and makes this script a no-op
+        // (see the guard in js_api.zig). Without CDP injection, `launchArgs`
+        // is null.
+        const js = try js_api.buildJSApiSourceWithLaunch(self.allocator, url, server.origin, null, null);
         errdefer self.allocator.free(js);
         const origin = try self.allocator.dupe(u8, server.origin);
 
@@ -608,4 +614,191 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
         defer alloc.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
     }
+}
+
+/// Serve the bridge shim over HTTP with a file grant in the launch args.
+/// Returns the mounted server's pieces the caller needs; the caller owns the
+/// server thread (`run`) and must stop it.
+const LaunchFixture = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    dir_abs: [:0]u8,
+    file_abs: []u8,
+    token: []u8,
+    launch_json: []u8,
+    fg: *files_mod.FileGrants,
+    br: *BridgeServer,
+    srv: *HTTPServer,
+
+    fn init(alloc: std.mem.Allocator, io: std.Io) !LaunchFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        errdefer alloc.free(dir_abs);
+        try tmp.dir.writeFile(io, .{ .sub_path = "secret-notes.txt", .data = "hello" });
+        const file_abs = try std.fs.path.join(alloc, &.{ dir_abs, "secret-notes.txt" });
+        errdefer alloc.free(file_abs);
+
+        const fg = try files_mod.FileGrants.init(alloc, io);
+        errdefer fg.deinit();
+        const tok = try fg.grant(file_abs, .{ .read = true, .write = true });
+        const token = try std.fmt.allocPrint(alloc, "{s}", .{tok});
+        errdefer alloc.free(token);
+        const launch_json = try std.fmt.allocPrint(
+            alloc,
+            "{{\"launchId\":1,\"argv\":[],\"files\":[{{\"path\":\"{s}\",\"token\":\"{s}\",\"etag\":\"e\",\"size\":5,\"mtimeMs\":0,\"mode\":384,\"read\":true,\"write\":true}}]}}",
+            .{ file_abs, token },
+        );
+        errdefer alloc.free(launch_json);
+
+        const br = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
+        errdefer br.deinit();
+        br.files = fg;
+        br.launch_args_json = launch_json;
+
+        const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
+        errdefer srv.deinit();
+        try mount(alloc, srv, br);
+        try srv.addDefaultMiddleware();
+        var orig_buf: [64]u8 = undefined;
+        const orig = try std.fmt.bufPrint(&orig_buf, "http://127.0.0.1:{d}", .{srv.port});
+        try br.setOrigin(orig);
+        try srv.setOrigin(orig);
+
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .tmp = tmp,
+            .dir_abs = dir_abs,
+            .file_abs = file_abs,
+            .token = token,
+            .launch_json = launch_json,
+            .fg = fg,
+            .br = br,
+            .srv = srv,
+        };
+    }
+
+    fn deinit(self: *LaunchFixture) void {
+        self.srv.deinit();
+        self.br.deinit();
+        self.fg.deinit();
+        self.alloc.free(self.launch_json);
+        self.alloc.free(self.token);
+        self.alloc.free(self.file_abs);
+        self.alloc.free(self.dir_abs);
+        self.tmp.cleanup();
+    }
+
+    fn origin(self: *const LaunchFixture, buf: []u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.srv.port});
+    }
+};
+
+const ServerRunner = struct {
+    fn run(s: *HTTPServer) void {
+        s.run() catch {};
+    }
+};
+
+test "served bridge shim carries no launch args, tokens or paths" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fx = try LaunchFixture.init(alloc, io);
+    defer fx.deinit();
+    const srv = fx.srv;
+
+    var future = try io.concurrent(ServerRunner.run, .{srv});
+    defer {
+        srv.stop();
+        _ = future.await(io);
+    }
+
+    // The launch really carries the grant, so the absence below is meaningful.
+    try std.testing.expect(std.mem.indexOf(u8, fx.br.launch_args_json.?, fx.token) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fx.br.launch_args_json.?, fx.file_abs) != null);
+
+    const req = "GET /_aerogel/aerogel.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const r = try httpTestExchange(alloc, io, srv.port, req);
+    defer alloc.free(r);
+    try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    const body = responseBody(r);
+    try std.testing.expect(std.mem.indexOf(u8, body, "let _launchArgs = null;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, fx.token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, fx.file_abs) == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "secret-notes.txt") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"files\"") == null);
+
+    // The same holds for the gzip-encoded copy.
+    const greq = "GET /_aerogel/aerogel.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n";
+    const gr = try httpTestExchange(alloc, io, srv.port, greq);
+    defer alloc.free(gr);
+    try std.testing.expectEqualStrings("gzip", extractHeaderVal(gr, "Content-Encoding").?);
+}
+
+test "launchArgs from the CDP-injected shim survive the served shim loading (headless Chromium)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fx = try LaunchFixture.init(alloc, io);
+    defer fx.deinit();
+    const srv = fx.srv;
+
+    var future = try io.concurrent(ServerRunner.run, .{srv});
+    defer {
+        srv.stop();
+        _ = future.await(io);
+    }
+
+    var origin_buf: [64]u8 = undefined;
+    const origin = try fx.origin(&origin_buf);
+    const ws_url = try std.fmt.allocPrint(alloc, "ws://127.0.0.1:{d}{s}", .{ srv.port, bridge_mod.WsPath });
+    defer alloc.free(ws_url);
+
+    // What browser/launch.zig injects through CDP before any page script runs.
+    const injected = try js_api.buildJSApiSourceWithLaunch(alloc, ws_url, origin, null, fx.launch_json);
+    defer alloc.free(injected);
+
+    // The page: a placeholder, the injected shim, then the served shim as a
+    // real <script src>. `onload` records that the served script loaded, so a
+    // pass cannot come from the served script simply failing to load.
+    const page = try std.fmt.allocPrint(alloc,
+        \\<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        \\<pre id="out" data-loaded="0"></pre>
+        \\<script>{s}</script>
+        \\<script src="{s}/_aerogel/aerogel.js" onload="document.getElementById('out').setAttribute('data-loaded','1')"></script>
+        \\<script>document.getElementById('out').textContent = JSON.stringify(window.aerogel && window.aerogel.launchArgs);</script>
+        \\</body></html>
+    , .{ injected, origin });
+    defer alloc.free(page);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "page.html", .data = page });
+    const page_url = try std.fmt.allocPrint(alloc, "file://{s}/page.html", .{fx.dir_abs});
+    defer alloc.free(page_url);
+    const profile = try std.fmt.allocPrint(alloc, "--user-data-dir={s}/profile", .{fx.dir_abs});
+    defer alloc.free(profile);
+
+    // Headless only: nothing is shown on the user's screen. Skipped when no
+    // Chromium is installed.
+    const result = std.process.run(alloc, io, .{
+        .argv = &.{ "chromium", "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions", "--virtual-time-budget=2000", profile, "--dump-dom", page_url },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+
+    const dom = result.stdout;
+    if (std.mem.indexOf(u8, dom, "data-loaded=\"1\"") == null) {
+        std.debug.print("chromium stderr:\n{s}\n", .{result.stderr});
+        return error.TestUnexpectedResult;
+    }
+    // The launch args the page reads are the injected ones, token and path included.
+    try std.testing.expect(std.mem.indexOf(u8, dom, fx.token) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom, fx.file_abs) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom, "\"files\":[{") != null);
 }
