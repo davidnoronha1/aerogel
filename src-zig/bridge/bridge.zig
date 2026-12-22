@@ -10,7 +10,6 @@ const NativeCapability = native_mod.NativeCapability;
 const WebSocket = @import("../net/websocket.zig").WebSocket;
 const log_mod = @import("../util/log.zig");
 const sync = @import("../util/sync.zig");
-const random_mod = @import("../util/random.zig");
 const files_mod = @import("../files/grants.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const config_mod = @import("../config.zig");
@@ -80,7 +79,7 @@ pub const BridgeServer = struct {
             .io = io,
             .native = native,
             .origin = try allocator.dupe(u8, origin),
-            .secret = random_mod.randomHex(16),
+            .secret = platform.random.hex16(),
             .permissions = permissions orelse .{},
             .queue = .{ .allocator = allocator, .io = io },
             .outbox = .{ .allocator = allocator },

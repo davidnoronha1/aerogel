@@ -1946,7 +1946,6 @@ pub const Daemon = struct {
         errdefer br.deinit();
         app.builtin_fs = bridge.builtin_fs;
         errdefer if (app.builtin_fs) |b| b.deinit();
-        br.secret = socket_util.secureRandomHex16();
         br.outbox.notify_ctx = self;
         br.outbox.notify_fn = onWorkerNotify;
         app.bridge = br;
@@ -2309,7 +2308,7 @@ fn makeTestDaemonApp(
     const br = try BridgeServer.init(alloc, io, null, origin, null);
     errdefer br.deinit();
     br.files = fg;
-    br.secret = socket_util.secureRandomHex16();
+    br.secret = platform.random.hex16();
     app.bridge = br;
 
     const sub = try HTTPServer.initUnbound(alloc, io, port, origin, .{ .disk = dir }, dir, null);

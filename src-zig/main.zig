@@ -518,7 +518,6 @@ test {
     _ = @import("config.zig");
     _ = @import("util/mime.zig");
     _ = @import("util/ignore.zig");
-    _ = @import("util/random.zig");
     _ = @import("platform/platform.zig");
     _ = @import("util/path.zig");
     _ = @import("bridge/http_mount.zig");

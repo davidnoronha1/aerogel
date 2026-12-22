@@ -5,7 +5,7 @@ const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const sync = @import("../util/sync.zig");
 const time_mod = @import("../util/time.zig");
-const random_mod = @import("../util/random.zig");
+const platform = @import("../platform/platform.zig");
 const compress_mod = @import("../util/compress.zig");
 const wire = @import("wire.zig");
 
@@ -45,7 +45,7 @@ pub const BlobStore = struct {
 
     /// Returns the handle id, or 0 on failure.
     pub fn register(self: *BlobStore, ptr: ?*anyopaque, len: u32, mime: []const u8, owned: bool) u64 {
-        var id: u64 = random_mod.randomU64();
+        var id: u64 = platform.random.int(u64);
         if (id == 0) id = 1;
 
         const mime_dupe = self.allocator.dupe(u8, mime) catch return 0;

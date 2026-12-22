@@ -3,7 +3,7 @@ const socket_mod = @import("socket.zig");
 const Socket = socket_mod.Socket;
 const raw_http = @import("raw_http.zig");
 const sync = @import("../util/sync.zig");
-const random_mod = @import("../util/random.zig");
+const platform = @import("../platform/platform.zig");
 
 const WsStd = std.http.Server.WebSocket;
 pub const Opcode = WsStd.Opcode;
@@ -54,7 +54,7 @@ pub const WebSocket = struct {
         errdefer sock.close(io);
 
         var raw_key: [16]u8 = undefined;
-        random_mod.fillRandomBytes(&raw_key);
+        try platform.random.fill(&raw_key);
         var b64_key: [24]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&b64_key, &raw_key);
 
@@ -218,7 +218,7 @@ pub const WebSocket = struct {
 
         if (self.is_client) {
             var mask_key: [4]u8 = undefined;
-            random_mod.fillRandomBytes(&mask_key);
+            try platform.random.fill(&mask_key);
             try self.sock.writeAll(self.io, &mask_key);
 
             var masked_buf: [4096]u8 = undefined;

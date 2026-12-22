@@ -202,8 +202,7 @@ pub const PackageReader = struct {
         environ: *const std.process.Environ.Map,
     ) ![]const u8 {
         const tmp_dir = platform.process.getTempDir(environ);
-        const random_mod = @import("util/random.zig");
-        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, random_mod.randomU64(), std.fs.path.extension(entry.name) });
+        const out_path = try std.fmt.allocPrint(self.allocator, "{s}/aerogel-pkg-{x}{s}", .{ tmp_dir, platform.random.int(u64), std.fs.path.extension(entry.name) });
         errdefer self.allocator.free(out_path);
         var out = try std.Io.Dir.cwd().createFile(io, out_path, .{});
         errdefer {

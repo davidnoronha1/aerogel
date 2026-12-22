@@ -68,11 +68,6 @@ pub const verifyPeer = platform.ipc.peerIsSameUser;
 /// Remove the control endpoint file, ignoring errors.
 pub const unlinkQuiet = platform.ipc.removeEndpoint;
 
-/// Generate a cryptographically random 128-bit lowercase hex string (32 chars).
-pub fn secureRandomHex16() [32]u8 {
-    return platform.random.hex16();
-}
-
 test "socket_util: resolveRuntimePaths uses XDG_RUNTIME_DIR" {
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);
@@ -94,10 +89,4 @@ test "socket_util: socket override sets the runtime dir" {
     defer p.deinit(alloc);
     try std.testing.expectEqualStrings("/x/y", p.dir);
     try std.testing.expectEqualStrings("/x/y/daemon.log", p.log);
-}
-
-test "socket_util: secret is 32 hex chars" {
-    const hex = secureRandomHex16();
-    try std.testing.expectEqual(@as(usize, 32), hex.len);
-    for (hex) |ch| try std.testing.expect(std.ascii.isHex(ch));
 }
