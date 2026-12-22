@@ -471,9 +471,9 @@ test "config: load and verify all demo project permissions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. demo
+    // 1. demo (moved to demos/pb_demo)
     {
-        var cfg = try Config.fromFile(alloc, io, "demo/aerogel.cfg.json", null);
+        var cfg = try Config.fromFile(alloc, io, "demos/pb_demo/aerogel.cfg.json", null);
         defer cfg.deinit();
         try std.testing.expectEqualStrings("025ba0e1-8f5b-4812-8a5e-86bb8138ed1b", cfg.appId.?);
         try std.testing.expect(cfg.permissions.isFunctionAllowed("test_packing"));
@@ -487,41 +487,23 @@ test "config: load and verify all demo project permissions" {
         try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowBind);
     }
 
-    // 2. diskspace
+    // 2. demos/bridge_demo
     {
-        var cfg = try Config.fromFile(alloc, io, "diskspace/aerogel.cfg.json", null);
+        var cfg = try Config.fromFile(alloc, io, "demos/bridge_demo/aerogel.cfg.json", null);
         defer cfg.deinit();
-        try std.testing.expectEqualStrings("4f6838b6-61d4-4ac4-961a-213f6f00c8c0", cfg.appId.?);
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("start_scan"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_tree_node"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_node_path"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("pick_folder"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("reveal_in_file_manager"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("move_to_trash"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("open_with_default_app"));
-        try std.testing.expect(!cfg.permissions.isFunctionAllowed("eval_arbitrary_code"));
+        try std.testing.expectEqualStrings("135ca1f2-9a6c-4823-9b6f-97cc9249fed2", cfg.appId.?);
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_packing"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("test_unpacking"));
+        try std.testing.expect(cfg.permissions.isFunctionAllowed("hello"));
+        try std.testing.expect(!cfg.permissions.isFunctionAllowed("unauthorized_op"));
         try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
         try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.allowSubprocess);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.allowSubprocess);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowConnect);
+        try std.testing.expectEqual(false, cfg.permissions.sandbox.network.allowBind);
     }
 
-    // 3. gsnode
-    {
-        var cfg = try Config.fromFile(alloc, io, "gsnode/aerogel.cfg.json", null);
-        defer cfg.deinit();
-        try std.testing.expectEqualStrings("gsnode-c51f4156", cfg.appId.?);
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("get_gs_elements"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("run_pipeline"));
-        try std.testing.expect(cfg.permissions.isFunctionAllowed("stop_pipeline"));
-        try std.testing.expect(!cfg.permissions.isFunctionAllowed("delete_system_files"));
-        try std.testing.expectEqual(true, cfg.permissions.strictOrigin);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.enabled);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.allowSubprocess);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.network.allowConnect);
-        try std.testing.expectEqual(true, cfg.permissions.sandbox.network.allowBind);
-    }
-
-    // 4. demos/install_demo
+    // 3. demos/install_demo
     {
         var cfg = try Config.fromFile(alloc, io, "demos/install_demo/aerogel.cfg.json", null);
         defer cfg.deinit();
