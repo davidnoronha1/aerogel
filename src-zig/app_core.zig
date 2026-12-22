@@ -10,6 +10,9 @@ const config_mod = @import("config.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
 const sandbox_mod = @import("security/sandbox.zig");
+const server_mod = @import("server/http_server.zig");
+const bridge_mount = @import("bridge/http_mount.zig");
+const HTTPServer = server_mod.HTTPServer;
 
 const NativeCapability = native_mod.NativeCapability;
 const BridgeServer = bridge_mod.BridgeServer;
@@ -30,13 +33,26 @@ pub fn loadNative(allocator: std.mem.Allocator, io: std.Io, label: []const u8, p
     };
 }
 
-pub const Bridge = struct {
-    server: *BridgeServer,
-    /// Null unless the config opts in. The caller frees it after `server`.
+/// The app's native library, with a relative path taken from `base_dir`.
+pub fn loadNativeFrom(allocator: std.mem.Allocator, io: std.Io, label: []const u8, base_dir: []const u8, path: []const u8) !?NativeCapability {
+    if (std.fs.path.isAbsolute(path)) return loadNative(allocator, io, label, path);
+    const full = try std.fs.path.join(allocator, &.{ base_dir, path });
+    defer allocator.free(full);
+    return loadNative(allocator, io, label, full);
+}
+
+/// What stands behind an app's pages. The host owns all of it, and frees the
+/// server first, then the bridge, `builtin_fs` and the grants.
+pub const Services = struct {
+    files: *FileGrants,
+    bridge: *BridgeServer,
+    /// Null unless the config opts in.
     builtin_fs: ?*BuiltinFs,
+    /// Routes the bridge first, then the app's files.
+    server: *HTTPServer,
 };
 
-pub const BridgeOptions = struct {
+pub const ServicesOptions = struct {
     label: []const u8,
     /// Must stay at this address while the bridge lives.
     native: ?*NativeCapability,
@@ -44,33 +60,57 @@ pub const BridgeOptions = struct {
     config: *const Config,
     /// Relative `builtinFs` roots resolve against this.
     base_dir: []const u8,
-    /// The app's file grants, for native grants and `builtinFs`.
-    files: *FileGrants,
     home: ?[]const u8,
+    /// Listen on `port`. Otherwise the server only answers requests the host
+    /// hands to it, and `port` is the port the host listens on.
+    listen: bool,
+    port: u16,
+    assets: server_mod.AssetSource,
+    working_dir: ?[]const u8,
+    mount: bridge_mount.MountOptions = .{},
 };
 
-/// A bridge with the app's grants, built-in functions and native callbacks wired up.
-pub fn createBridge(allocator: std.mem.Allocator, io: std.Io, options: BridgeOptions) !Bridge {
-    const server = try BridgeServer.init(allocator, io, options.native, options.origin, options.config.permissions);
-    server.files = options.files;
-
+pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: ServicesOptions) !Services {
+    const files = try FileGrants.init(allocator, io);
+    errdefer files.deinit();
+    const bridge = try BridgeServer.init(allocator, io, options.native, options.origin, options.config.permissions);
     var builtin_fs: ?*BuiltinFs = null;
+    errdefer if (builtin_fs) |b| b.deinit();
+    errdefer bridge.deinit();
+    // Native grants and `/_aerogel/file/*` use this app's own registry.
+    bridge.files = files;
+
     if (options.config.builtinFs) |bc| {
-        builtin_fs = BuiltinFs.init(allocator, options.base_dir, bc, options.files, options.home) catch |err| blk: {
+        builtin_fs = BuiltinFs.init(allocator, options.base_dir, bc, files, options.home) catch |err| blk: {
             log_mod.logger.err("[{s}] builtinFs disabled: {any}", .{ options.label, err });
             break :blk null;
         };
         if (builtin_fs) |b| {
-            server.attachBuiltinFs(b) catch |err| {
+            bridge.attachBuiltinFs(b) catch |err| {
                 log_mod.logger.err("[{s}] builtinFs disabled: {any}", .{ options.label, err });
                 b.deinit();
                 builtin_fs = null;
             };
         }
     }
+    bridge.installHostApi();
 
-    server.installHostApi();
-    return .{ .server = server, .builtin_fs = builtin_fs };
+    const init_server = if (options.listen) &HTTPServer.init else &HTTPServer.initUnbound;
+    const server = try init_server(
+        allocator,
+        io,
+        options.port,
+        options.origin,
+        options.assets,
+        options.working_dir,
+        options.config.allowedPaths,
+    );
+    errdefer server.deinit();
+    // The bridge goes first so its WS, blob and shim routes win over files.
+    try bridge_mount.mountWithOptions(allocator, server, bridge, options.mount);
+    try server.addDefaultMiddleware();
+
+    return .{ .files = files, .bridge = bridge, .builtin_fs = builtin_fs, .server = server };
 }
 
 /// Apply the config's sandbox to the calling thread, which will run native code.

@@ -1882,16 +1882,9 @@ pub const Daemon = struct {
 
         var native_cap: ?NativeCapability = null;
         errdefer if (native_cap) |*nc| nc.deinit();
-
         if (cfg.loadLibrary) |libs| {
             if (libs.len > 0) {
-                const lib_path = if (std.fs.path.isAbsolute(libs[0]))
-                    try self.allocator.dupe(u8, libs[0])
-                else
-                    try std.fs.path.resolve(self.allocator, &.{ abs_wd, libs[0] });
-                defer self.allocator.free(lib_path);
-
-                native_cap = app_core.loadNative(self.allocator, self.io, slug, lib_path);
+                native_cap = try app_core.loadNativeFrom(self.allocator, self.io, slug, abs_wd, libs[0]);
             }
         }
 
@@ -1901,9 +1894,6 @@ pub const Daemon = struct {
         else
             try std.fs.path.resolve(self.allocator, &.{ abs_wd, cfg_app_dir });
         defer self.allocator.free(resolved_app_dir);
-
-        const app_files = try FileGrants.init(self.allocator, self.io);
-        errdefer app_files.deinit();
 
         const app = try self.allocator.create(DaemonApp);
         errdefer self.allocator.destroy(app);
@@ -1919,54 +1909,47 @@ pub const Daemon = struct {
             .working_dir = abs_wd,
             .config = cfg,
             .native_cap = native_cap,
-            .files = app_files,
+            .files = undefined,
             .bridge = undefined,
             .sub_server = undefined,
         };
         cfg = .{};
         native_cap = null;
+        // `app` owns these now; its struct is destroyed last on failure.
+        errdefer app.config.deinit();
+        errdefer if (app.native_cap) |*nc| nc.deinit();
 
-        // Native `grant_file` callbacks and `/_aerogel/file/*` on this app's
-        // origin both route through this app's own registry.
-        const bridge = try app_core.createBridge(self.allocator, self.io, .{
+        const services = try app_core.createServices(self.allocator, self.io, .{
             .label = slug,
             .native = if (app.native_cap) |*nc| nc else null,
             .origin = app.origin,
             .config = &app.config,
             .base_dir = abs_wd,
-            .files = app_files,
             .home = self.environ_map.get("HOME"),
+            .listen = false,
+            .port = self.http_port,
+            .assets = .{ .disk = resolved_app_dir },
+            .working_dir = app.working_dir,
+            .mount = .{ .exact_origin = true, .ws_upgrade_ctx = self, .ws_upgrade_cb = onWsUpgrade },
         });
-        const br = bridge.server;
-        errdefer br.deinit();
-        app.builtin_fs = bridge.builtin_fs;
-        errdefer if (app.builtin_fs) |b| b.deinit();
-        br.outbox.notify_ctx = self;
-        br.outbox.notify_fn = onWorkerNotify;
-        app.bridge = br;
+        errdefer services.files.deinit();
+        errdefer if (services.builtin_fs) |b| b.deinit();
+        errdefer services.bridge.deinit();
+        errdefer services.server.deinit();
+        app.files = services.files;
+        app.builtin_fs = services.builtin_fs;
+        app.bridge = services.bridge;
+        app.sub_server = services.server;
+        services.bridge.outbox.notify_ctx = self;
+        services.bridge.outbox.notify_fn = onWorkerNotify;
 
-        const sub = try HTTPServer.initUnbound(
-            self.allocator,
-            self.io,
-            self.http_port,
-            app.origin,
-            .{ .disk = resolved_app_dir },
-            app.working_dir,
-            app.config.allowedPaths,
-        );
-        errdefer sub.deinit();
-        try bridge_mount.mountWithOptions(self.allocator, sub, br, .{
-            .exact_origin = true,
-            .ws_upgrade_ctx = self,
-            .ws_upgrade_cb = onWsUpgrade,
-        });
-        try sub.addDefaultMiddleware();
-        app.sub_server = sub;
-
+        // Reserve first: nothing may fail once the worker thread is running.
+        try self.apps_by_slug.ensureUnusedCapacity(1);
+        try self.apps_by_config.ensureUnusedCapacity(1);
         try app.startWorker();
 
-        try self.apps_by_slug.put(app.slug, app);
-        try self.apps_by_config.put(app.config_key, app);
+        self.apps_by_slug.putAssumeCapacity(app.slug, app);
+        self.apps_by_config.putAssumeCapacity(app.config_key, app);
 
         log_mod.logger.info("[daemon:{s}] App loaded (origin={s}, native={}, workerStack={d}KB)", .{
             app.slug, app.origin, app.native_cap != null, WORKER_STACK_SIZE / 1024,
