@@ -17,6 +17,8 @@ pub const LaunchOptions = struct {
     bridge_url: ?[]const u8 = null,
     bridge_origin: ?[]const u8 = null,
     bridge_token: ?[]const u8 = null,
+    /// `launchArgs` JSON for the page, if the launch carries files.
+    launch_args_json: ?[]const u8 = null,
     pwa: bool = false,
 };
 
@@ -131,7 +133,7 @@ pub fn launchWithDebugging(
     const bridge_url = options.bridge_url orelse "";
     const bridge_origin = options.bridge_origin orelse "";
     const bridge_token = options.bridge_token orelse "";
-    const shim_source = try js_api.buildJSApiSource(arena_alloc, bridge_url, bridge_origin, bridge_token);
+    const shim_source = try js_api.buildJSApiSourceWithLaunch(arena_alloc, bridge_url, bridge_origin, bridge_token, options.launch_args_json);
 
     var cdp_session_opt: ?cdp.CdpSession = null;
 

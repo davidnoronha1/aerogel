@@ -443,6 +443,7 @@ pub const App = struct {
                     .bridge_url = bridge_url,
                     .bridge_origin = bridge_origin,
                     .bridge_token = bridge_token_str,
+                    .launch_args_json = if (self.bridge) |b| b.launch_args_json else null,
                     .pwa = self.config.pwa,
                 },
                 &self.browser_pid,
