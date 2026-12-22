@@ -77,6 +77,9 @@ pub const BridgeServer = bridge_mod.BridgeServer;
 pub const Bridge = BridgeServer;
 pub const PackageReader = package_mod.PackageReader;
 
+/// Built-in `fs_*` bridge functions; set `Config.builtinFs` to turn them on.
+pub const builtin_fs = @import("files/builtin_fs.zig");
+
 /// File capability grants (`/_aerogel/file/<token>`).
 pub const FileGrants = files_mod.FileGrants;
 pub const GrantFlags = files_mod.GrantFlags;

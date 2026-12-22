@@ -102,6 +102,17 @@ pub fn fstat(fd: Fd) StatError!Stat {
     return impl.fstat(fd);
 }
 
+/// Stat a path without following a final symlink and without opening it, so it
+/// works on unreadable files and never blocks on a FIFO. A symlink is `.other`.
+pub fn lstat(path: [*:0]const u8) StatError!Stat {
+    return impl.lstat(path);
+}
+
+/// Create a directory; fails with `PathAlreadyExists` if anything is there.
+pub fn makeDir(path: [*:0]const u8, mode: u32) OpenError!void {
+    return impl.makeDir(path, mode);
+}
+
 /// Stat a path, following symlinks.
 pub fn stat(path: [*:0]const u8) StatError!Stat {
     const fd = impl.openPathForStat(path) catch return error.StatFailed;

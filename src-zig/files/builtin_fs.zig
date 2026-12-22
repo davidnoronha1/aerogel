@@ -1,6 +1,6 @@
-//! Optional built-in filesystem capability: six bridge functions (`fs_roots`,
-//! `fs_stat`, `fs_list`, `fs_open`, `fs_revoke`, `fs_save_as`) that let a page
-//! read and save files without shipping a native library.
+//! Optional built-in filesystem capability: seven bridge functions (`fs_roots`,
+//! `fs_stat`, `fs_list`, `fs_open`, `fs_revoke`, `fs_save_as`, `fs_mkdir`) that
+//! let a page browse, read and save files without shipping a native library.
 //!
 //! Off unless the app's config sets `builtinFs.roots`, and each function still
 //! has to be named in `permissions.functions`. Every path a page sends must be
@@ -57,6 +57,7 @@ pub const function_names = [_][]const u8{
     "fs_open",
     "fs_revoke",
     "fs_save_as",
+    "fs_mkdir",
 };
 
 /// Expands a leading `~` (or `~/`) in a configured root to `home`. Any other
@@ -90,6 +91,8 @@ pub const BuiltinFs = struct {
     roots: []Resolved,
     /// Grant registry of the owning app. Borrowed, not owned.
     files: *FileGrants,
+    /// Canonical HOME when it lies inside a root, else empty. Reported by `fs_roots`.
+    home: []u8 = &.{},
 
     /// Returns null when the config does not opt in. Fails (and the caller
     /// should log and continue without the capability) if a root is missing,
@@ -140,6 +143,15 @@ pub const BuiltinFs = struct {
             .roots = try resolved.toOwnedSlice(),
             .files = files,
         };
+        if (home) |h| {
+            const z = try allocator.dupeSentinel(u8, h, 0);
+            defer allocator.free(z);
+            var buf: pfs.PathBuf = undefined;
+            if (pfs.canonicalize(z.ptr, &buf)) |canon| {
+                // Out of memory here only costs the page its starting folder.
+                if (self.rootFor(canon) != null) self.home = allocator.dupe(u8, canon) catch &.{};
+            } else |_| {}
+        }
         return self;
     }
 
@@ -149,6 +161,7 @@ pub const BuiltinFs = struct {
             self.allocator.free(r.label);
         }
         self.allocator.free(self.roots);
+        self.allocator.free(self.home);
         self.allocator.destroy(self);
     }
 
@@ -182,6 +195,7 @@ pub const BuiltinFs = struct {
         if (std.mem.eql(u8, name, "fs_open")) return self.fsOpen(a, out_alloc, payload);
         if (std.mem.eql(u8, name, "fs_revoke")) return self.fsRevoke(a, out_alloc, payload);
         if (std.mem.eql(u8, name, "fs_save_as")) return self.fsSaveAs(a, out_alloc, payload);
+        if (std.mem.eql(u8, name, "fs_mkdir")) return self.fsMkdir(a, out_alloc, payload);
         return error.UnknownFunction;
     }
 
@@ -251,6 +265,7 @@ pub const BuiltinFs = struct {
             error.SymlinkRefused => error.SymlinkRefused,
             error.AccessDenied => error.AccessDenied,
             error.NotDir => error.NotDirectory,
+            error.PathAlreadyExists => error.PathAlreadyExists,
             else => error.OpenFailed,
         };
     }
@@ -261,13 +276,13 @@ pub const BuiltinFs = struct {
 
     fn fsRoots(self: *BuiltinFs, out_alloc: std.mem.Allocator) ![]u8 {
         const Entry = struct { path: []const u8, access: []const u8 };
-        const Out = struct { roots: []const Entry };
+        const Out = struct { roots: []const Entry, home: []const u8 };
         var entries = try self.allocator.alloc(Entry, self.roots.len);
         defer self.allocator.free(entries);
         for (self.roots, 0..) |r, i| {
             entries[i] = .{ .path = r.dir, .access = accessName(r.access) };
         }
-        return stringify(out_alloc, Out{ .roots = entries });
+        return stringify(out_alloc, Out{ .roots = entries, .home = self.home });
     }
 
     fn fsStat(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -316,11 +331,48 @@ pub const BuiltinFs = struct {
         }
         std.mem.sort([]u8, names, {}, lessThanName);
 
-        const Entry = struct { name: []const u8 };
+        const Entry = struct { name: []const u8, kind: []const u8 = "other", size: u64 = 0, mtimeMs: i64 = 0 };
         const Out = struct { entries: []const Entry };
         const entries = try a.alloc(Entry, names.len);
-        for (names, 0..) |n, i| entries[i] = .{ .name = n };
+        for (names, 0..) |n, i| {
+            entries[i] = .{ .name = n };
+            const st = self.entryStat(try joinZ(a, found.canon, n)) orelse continue;
+            entries[i] = .{ .name = n, .kind = kindName(st.kind), .size = st.id.size, .mtimeMs = mtimeMs(st.id) };
+        }
         return stringify(out_alloc, Out{ .entries = entries });
+    }
+
+    /// Metadata for one listed entry, without opening it. A symlink is followed
+    /// only if its target is inside a root, so nothing outside is described.
+    fn entryStat(self: *const BuiltinFs, path: [:0]const u8) ?pfs.Stat {
+        const st = pfs.lstat(path.ptr) catch return null;
+        if (st.kind != .other) return st;
+        var out: pfs.PathBuf = undefined;
+        const canon = pfs.canonicalize(path.ptr, &out) catch return st;
+        if (self.rootFor(canon) == null) return st;
+        return pfs.lstat(canon.ptr) catch st;
+    }
+
+    /// Create one directory. Its parent must exist inside a writable root.
+    fn fsMkdir(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
+        const Req = struct { path: []const u8 = "" };
+        const req = try parse(Req, a, payload);
+        try checkSyntax(req.path);
+
+        const base = std.fs.path.basename(req.path);
+        if (base.len == 0 or std.mem.eql(u8, base, ".")) return error.InvalidPath;
+        const parent_req = std.fs.path.dirname(req.path) orelse return error.InvalidPath;
+
+        const parent = try self.resolveExisting(parent_req);
+        defer self.allocator.free(parent.canon);
+        if (parent.root.access != .read_write) return error.ReadOnlyRoot;
+        const pv = try openVerified(parent.root, parent.canon, true);
+        pfs.close(pv.fd);
+
+        const target = try joinZ(a, parent.canon, base);
+        pfs.makeDir(target.ptr, 0o755) catch |e| return mapOpenError(e);
+        const Out = struct { path: []const u8 };
+        return stringify(out_alloc, Out{ .path = target });
     }
 
     fn fsOpen(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -850,4 +902,64 @@ test "builtinFs: sandboxPaths lists read roots and only read-write roots as writ
     try std.testing.expectEqual(@as(usize, 2), paths.read.len);
     try std.testing.expectEqual(@as(usize, 1), paths.write.len);
     try std.testing.expect(std.mem.endsWith(u8, paths.write[0], "inside"));
+}
+
+test "builtinFs: fs_list describes entries, without describing link targets outside the root" {
+    const alloc = std.testing.allocator;
+    var env = try TestEnv.init(alloc, &rw_inside);
+    defer env.deinit();
+    try env.tmp.dir.createDirPath(std.testing.io, "inside/sub");
+    try env.symlink("inside/doc.txt", "inside/in_link");
+    try env.symlink("outside/secret.txt", "inside/out_link");
+
+    const out = try env.callRel("fs_list", "inside");
+    defer alloc.free(out);
+    const Entry = struct { name: []const u8, kind: []const u8, size: u64 };
+    const parsed = try std.json.parseFromSlice(struct { entries: []const Entry }, alloc, out, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const want = [_]Entry{
+        .{ .name = "doc.txt", .kind = "file", .size = 5 },
+        .{ .name = "in_link", .kind = "file", .size = 5 },
+        .{ .name = "out_link", .kind = "other", .size = 0 },
+        .{ .name = "sub", .kind = "directory", .size = 0 },
+    };
+    try std.testing.expectEqual(want.len, parsed.value.entries.len);
+    for (want, parsed.value.entries) |w, got| {
+        try std.testing.expectEqualStrings(w.name, got.name);
+        try std.testing.expectEqualStrings(w.kind, got.kind);
+        // Directory and link sizes depend on the filesystem.
+        if (std.mem.eql(u8, w.kind, "file")) try std.testing.expectEqual(w.size, got.size);
+    }
+}
+
+test "builtinFs: fs_mkdir creates once, only inside a writable root" {
+    const alloc = std.testing.allocator;
+    var env = try TestEnv.init(alloc, &rw_inside);
+    defer env.deinit();
+    const made = try env.callRel("fs_mkdir", "inside/made");
+    defer alloc.free(made);
+    const stat = try env.callRel("fs_stat", "inside/made");
+    defer alloc.free(stat);
+    try std.testing.expect(std.mem.indexOf(u8, stat, "\"kind\":\"directory\"") != null);
+    try std.testing.expectError(error.PathAlreadyExists, env.callRel("fs_mkdir", "inside/made"));
+    try std.testing.expectError(error.OutsideRoots, env.callRel("fs_mkdir", "outside/made"));
+
+    var ro = try TestEnv.init(alloc, &ro_inside);
+    defer ro.deinit();
+    try std.testing.expectError(error.ReadOnlyRoot, ro.callRel("fs_mkdir", "inside/made"));
+}
+
+test "builtinFs: fs_roots reports HOME only when it is inside a root" {
+    const alloc = std.testing.allocator;
+    var env = try TestEnv.init(alloc, &rw_inside);
+    defer env.deinit();
+    const inside = try env.path("inside");
+    defer alloc.free(inside);
+    const outside = try env.path("outside");
+    defer alloc.free(outside);
+    for ([_][]const u8{ inside, outside }, [_][]const u8{ inside, "" }) |home, want| {
+        const fs = (try BuiltinFs.init(alloc, env.root, .{ .roots = &rw_inside }, env.files, home)).?;
+        defer fs.deinit();
+        try std.testing.expectEqualStrings(want, fs.home);
+    }
 }

@@ -11,6 +11,7 @@ pub const supports_private_dirs = posix.supports_private_dirs;
 pub const openReadNoFollow = posix.openReadNoFollow;
 pub const openDirNoFollow = posix.openDirNoFollow;
 pub const openPathForStat = posix.openPathForStat;
+pub const makeDir = posix.makeDir;
 pub const createExclusive = posix.createExclusive;
 pub const fchmod = posix.fchmod;
 pub const chmod = posix.chmod;
@@ -27,9 +28,17 @@ pub const linkNoReplace = posix.linkNoReplace;
 pub const readDirNames = posix.readDirNames;
 
 pub fn fstat(fd: linux.fd_t) fs.StatError!fs.Stat {
+    return statxAt(fd, "", linux.AT.EMPTY_PATH);
+}
+
+pub fn lstat(path: [*:0]const u8) fs.StatError!fs.Stat {
+    return statxAt(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW);
+}
+
+fn statxAt(dir: linux.fd_t, path: [*:0]const u8, flags: u32) fs.StatError!fs.Stat {
     var st: linux.Statx = std.mem.zeroes(linux.Statx);
     const mask = linux.STATX{ .TYPE = true, .MODE = true, .SIZE = true, .MTIME = true, .INO = true, .UID = true };
-    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st);
+    const rc = linux.statx(dir, path, flags, mask, &st);
     if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
     if (!st.mask.TYPE or !st.mask.MODE) return error.StatFailed;
     const mode: u32 = @intCast(st.mode);

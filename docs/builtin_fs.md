@@ -1,7 +1,7 @@
 # Built-in filesystem functions (`builtinFs`)
 
 An app that only needs to read and save files can skip writing a native library.
-Aerogel offers six bridge functions for that, built into the host. They are
+Aerogel offers seven bridge functions for that, built into the host. They are
 **off by default**, and they work the same standalone and in the shared daemon.
 
 Source: `src-zig/files/builtin_fs.zig` (path checks, functions), with the
@@ -16,7 +16,7 @@ Two keys in `aerogel.cfg.json`. Both are required.
 {
   "appId": "notes",
   "permissions": {
-    "functions": ["fs_roots", "fs_stat", "fs_list", "fs_open", "fs_revoke", "fs_save_as"]
+    "functions": ["fs_roots", "fs_stat", "fs_list", "fs_open", "fs_revoke", "fs_save_as", "fs_mkdir"]
   },
   "builtinFs": {
     "roots": [
@@ -62,12 +62,13 @@ promise whose message is the error name, for example `OutsideRoots`,
 
 | Function | Request | Reply |
 |---|---|---|
-| `fs_roots` | `{}` | `{ roots: [{ path, access }] }` — `path` is canonical, `access` is `read` or `read_write` |
+| `fs_roots` | `{}` | `{ roots: [{ path, access }], home }` — `path` is canonical, `access` is `read` or `read_write`; `home` is the canonical `HOME` if it is inside a root, else `""` |
 | `fs_stat` | `{ path }` | `{ exists: false }` if missing, else `{ exists: true, kind: "file"\|"directory"\|"other", size, mtimeMs, mode, access }` |
-| `fs_list` | `{ path }` (a directory) | `{ entries: [{ name }] }`, sorted by name, no `.` or `..` |
+| `fs_list` | `{ path }` (a directory) | `{ entries: [{ name, kind, size, mtimeMs }] }`, sorted by name, no `.` or `..` |
 | `fs_open` | `{ path }` (a regular file) | `{ token, path, etag, size, mtimeMs, mode, read, write }` |
 | `fs_revoke` | `{ token }` | `{ ok }` — `false` if the token is unknown or already revoked |
 | `fs_save_as` | binary, see below | `{ path, size, mtimeMs, mode }` |
+| `fs_mkdir` | `{ path }` (parent in a writable root) | `{ path }` |
 
 `fs_open` makes a file grant, the same kind as `/_aerogel/file/<token>`. Read the
 bytes with `fetch(window.aerogel.fileUrl(token))`, including `Range` requests. Writes
@@ -141,7 +142,8 @@ await call("fs_revoke", { token: doc.token });
 
 - Hard links are not detected. A file inside a root can also be reachable through a
   hard link from outside it.
-- `fs_list` returns names only. Call `fs_stat` on an entry to learn its kind.
+- `fs_list` follows a symlink only when its target is inside a root. Any other
+  link, and anything that is not a file or directory, has kind `"other"`.
 - There is no delete or rename. Add one if an app needs it.
 - Windows has no built-in filesystem capability. Its roots fail to start, and the
   app runs without the functions.

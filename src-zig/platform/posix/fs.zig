@@ -35,7 +35,8 @@ fn openRaw(path: [*:0]const u8, flags: c.O, mode: c.mode_t) fs.OpenError!c.fd_t 
 }
 
 pub fn openReadNoFollow(path: [*:0]const u8) fs.OpenError!c.fd_t {
-    return openRaw(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    // NONBLOCK: opening a FIFO must not wait for a writer. No effect on regular files.
+    return openRaw(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
 }
 
 pub fn openDirNoFollow(path: [*:0]const u8) fs.OpenError!c.fd_t {
@@ -43,7 +44,7 @@ pub fn openDirNoFollow(path: [*:0]const u8) fs.OpenError!c.fd_t {
 }
 
 pub fn openPathForStat(path: [*:0]const u8) fs.OpenError!c.fd_t {
-    return openRaw(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    return openRaw(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
 }
 
 pub fn createExclusive(path: [*:0]const u8, mode: u32) fs.OpenError!c.fd_t {
@@ -59,6 +60,20 @@ pub fn createExclusive(path: [*:0]const u8, mode: u32) fs.OpenError!c.fd_t {
 pub fn fstat(fd: c.fd_t) fs.StatError!fs.Stat {
     var st: c.Stat = undefined;
     if (c.fstat(fd, &st) != 0) return error.StatFailed;
+    return fromC(st);
+}
+
+pub fn lstat(path: [*:0]const u8) fs.StatError!fs.Stat {
+    var st: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path, &st, c.AT.SYMLINK_NOFOLLOW) != 0) return error.StatFailed;
+    return fromC(st);
+}
+
+pub fn makeDir(path: [*:0]const u8, mode: u32) fs.OpenError!void {
+    if (c.mkdir(path, @intCast(mode)) != 0) return mapOpenErr(std.posix.errno(-1));
+}
+
+fn fromC(st: c.Stat) fs.Stat {
     const mode: u32 = @intCast(st.mode);
     const S_IFMT: u32 = 0o170000;
     const kind: fs.Kind = switch (mode & S_IFMT) {

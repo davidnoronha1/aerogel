@@ -41,6 +41,17 @@ pub fn fstat(fd: H) fs.StatError!fs.Stat {
     _ = fd;
     return error.Unsupported;
 }
+pub fn lstat(path: [*:0]const u8) fs.StatError!fs.Stat {
+    _ = path;
+    return error.Unsupported;
+}
+
+pub fn makeDir(path: [*:0]const u8, mode: u32) fs.OpenError!void {
+    _ = path;
+    _ = mode;
+    return error.Unsupported;
+}
+
 pub fn fchmod(fd: H, mode: u32) error{ ChmodFailed, Unsupported }!void {
     _ = fd;
     _ = mode;
