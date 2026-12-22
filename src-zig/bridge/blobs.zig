@@ -3,7 +3,6 @@
 const std = @import("std");
 const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
-const sync = @import("../util/sync.zig");
 const time_mod = @import("../util/time.zig");
 const platform = @import("../platform/platform.zig");
 const compress_mod = @import("../util/compress.zig");
@@ -19,18 +18,19 @@ const Blob = struct {
 
 pub const BlobStore = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     /// Frees owned blob memory.
     native: ?*NativeCapability,
-    lock: sync.Mutex = .{},
+    lock: std.Io.Mutex = .init,
     map: std.AutoHashMap(u64, Blob),
 
-    pub fn init(allocator: std.mem.Allocator, native: ?*NativeCapability) BlobStore {
-        return .{ .allocator = allocator, .native = native, .map = std.AutoHashMap(u64, Blob).init(allocator) };
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability) BlobStore {
+        return .{ .allocator = allocator, .io = io, .native = native, .map = std.AutoHashMap(u64, Blob).init(allocator) };
     }
 
     pub fn deinit(self: *BlobStore) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var it = self.map.valueIterator();
         while (it.next()) |blob| self.release(blob.*);
         self.map.deinit();
@@ -50,8 +50,8 @@ pub const BlobStore = struct {
 
         const mime_dupe = self.allocator.dupe(u8, mime) catch return 0;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
         self.map.put(id, .{
             .ptr = ptr,
@@ -69,8 +69,8 @@ pub const BlobStore = struct {
 
     pub fn sweepExpired(self: *BlobStore) void {
         const now = time_mod.milliTimestamp();
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var expired = std.array_list.Managed(u64).init(self.allocator);
         defer expired.deinit();
         var it = self.map.iterator();
@@ -88,9 +88,9 @@ pub const BlobStore = struct {
             return;
         };
 
-        self.lock.lock();
+        self.lock.lockUncancelable(self.io);
         const found = self.map.fetchRemove(id);
-        self.lock.unlock();
+        self.lock.unlock(self.io);
 
         const blob = (found orelse {
             try res.sendEmpty(404);

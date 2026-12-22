@@ -23,7 +23,6 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const pfs = platform.fs;
 const mime = @import("../util/mime.zig");
-const sync = @import("../util/sync.zig");
 const log_mod = @import("../util/log.zig");
 
 pub const FilePathPrefix = "/_aerogel/file/";
@@ -389,7 +388,7 @@ pub const RawResponse = struct {
 pub const FileGrants = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    lock: sync.Mutex = .{},
+    lock: std.Io.Mutex = .init,
     grants: std.StringHashMap(GrantEntry),
     temp_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
 
@@ -452,8 +451,8 @@ pub const FileGrants = struct {
         const info_path = try self.allocator.dupe(u8, real_slice);
         errdefer self.allocator.free(info_path);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         try self.grants.put(key_owned, .{
             .path = path_owned,
             .dir_path = dir_owned,
@@ -476,8 +475,8 @@ pub const FileGrants = struct {
     }
 
     pub fn revoke(self: *FileGrants, token: []const u8) bool {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         if (self.grants.fetchRemove(token)) |kv| {
             self.allocator.free(kv.key);
             self.allocator.free(kv.value.path);
@@ -491,8 +490,8 @@ pub const FileGrants = struct {
     /// Scopes are small (one window's launcher files), so the repeated scan is
     /// cheaper than allocating a temporary key list under the registry lock.
     pub fn revokeScope(self: *FileGrants, scope: u64) usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var removed: usize = 0;
         while (true) {
             var found: ?[]const u8 = null;
@@ -516,14 +515,14 @@ pub const FileGrants = struct {
 
     /// Number of live grants (diagnostics/tests).
     pub fn count(self: *FileGrants) usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return self.grants.count();
     }
 
     pub fn revokeAll(self: *FileGrants) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var it = self.grants.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -535,8 +534,8 @@ pub const FileGrants = struct {
 
     fn snapshot(self: *FileGrants, token: []const u8) ?GrantSnapshot {
         if (!isValidToken(token)) return null;
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const entry = self.grants.get(token) orelse return null;
         const p = self.allocator.dupeSentinel(u8, entry.path, 0) catch return null;
         const d = self.allocator.dupeSentinel(u8, entry.dir_path, 0) catch {
@@ -561,8 +560,8 @@ pub const FileGrants = struct {
     }
 
     fn updateIdentity(self: *FileGrants, token: []const u8, new_id: FileIdentity, new_mode: u32) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         if (self.grants.getPtr(token)) |entry| {
             entry.identity = new_id;
             entry.mode = new_mode;

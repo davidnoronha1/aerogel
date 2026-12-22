@@ -10,7 +10,6 @@ const NativeCapability = native_mod.NativeCapability;
 const WebSocket = @import("../net/websocket.zig").WebSocket;
 const ws_frame = @import("../net/ws_frame.zig");
 const log_mod = @import("../util/log.zig");
-const sync = @import("../util/sync.zig");
 const files_mod = @import("../files/grants.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const config_mod = @import("../config.zig");
@@ -61,13 +60,13 @@ pub const BridgeServer = struct {
     blobs: blobs_mod.BlobStore,
 
     /// Standalone pages only; the daemon keeps its own connections.
-    connections_lock: sync.Mutex = .{},
+    connections_lock: std.Io.Mutex = .init,
     connections: std.array_list.Managed(*WebSocket),
 
-    pending_async_lock: sync.Mutex = .{},
+    pending_async_lock: std.Io.Mutex = .init,
     pending_async: std.AutoHashMap(u32, Peer),
 
-    native_lock: sync.Mutex = .{},
+    native_lock: std.Io.Mutex = .init,
 
     install_handler: ?InstallerHook = null,
     uninstall_handler: ?InstallerHook = null,
@@ -83,8 +82,8 @@ pub const BridgeServer = struct {
             .secret = platform.random.hex16(),
             .permissions = permissions orelse .{},
             .queue = .{ .allocator = allocator, .io = io },
-            .outbox = .{ .allocator = allocator },
-            .blobs = blobs_mod.BlobStore.init(allocator, native),
+            .outbox = .{ .allocator = allocator, .io = io },
+            .blobs = blobs_mod.BlobStore.init(allocator, io, native),
             .connections = std.array_list.Managed(*WebSocket).init(allocator),
             .pending_async = std.AutoHashMap(u32, Peer).init(allocator),
         };
@@ -100,13 +99,13 @@ pub const BridgeServer = struct {
         self.closeAllConnections();
         self.queue.deinit();
 
-        self.connections_lock.lock();
+        self.connections_lock.lockUncancelable(self.io);
         self.connections.deinit();
-        self.connections_lock.unlock();
+        self.connections_lock.unlock(self.io);
 
-        self.pending_async_lock.lock();
+        self.pending_async_lock.lockUncancelable(self.io);
         self.pending_async.deinit();
-        self.pending_async_lock.unlock();
+        self.pending_async_lock.unlock(self.io);
 
         self.outbox.deinit();
         self.blobs.deinit();
@@ -189,9 +188,9 @@ pub const BridgeServer = struct {
     }
 
     pub fn deliverAsyncResult(self: *BridgeServer, token: u32, data_ptr: ?*const anyopaque, len: u32) void {
-        self.pending_async_lock.lock();
+        self.pending_async_lock.lockUncancelable(self.io);
         const pending = self.pending_async.fetchRemove(token);
-        self.pending_async_lock.unlock();
+        self.pending_async_lock.unlock(self.io);
         const peer = (pending orelse return).value;
 
         const data = data_ptr orelse return self.sendError(peer, token, "async call returned no data");
@@ -247,8 +246,8 @@ pub const BridgeServer = struct {
         }
 
         if (target.is_async) {
-            self.pending_async_lock.lock();
-            defer self.pending_async_lock.unlock();
+            self.pending_async_lock.lockUncancelable(self.io);
+            defer self.pending_async_lock.unlock(self.io);
             self.pending_async.put(token, peer) catch {
                 self.sendError(peer, token, "Failed to register async call");
                 return false;
@@ -264,9 +263,9 @@ pub const BridgeServer = struct {
             .peer = peer,
         }) catch {
             if (target.is_async) {
-                self.pending_async_lock.lock();
+                self.pending_async_lock.lockUncancelable(self.io);
                 _ = self.pending_async.remove(token);
-                self.pending_async_lock.unlock();
+                self.pending_async_lock.unlock(self.io);
             }
             self.sendError(peer, token, "Failed to dispatch native call");
             return false;
@@ -277,8 +276,8 @@ pub const BridgeServer = struct {
     /// Who receives messages sent by pages. The manifest tells the page, which
     /// then does not send one that nobody would get.
     pub fn listeners(self: *BridgeServer) manifest_mod.Listeners {
-        self.native_lock.lock();
-        defer self.native_lock.unlock();
+        self.native_lock.lockUncancelable(self.io);
+        defer self.native_lock.unlock(self.io);
         return .{
             .native = if (self.native) |nat| nat.listensForMessages() else false,
             .installer = self.install_handler != null or self.uninstall_handler != null,
@@ -299,15 +298,15 @@ pub const BridgeServer = struct {
         } else if (std.mem.eql(u8, topic, "_aerogel/installer/uninstall")) {
             if (self.uninstall_handler) |h| h.callback(h.ctx);
         }
-        self.native_lock.lock();
-        defer self.native_lock.unlock();
+        self.native_lock.lockUncancelable(self.io);
+        defer self.native_lock.unlock(self.io);
         if (self.native) |nat| _ = nat.trySendMessageToNative(topic, payload[2 + topic_len ..]);
     }
 
     /// Forget a closed page: its async calls have nowhere to reply.
     pub fn removePeer(self: *BridgeServer, peer: Peer) void {
-        self.pending_async_lock.lock();
-        defer self.pending_async_lock.unlock();
+        self.pending_async_lock.lockUncancelable(self.io);
+        defer self.pending_async_lock.unlock(self.io);
         var gone: std.ArrayList(u32) = .empty;
         defer gone.deinit(self.allocator);
         var it = self.pending_async.iterator();
@@ -354,14 +353,14 @@ pub const BridgeServer = struct {
     // -----------------------------------------------------------------------
 
     pub fn connectionCount(self: *BridgeServer) usize {
-        self.connections_lock.lock();
-        defer self.connections_lock.unlock();
+        self.connections_lock.lockUncancelable(self.io);
+        defer self.connections_lock.unlock(self.io);
         return self.connections.items.len;
     }
 
     pub fn closeAllConnections(self: *BridgeServer) void {
-        self.connections_lock.lock();
-        defer self.connections_lock.unlock();
+        self.connections_lock.lockUncancelable(self.io);
+        defer self.connections_lock.unlock(self.io);
         for (self.connections.items) |ws| {
             ws.close();
         }
@@ -374,8 +373,8 @@ pub const BridgeServer = struct {
         self.outbox.drainMessages(&messages);
         if (messages.items.len == 0) return;
 
-        self.connections_lock.lock();
-        defer self.connections_lock.unlock();
+        self.connections_lock.lockUncancelable(self.io);
+        defer self.connections_lock.unlock(self.io);
         for (messages.items) |m| {
             defer self.outbox.freeMessage(m);
             const frame = wire.encodeMessage(self.allocator, m.topic, m.data) catch continue;
@@ -408,20 +407,20 @@ pub const BridgeServer = struct {
         defer self.allocator.free(manifest);
         try ws.send(.text, manifest);
 
-        self.connections_lock.lock();
+        self.connections_lock.lockUncancelable(self.io);
         try self.connections.append(ws);
-        self.connections_lock.unlock();
+        self.connections_lock.unlock(self.io);
         self.queue.wake();
 
         defer {
-            self.connections_lock.lock();
+            self.connections_lock.lockUncancelable(self.io);
             for (self.connections.items, 0..) |item, i| {
                 if (item == ws) {
                     _ = self.connections.swapRemove(i);
                     break;
                 }
             }
-            self.connections_lock.unlock();
+            self.connections_lock.unlock(self.io);
             self.queue.wake();
             self.removePeer(.{ .socket = ws });
         }
@@ -569,15 +568,15 @@ test "bridge: callback slots isolate messages across multiple bridges" {
     host_api.slot_send_message_cbs[slot_a]("topic_a", "hello_a", 7);
     host_api.slot_send_message_cbs[slot_b]("topic_b", "hello_b", 7);
 
-    br_a.outbox.messages_lock.lock();
+    br_a.outbox.messages_lock.lockUncancelable(br_a.io);
     const a_len = br_a.outbox.messages.items.len;
     const a_topic = if (a_len > 0) br_a.outbox.messages.items[0].topic else "";
-    br_a.outbox.messages_lock.unlock();
+    br_a.outbox.messages_lock.unlock(br_a.io);
 
-    br_b.outbox.messages_lock.lock();
+    br_b.outbox.messages_lock.lockUncancelable(br_b.io);
     const b_len = br_b.outbox.messages.items.len;
     const b_topic = if (b_len > 0) br_b.outbox.messages.items[0].topic else "";
-    br_b.outbox.messages_lock.unlock();
+    br_b.outbox.messages_lock.unlock(br_b.io);
 
     try std.testing.expectEqual(@as(usize, 1), a_len);
     try std.testing.expectEqualStrings("topic_a", a_topic);

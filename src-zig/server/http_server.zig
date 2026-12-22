@@ -7,7 +7,6 @@ const Socket = socket_mod.Socket;
 const Listener = socket_mod.Listener;
 const log_mod = @import("../util/log.zig");
 const compress_mod = @import("../util/compress.zig");
-const sync = @import("../util/sync.zig");
 const platform = @import("../platform/platform.zig");
 const files_mod = @import("../files/grants.zig");
 
@@ -302,9 +301,9 @@ pub const HTTPServer = struct {
     html_injection: ?[]u8 = null,
     /// Content-Security-Policy applied to every response. Owned.
     csp: ?[]u8 = null,
-    arena_lock: sync.Mutex = .{},
+    arena_lock: std.Io.Mutex = .init,
     cached_arena: ?std.heap.ArenaAllocator = null,
-    gzip_cache_lock: sync.Mutex = .{},
+    gzip_cache_lock: std.Io.Mutex = .init,
     gzip_cache: std.StringHashMap(GzipCacheEntry),
     gzip_cache_bytes: usize = 0,
 
@@ -699,8 +698,8 @@ pub const HTTPServer = struct {
     }
 
     fn acquireRequestArena(self: *HTTPServer) std.heap.ArenaAllocator {
-        self.arena_lock.lock();
-        defer self.arena_lock.unlock();
+        self.arena_lock.lockUncancelable(self.io);
+        defer self.arena_lock.unlock(self.io);
         if (self.cached_arena) |arena| {
             self.cached_arena = null;
             return arena;
@@ -711,18 +710,18 @@ pub const HTTPServer = struct {
     fn releaseRequestArena(self: *HTTPServer, arena: *std.heap.ArenaAllocator) void {
         if (arena.queryCapacity() == 0) return;
         _ = arena.reset(.{ .retain_with_limit = arena_retain_limit });
-        self.arena_lock.lock();
+        self.arena_lock.lockUncancelable(self.io);
         const stored = if (self.cached_arena == null) blk: {
             self.cached_arena = arena.*;
             break :blk true;
         } else false;
-        self.arena_lock.unlock();
+        self.arena_lock.unlock(self.io);
         if (!stored) arena.deinit();
     }
 
     fn clearGzipCache(self: *HTTPServer) void {
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         var it = self.gzip_cache.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -733,8 +732,8 @@ pub const HTTPServer = struct {
     }
 
     fn lookupGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64) ?[]u8 {
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         const entry = self.gzip_cache.get(abs_path) orelse return null;
         if (entry.mtime_ns != mtime_ns or entry.orig_size != orig_size) return null;
         return self.allocator.dupe(u8, entry.gz) catch null;
@@ -742,8 +741,8 @@ pub const HTTPServer = struct {
 
     fn storeGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64, gz: []const u8) void {
         if (gz.len > gzip_cache_max_entry_bytes or gz.len > gzip_cache_max_bytes) return;
-        self.gzip_cache_lock.lock();
-        defer self.gzip_cache_lock.unlock();
+        self.gzip_cache_lock.lockUncancelable(self.io);
+        defer self.gzip_cache_lock.unlock(self.io);
         if (self.gzip_cache.fetchRemove(abs_path)) |old| {
             self.gzip_cache_bytes -= old.value.gz.len;
             self.allocator.free(old.key);

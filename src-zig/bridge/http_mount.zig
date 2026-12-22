@@ -22,7 +22,6 @@ const js_api = @import("../browser/js_api.zig");
 const compress_mod = @import("../util/compress.zig");
 const files_mod = @import("../files/grants.zig");
 const log_mod = @import("../util/log.zig");
-const sync = @import("../util/sync.zig");
 
 const shim_paths = [_][]const u8{ "/_aerogel/aerogel.js", "/_aerogel/shim.js" };
 
@@ -36,7 +35,7 @@ pub const BridgeMount = struct {
     ws_upgrade_cb: ?WsUpgradeCallback = null,
 
     /// Guards the shim cache below. Requests build it lazily on first use.
-    lock: sync.Mutex = .{},
+    lock: std.Io.Mutex = .init,
     shim_js: ?[]u8 = null,
     shim_js_gz: ?[]u8 = null,
     /// The origin/port the cached shim was built for. The cache is rebuilt if
@@ -51,8 +50,8 @@ pub const BridgeMount = struct {
     /// origin. The returned slices stay valid until the origin changes, which
     /// cannot happen once the server is running.
     fn shim(self: *BridgeMount) !Shim {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.lockUncancelable(self.server.io);
+        defer self.lock.unlock(self.server.io);
 
         const server = self.server;
         if (self.shim_js) |js| {
