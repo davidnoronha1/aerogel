@@ -48,20 +48,43 @@ pub fn abiVersion() i32 {
     return @intCast(@as(isize, @bitCast(res)));
 }
 
-fn addPathRule(ruleset_fd: i32, path: []const u8, access: u64) void {
+/// Rights that only make sense on a directory. Landlock rejects a rule that
+/// grants any of them on a regular file (EINVAL), so they are masked off then.
+const dir_only_access: u64 = LANDLOCK_ACCESS_FS_READ_DIR |
+    LANDLOCK_ACCESS_FS_REMOVE_DIR |
+    LANDLOCK_ACCESS_FS_REMOVE_FILE |
+    LANDLOCK_ACCESS_FS_MAKE_DIR |
+    LANDLOCK_ACCESS_FS_MAKE_REG;
+
+/// Grants `access` under `path` (a directory or a single regular file). A path that
+/// does not exist is skipped. A rule the kernel refuses is an error: the sandbox must
+/// not come up with a narrower or wider grant than the policy asked for.
+fn addPathRule(ruleset_fd: i32, path: []const u8, access: u64) !void {
     var null_term_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (path.len >= std.fs.max_path_bytes) return;
     @memcpy(null_term_buf[0..path.len], path);
     null_term_buf[path.len] = 0;
     const c_path: [*:0]const u8 = @ptrCast(&null_term_buf[0]);
-    const dir_fd = linux.open(c_path, .{ .ACCMODE = .RDONLY }, 0);
-    if (@as(isize, @bitCast(dir_fd)) < 0) return;
-    defer _ = linux.close(@intCast(dir_fd));
+
+    // O_PATH opens a file or a directory without needing read permission on it.
+    // O_DIRECTORY first tells us which one it is.
+    const dir_probe = linux.open(c_path, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    const is_dir = @as(isize, @bitCast(dir_probe)) >= 0;
+    const fd_res = if (is_dir) dir_probe else linux.open(c_path, .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (@as(isize, @bitCast(fd_res)) < 0) return;
+    const parent_fd: i32 = @intCast(fd_res);
+    defer _ = linux.close(parent_fd);
+
+    const rights = if (is_dir) access else access & ~dir_only_access;
     const path_attr = LandlockPathBeneathAttr{
-        .allowed_access = access,
-        .parent_fd = @intCast(dir_fd),
+        .allowed_access = rights,
+        .parent_fd = parent_fd,
     };
-    _ = linux.syscall4(.landlock_add_rule, @as(usize, @bitCast(@as(isize, ruleset_fd))), @backingInt(LandlockRuleType.path_beneath), @intFromPtr(&path_attr), 0);
+    const res = linux.syscall4(.landlock_add_rule, @as(usize, @bitCast(@as(isize, ruleset_fd))), @backingInt(LandlockRuleType.path_beneath), @intFromPtr(&path_attr), 0);
+    if (@as(isize, @bitCast(res)) < 0) {
+        log_mod.logger.err("landlock_add_rule failed for '{s}' with errno: {d}", .{ path, @as(isize, @bitCast(res)) });
+        return error.SandboxRuleFailed;
+    }
 }
 
 pub fn apply(policy: sandbox.Policy) !sandbox.Outcome {
@@ -110,7 +133,7 @@ pub fn apply(policy: sandbox.Policy) !sandbox.Outcome {
 
     // 3. Read-allowed paths
     const read_access: u64 = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    for (policy.read_paths) |rp| addPathRule(ruleset_fd, rp, read_access);
+    for (policy.read_paths) |rp| try addPathRule(ruleset_fd, rp, read_access);
 
     // 4. Write-allowed paths
     const write_access: u64 = read_access |
@@ -120,7 +143,7 @@ pub fn apply(policy: sandbox.Policy) !sandbox.Outcome {
         LANDLOCK_ACCESS_FS_REMOVE_FILE |
         LANDLOCK_ACCESS_FS_REMOVE_DIR |
         LANDLOCK_ACCESS_FS_TRUNCATE;
-    for (policy.write_paths) |wp| addPathRule(ruleset_fd, wp, write_access);
+    for (policy.write_paths) |wp| try addPathRule(ruleset_fd, wp, write_access);
 
     // 5. Apply restriction to calling thread
     const rest_res = linux.syscall2(.landlock_restrict_self, @as(usize, @bitCast(@as(isize, ruleset_fd))), 0);
@@ -146,6 +169,44 @@ test "landlock sandbox: detects ABI and blocks disallowed access" {
         } else {
             linux.exit_group(2);
         }
+    } else {
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+        try std.testing.expectEqual(@as(i32, 0), status);
+    }
+}
+
+test "landlock sandbox: a single granted file is allowed and its sibling is not" {
+    if (abiVersion() <= 0) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    const granted = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/granted.txt", .{dir}, 0);
+    defer std.testing.allocator.free(granted);
+    const sibling = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/sibling.txt", .{dir}, 0);
+    defer std.testing.allocator.free(sibling);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "granted.txt", .data = "g" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sibling.txt", .data = "s" });
+
+    // The child applies the sandbox and reports through its exit status:
+    // 0 = granted file opens for writing and sibling is refused with EACCES.
+    const pid = linux.fork();
+    if (pid == 0) {
+        const outcome = apply(.{
+            .read_paths = &.{granted},
+            .write_paths = &.{granted},
+        }) catch linux.exit_group(1);
+        if (outcome != .applied) linux.exit_group(3);
+
+        const fd = linux.open(granted, .{ .ACCMODE = .WRONLY }, 0);
+        if (@as(isize, @bitCast(fd)) < 0) linux.exit_group(4);
+        _ = linux.close(@intCast(fd));
+
+        const other = linux.open(sibling, .{}, 0);
+        if (@as(isize, @bitCast(other)) == -13) linux.exit_group(0);
+        linux.exit_group(2);
     } else {
         var status: i32 = 0;
         _ = linux.waitpid(@intCast(pid), &status, 0);
