@@ -279,6 +279,59 @@ pub const NativeCallRequest = struct {
     conn_id: u64 = 0,
 };
 
+/// Decides when standalone mode should exit. The browser process we spawned
+/// exiting is not enough: standalone apps share one profile, so a second app's
+/// Chromium hands its window to the first app's process and exits at once,
+/// while the window (served by us) stays open. So also wait until no page is
+/// connected to the bridge.
+pub const ExitWatch = struct {
+    /// After the last page disconnected (covers a reload).
+    pub const reconnect_grace_ms: i64 = 2_000;
+    /// After the browser exit if no page has connected yet (a handed-off
+    /// window that is still loading).
+    pub const first_connect_grace_ms: i64 = 10_000;
+
+    connected_once: bool = false,
+    idle_since_ms: ?i64 = null,
+
+    pub fn shouldExit(self: *ExitWatch, now_ms: i64, browser_exited: bool, clients: usize) bool {
+        if (clients > 0) {
+            self.connected_once = true;
+            self.idle_since_ms = null;
+            return false;
+        }
+        if (!browser_exited) return false;
+        const since = self.idle_since_ms orelse {
+            self.idle_since_ms = now_ms;
+            return false;
+        };
+        return now_ms - since >= if (self.connected_once) reconnect_grace_ms else first_connect_grace_ms;
+    }
+};
+
+test "bridge: a browser exit ends standalone mode only once no page is connected" {
+    // Handed-off window: our child is gone, but the page connects and stays.
+    var handed_off: ExitWatch = .{};
+    try std.testing.expect(!handed_off.shouldExit(0, true, 0));
+    try std.testing.expect(!handed_off.shouldExit(1_000, true, 1));
+    try std.testing.expect(!handed_off.shouldExit(3_600_000, true, 1));
+    // Its window closes.
+    try std.testing.expect(!handed_off.shouldExit(3_601_000, true, 0));
+    try std.testing.expect(!handed_off.shouldExit(3_602_000, true, 0));
+    try std.testing.expect(handed_off.shouldExit(3_603_000, true, 0));
+
+    // A browser that is running keeps us alive without any page.
+    var running: ExitWatch = .{};
+    try std.testing.expect(!running.shouldExit(0, false, 0));
+    try std.testing.expect(!running.shouldExit(1_000_000, false, 0));
+
+    // Never connected: longer grace.
+    var never: ExitWatch = .{};
+    try std.testing.expect(!never.shouldExit(0, true, 0));
+    try std.testing.expect(!never.shouldExit(9_000, true, 0));
+    try std.testing.expect(never.shouldExit(10_000, true, 0));
+}
+
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -288,6 +341,7 @@ pub const BridgeServer = struct {
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
     browser_pid: ?platform.process.Pid = null,
+    exit_watch: ExitWatch = .{},
     /// Per-instance callback slot (isolates native callbacks across daemon apps).
     callback_slot: ?usize = null,
     /// Set by `stopWorker()` (used in daemon mode) to exit `waitForNativeCall()`.
@@ -614,6 +668,13 @@ pub const BridgeServer = struct {
         return self.connections.items.len;
     }
 
+    fn browserGone(self: *BridgeServer) bool {
+        const pid = self.browser_pid orelse return false;
+        const exited = platform.process.hasExited(pid);
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        return self.exit_watch.shouldExit(now, exited, self.connectionCount());
+    }
+
     pub fn waitForNativeCall(self: *BridgeServer) ?NativeCallRequest {
         self.native_work_lock.lock(self.io) catch return null;
         while (self.native_work_queue.items.len == 0) {
@@ -635,18 +696,10 @@ pub const BridgeServer = struct {
                     return null;
                 }
                 if (self.managed_lifecycle) continue;
-                // Timeout — check if browser has exited
-                if (self.browser_pid) |pid| {
-                    const exited = platform.process.hasExited(pid);
-                    log_mod.logger.info("browser pid {d}: exited={}", .{ pid, exited });
-                    if (exited) {
-                        // Browser exited (or is not our child any more).
-                        log_mod.logger.info("Browser process exited, shutting down", .{});
-                        self.native_work_lock.unlock(self.io);
-                        return null;
-                    }
-                } else {
-                    log_mod.logger.info("No browser_pid set, cannot detect browser exit", .{});
+                if (self.browserGone()) {
+                    log_mod.logger.info("Browser process exited and no window is connected, shutting down", .{});
+                    self.native_work_lock.unlock(self.io);
+                    return null;
                 }
                 continue;
             };
