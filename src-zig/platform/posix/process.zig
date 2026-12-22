@@ -34,7 +34,7 @@ pub fn isAlive(pid: Pid) bool {
     const reaped = c.waitpid(pid, &status, WNOHANG);
     if (reaped == pid) return false;
     if (reaped == 0) return true;
-    if (c.kill(pid, @enumFromInt(0)) == 0) return true;
+    if (c.kill(pid, @fromBackingInt(@intCast(0))) == 0) return true;
     return c.errno(-1) == .PERM;
 }
 
@@ -52,7 +52,18 @@ pub fn forceKill(pid: Pid) void {
     _ = c.kill(pid, .KILL);
 }
 
+/// Chromium shows a "Google API keys are missing" bar in every window of a build without keys
+/// (most distribution packages). Placeholder values hide it; ones the user set are kept.
+fn hideMissingApiKeysBar() void {
+    for ([_][*:0]const u8{ "GOOGLE_API_KEY", "GOOGLE_DEFAULT_CLIENT_ID", "GOOGLE_DEFAULT_CLIENT_SECRET" }) |name| {
+        _ = setenv(name, "no", 0);
+    }
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
 pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const u8) !process.SpawnedBrowser {
+    hideMissingApiKeysBar();
     var pipe_in: [2]c_int = undefined;
     if (c.pipe(&pipe_in) != 0) return error.PipeFailed;
     var pipe_out: [2]c_int = undefined;
@@ -109,6 +120,7 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
 }
 
 pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
+    hideMissingApiKeysBar();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
