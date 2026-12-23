@@ -195,14 +195,12 @@ framing (including `HEAD` and keep-alive handling), and WebSocket upgrades.
 
 ```zig
 try res.send(200, "text/plain; charset=utf-8", "ok");
-try res.sendWithHeaders(200, "text/plain", "ok", "X-Custom: 1\r\n");
 try res.sendEmpty(204);
 try res.text("ok");
 try res.html("<h1>Hello</h1>");
 try res.json(Health{ .ok = true });
 try res.jsonStatus(201, Health{ .ok = true });
 try res.notFound("missing");
-try res.redirect("/login");
 ```
 
 `App` owns a `FileGrants` registry (`app.files`) serving `/_aerogel/file/<token>` with byte-range `GET`/`HEAD` and atomic/incremental `PUT`. See [docs/files.md](files.md).

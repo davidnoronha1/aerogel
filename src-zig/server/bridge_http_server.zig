@@ -200,38 +200,6 @@ pub const Response = struct {
         try self.sendWithHeaderSlice(status, body, &hdrs);
     }
 
-    pub fn sendWithHeaders(self: *Response, status: u16, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
-        if (extra_headers.len == 0) {
-            return self.send(status, content_type, body);
-        }
-        var stack_headers: [16]std.http.Header = undefined;
-        stack_headers[0] = .{ .name = "Content-Type", .value = content_type };
-        var stack_len: usize = 1;
-        var heap_headers: std.ArrayList(std.http.Header) = .empty;
-
-        var lines = std.mem.splitSequence(u8, extra_headers, "\r\n");
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
-            const name = std.mem.trim(u8, line[0..colon], " \t");
-            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (name.len == 0) return error.InvalidHeader;
-            const hdr = std.http.Header{ .name = name, .value = value };
-            if (heap_headers.items.len > 0) {
-                try heap_headers.append(self.arena, hdr);
-            } else if (stack_len < stack_headers.len) {
-                stack_headers[stack_len] = hdr;
-                stack_len += 1;
-            } else {
-                try heap_headers.ensureTotalCapacity(self.arena, stack_len + 4);
-                heap_headers.appendSliceAssumeCapacity(stack_headers[0..stack_len]);
-                heap_headers.appendAssumeCapacity(hdr);
-            }
-        }
-        const final_headers = if (heap_headers.items.len > 0) heap_headers.items else stack_headers[0..stack_len];
-        try self.sendWithHeaderSlice(status, body, final_headers);
-    }
-
     pub fn sendEmpty(self: *Response, status: u16) !void {
         try self.sendWithHeaderSlice(status, "", &.{});
     }
@@ -258,11 +226,6 @@ pub const Response = struct {
 
     pub fn notFound(self: *Response, body: []const u8) !void {
         try self.send(404, "text/plain; charset=utf-8", body);
-    }
-
-    pub fn redirect(self: *Response, location: []const u8) !void {
-        const hdrs = [_]std.http.Header{.{ .name = "Location", .value = location }};
-        try self.sendWithHeaderSlice(302, "", &hdrs);
     }
 };
 

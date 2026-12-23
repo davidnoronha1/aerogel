@@ -81,19 +81,6 @@ pub export fn __aerogel_set_host(api: ?*const AerogelHostApi) callconv(.c) void 
 var _debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }){};
 const _gpa_allocator = _debug_allocator.allocator();
 
-/// Single provided allocator for aerogel — use this for all heap allocations
-/// instead of `std.c.malloc`. Native lib controls both alloc and free.
-///
-/// Do not pass its buffers to `AG_BLOB_OWNED`: the host frees those with
-/// `__aerogel_free_ptr`, which expects the length header that only `blobBuf`
-/// and `Arena` write. Use `blobBuf` (or an `Arena` + `takeBuf`) for blob payloads.
-pub const aerogel_allocator: std.mem.Allocator = _gpa_allocator;
-
-/// Backwards-compat alias for single allocator.
-pub fn getAllocator() std.mem.Allocator {
-    return _gpa_allocator;
-}
-
 fn gpaAlloc(cap: u32) ?[*]u8 {
     const total = @as(usize, cap) + @sizeOf(usize);
     const slice = _gpa_allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(@alignOf(usize)), total) catch return null;
@@ -124,7 +111,7 @@ fn gpaRealloc(old_ptr: [*]u8, new_cap: u32) ?[*]u8 {
 
 /// A buffer for an `AG_BLOB_OWNED` payload. The host frees it with `__aerogel_free_ptr`
 /// once served, so it must carry the header `gpaAlloc` writes. Memory from
-/// `aerogel_allocator` has no such header.
+/// the general allocator has no such header.
 pub fn blobBuf(len: u32) ?[]u8 {
     const p = gpaAlloc(len) orelse return null;
     return p[0..len];
@@ -154,10 +141,6 @@ pub const String = extern struct {
         // Caller guarantees raw was validated.
         return raw[self.off .. self.off + self.len];
     }
-
-    pub fn isEmpty(self: @This()) bool {
-        return self.len == 0 or self.off == 0;
-    }
 };
 
 pub const Bytes = extern struct {
@@ -185,12 +168,6 @@ pub fn Array(comptime T: type) type {
         pub fn slice(self: @This(), raw: []const u8) []const T {
             if (self.count == 0 or self.off == 0) return &[_]T{};
             const ptr: [*]const T = @ptrCast(@alignCast(raw.ptr + self.off));
-            return ptr[0..self.count];
-        }
-
-        pub fn sliceMut(self: @This(), raw: []u8) []T {
-            if (self.count == 0 or self.off == 0) return &[_]T{};
-            const ptr: [*]T = @ptrCast(@alignCast(raw.ptr + self.off));
             return ptr[0..self.count];
         }
 
@@ -374,11 +351,6 @@ pub const Arena = struct {
         return .{ .off = off, .len = @intCast(s.len) };
     }
 
-    // C-string convenience
-    pub fn stringZ(self: *Arena, cstr: [*:0]const u8) !String {
-        return self.string(std.mem.span(cstr));
-    }
-
     pub fn bytes(self: *Arena, b: []const u8) !Bytes {
         if (b.len == 0) return .{};
         const off = self.alloc(@intCast(b.len), 1);
@@ -403,31 +375,6 @@ pub const Arena = struct {
         return off;
     }
 
-    pub fn copyArray(self: *Arena, comptime T: type, items: []const T) !Array(T) {
-        var out: Array(T) = .{};
-        if (items.len == 0) return out;
-        const off = self.allocArray(T, items.len, &out);
-        if (self.failed) return error.OutOfMemory;
-        const dst: [*]T = @ptrCast(@alignCast(self.buf.? + off));
-        @memcpy(dst[0..items.len], items);
-        return out;
-    }
-
-    // --- Regular Zig slice helpers via the arena's Allocator ---
-    // These allocate inside the flat buffer and return normal slices.
-    // For wire types use `string`/`bytes`/`copyArray` which return offset/len structs.
-    pub fn allocSlice(self: *Arena, comptime T: type, n: usize) ![]T {
-        return try self.allocator().alloc(T, n);
-    }
-
-    pub fn dupeSlice(self: *Arena, comptime T: type, items: []const T) ![]T {
-        return try self.allocator().dupe(T, items);
-    }
-
-    pub fn dupeStringSlice(self: *Arena, s: []const u8) ![]u8 {
-        return try self.allocator().dupe(u8, s);
-    }
-
     // Blob helper — mirrors C's ag_blob
     pub fn blob(self: *Arena, data: ?*anyopaque, len: u32, mime: [*:0]const u8, owned: c_int) Blob {
         _ = self;
@@ -439,38 +386,9 @@ pub const Arena = struct {
     }
 };
 
-// Standalone helpers matching C's ag_blob / ag_send (optional)
-pub fn ag_blob(data: ?*anyopaque, len: u32, mime: [*:0]const u8, owned: c_int) Blob {
-    if (_host) |h| if (h.publish_blob) |pb| if (data != null and len != 0) {
-        return .{ .id = pb(h.ctx, data, len, mime, owned) };
-    };
-    return .{ .id = 0 };
-}
-
-pub fn ag_send(topic: [*:0]const u8, data: ?*const anyopaque, len: u32) void {
-    if (_host) |h| if (h.send_message) |sm| sm(h.ctx, topic, data, len);
-}
-
-// explicit host-owned blob flags
+// `owned` values for `Arena.blob`.
 pub const AG_BLOB_BORROWED: c_int = 0;
 pub const AG_BLOB_OWNED: c_int = 1;
-
-// File capability flags and helpers (`/_aerogel/file/<token>`).
-pub const AG_FILE_READ: c_int = 1;
-pub const AG_FILE_WRITE: c_int = 2;
-pub const AG_FILE_TOKEN_LEN: usize = 32;
-
-pub fn ag_file_grant(path: [*:0]const u8, flags: c_int, out_token: *[AG_FILE_TOKEN_LEN]u8) bool {
-    const h = _host orelse return false;
-    const gf = h.grant_file orelse return false;
-    return gf(h.ctx, path, flags, out_token, AG_FILE_TOKEN_LEN) == 0;
-}
-
-pub fn ag_file_revoke(token: [*:0]const u8) bool {
-    const h = _host orelse return false;
-    const rf = h.revoke_file orelse return false;
-    return rf(h.ctx, token) == 0;
-}
 
 // ---------------------------------------------------------------------------
 // Validation — mirrors C's ag_validate_at
@@ -606,8 +524,6 @@ fn fieldsOf(comptime T: type) []const FieldInfo {
     };
     return &Holder.storage;
 }
-
-
 
 // Generate a single AgField at comptime — msg pointer resolved later via descriptorFor
 // We can't resolve msg pointers before all descriptors exist, so we generate placeholders
@@ -797,29 +713,9 @@ pub fn descriptor(comptime T: type) *const AgMsg {
 // Then at runtime, on first call to __aerogel_export_messages, it builds AgMsg
 // objects on heap with C strings for names/field names, and stores in a global.
 
-pub fn messageDescriptor(comptime T: type) *const AgMsg {
-    return descriptor(T);
-}
-
 // ---------------------------------------------------------------------------
-// Export helpers — fnDef and exportLibrary
+// Export helpers — exportLibrary
 // ---------------------------------------------------------------------------
-
-pub const FnDef = struct {
-    name: []const u8,
-    inputType: type,
-    outputType: type,
-    func: *const anyopaque,
-    // signature tag for glue generation — we store a function pointer to a
-    // thunk that knows the exact types; but we need to capture typed func.
-    // Instead we store a comptime-known wrapper generator.
-};
-
-// An explicit name for a function, for `exportLibrary`'s tuple form. The named
-// form (`.functions = .{ .hello = hello }`) needs no such helper.
-pub fn fnDef(comptime name: []const u8, comptime func: anytype) FnDefSpec(name, func) {
-    return .{};
-}
 
 fn FnDefSpec(comptime name: []const u8, comptime func: anytype) type {
     const FT = @TypeOf(func);
@@ -847,7 +743,6 @@ fn FnDefSpec(comptime name: []const u8, comptime func: anytype) type {
         pub const has_raw = n_params >= 3;
     };
 }
-
 
 /// Fail the build with a readable message unless `FT` is a function the glue
 /// can call.
@@ -878,9 +773,6 @@ fn checkExport(comptime name: []const u8, comptime FT: type) void {
     if (Out != void and @typeInfo(Out) != .@"struct")
         @compileError(prefix ++ "output must be a struct or void, got " ++ @typeName(Out) ++ shapes);
 }
-
-// For onMessage
-pub const OnMessageFn = *const fn (topic: [:0]const u8, data: []const u8) void;
 
 // ---------------------------------------------------------------------------
 // exportLibrary — generates all required C ABI exports for an aerogel native
@@ -1031,21 +923,16 @@ pub fn exportLibrary(comptime opts: anytype) type {
     const has_on_message = @hasField(@TypeOf(opts), "on_message");
 
     const FuncsInfo = @TypeOf(funcs_tuple);
-    if (@typeInfo(FuncsInfo) != .@"struct")
+    if (@typeInfo(FuncsInfo) != .@"struct" or (@typeInfo(FuncsInfo).@"struct".is_tuple and @typeInfo(FuncsInfo).@"struct".field_names.len != 0))
         @compileError("exportLibrary: .functions must be .{ .name = function, ... }, got " ++ @typeName(FuncsInfo));
     const funcs = @typeInfo(FuncsInfo).@"struct";
     const N = funcs.field_names.len;
 
     return struct {
-        /// The spec of the function at `idx`, from either form of `.functions`.
+        /// The spec of the function at `idx`.
         fn Spec(comptime idx: usize) type {
             const field = funcs.field_names[idx];
-            const value = @field(funcs_tuple, field);
-            if (!funcs.is_tuple) return FnDefSpec(field, value);
-            const Def = @TypeOf(value);
-            if (@typeInfo(Def) != .@"struct" or !@hasDecl(Def, "func_ptr"))
-                @compileError("exportLibrary: functions need a name: write .functions = .{ .name = function }");
-            return Def;
+            return FnDefSpec(field, @field(funcs_tuple, field));
         }
 
         // ---------------------------------------------------------------
@@ -1219,7 +1106,6 @@ pub fn exportLibrary(comptime opts: anytype) type {
         }
     };
 }
-
 
 const TestOut = extern struct { value: i32 };
 

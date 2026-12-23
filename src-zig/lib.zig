@@ -32,15 +32,9 @@
 
 const app_mod = @import("app.zig");
 const config_mod = @import("config.zig");
-const bridge_mod = @import("bridge/bridge.zig");
 const server_mod = @import("server/bridge_http_server.zig");
-const package_mod = @import("packager/package.zig");
-const installer_mod = @import("installer.zig");
 const sandbox_mod = @import("security/sandbox.zig");
-const files_mod = @import("files/grants.zig");
-const daemon_mod = @import("daemon/daemon.zig");
 const client_mod = @import("daemon/client.zig");
-const daemon_protocol_mod = @import("daemon/protocol.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
@@ -65,30 +59,11 @@ pub const Next = server_mod.Next;
 pub const AssetSource = server_mod.AssetSource;
 pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
 
-/// Bridge and package access for advanced consumers/custom hooks.
-pub const BridgeServer = bridge_mod.BridgeServer;
-pub const Bridge = BridgeServer;
-pub const PackageReader = package_mod.PackageReader;
-
 /// Built-in `fs_*` bridge functions; set `Config.builtinFs` to turn them on.
 pub const builtin_fs = @import("files/builtin_fs.zig");
 
-/// File capability grants (`/_aerogel/file/<token>`).
-pub const FileGrants = files_mod.FileGrants;
-pub const GrantFlags = files_mod.GrantFlags;
-pub const GrantInfo = files_mod.GrantInfo;
-pub const FileToken = files_mod.Token;
-pub const FileIdentity = files_mod.FileIdentity;
-pub const AG_FILE_READ = files_mod.AG_FILE_READ;
-pub const AG_FILE_WRITE = files_mod.AG_FILE_WRITE;
-
-/// Installer helpers used by the default install/uninstall hooks.
-pub const installer = installer_mod;
-
-/// Shared daemon host and thin client API for launchers.
-pub const daemon = daemon_mod;
+/// Thin client of the shared daemon, for launchers.
 pub const client = client_mod;
-pub const daemon_protocol = daemon_protocol_mod;
 
-/// Path, asset-directory and port helpers for launchers.
+/// Port helper for launchers.
 pub const utils = @import("utils.zig");
