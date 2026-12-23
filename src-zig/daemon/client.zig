@@ -545,18 +545,18 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         return runStandaloneFallback(init, options);
     }
 
-    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map);
+    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map, .wrapper);
     const wrapper_explicit = options.browser_wrapper != null;
     const requested_wrapper = if (raw_wrapper != null)
-        try wrapper_mod.parseAndResolve(allocator, io, init.environ_map, options.browser_wrapper)
+        try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_wrapper, .wrapper)
     else
         null;
     defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
 
-    const raw_args = wrapper_mod.selectRawArgs(options.browser_args, init.environ_map);
+    const raw_args = wrapper_mod.selectRaw(options.browser_args, init.environ_map, .args);
     const args_explicit = options.browser_args != null;
     if (raw_args != null) {
-        const parsed_args = try wrapper_mod.parseArgsFromEnv(allocator, init.environ_map, options.browser_args);
+        const parsed_args = try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_args, .args);
         if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
     }
 
@@ -746,18 +746,18 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
     const io = init.io;
     time_mod.setIo(io);
 
-    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map);
+    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map, .wrapper);
     const wrapper_explicit = options.browser_wrapper != null;
     const requested_wrapper = if (raw_wrapper != null)
-        try wrapper_mod.parseAndResolve(allocator, io, init.environ_map, options.browser_wrapper)
+        try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_wrapper, .wrapper)
     else
         null;
     defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
 
-    const raw_args = wrapper_mod.selectRawArgs(options.browser_args, init.environ_map);
+    const raw_args = wrapper_mod.selectRaw(options.browser_args, init.environ_map, .args);
     const args_explicit = options.browser_args != null;
     if (raw_args != null) {
-        const parsed_args = try wrapper_mod.parseArgsFromEnv(allocator, init.environ_map, options.browser_args);
+        const parsed_args = try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_args, .args);
         if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
     }
 

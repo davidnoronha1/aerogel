@@ -23,6 +23,20 @@ const log_mod = @import("../util/log.zig");
 pub const ENV_VAR = "AEROGEL_BROWSER_WRAPPER";
 pub const ARGS_ENV_VAR = "AEROGEL_BROWSER_ARGS";
 
+/// Selects between a browser wrapper command (non-empty executable resolved on
+/// PATH) and extra browser arguments (arbitrary argv tokens, no lookup).
+pub const Kind = enum {
+    wrapper,
+    args,
+
+    pub fn envVar(self: Kind) []const u8 {
+        return switch (self) {
+            .wrapper => ENV_VAR,
+            .args => ARGS_ENV_VAR,
+        };
+    }
+};
+
 pub const ParseError = error{
     UnclosedQuote,
     TrailingBackslash,
@@ -36,48 +50,17 @@ pub const ResolveError = error{
     OutOfMemory,
 };
 
-/// Select the raw wrapper specification: explicit flag always wins over env
-/// (including an explicit empty string `""` to disable an env-configured wrapper).
-pub fn selectRaw(flag: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
-    if (flag) |f| return f;
-    return environ.get(ENV_VAR);
+/// Select the raw value for `kind`: explicit flag always wins over env
+/// (including an explicit empty string `""` to disable an env-configured value).
+pub fn selectRaw(flag: ?[]const u8, environ: *const std.process.Environ.Map, kind: Kind) ?[]const u8 {
+    return flag orelse environ.get(kind.envVar());
 }
 
-/// Select raw extra browser args: explicit flag always wins over
-/// `AEROGEL_BROWSER_ARGS` (including an explicit empty string `""`).
-pub fn selectRawArgs(flag: ?[]const u8, environ: *const std.process.Environ.Map) ?[]const u8 {
-    if (flag) |f| return f;
-    return environ.get(ARGS_ENV_VAR);
-}
-
-/// Split a wrapper command string into argv tokens without invoking a shell.
-/// Returns `null` when `raw` is empty or whitespace-only. Caller owns the
-/// returned slice and every token string (free with `freeArgv`).
-pub fn parse(allocator: std.mem.Allocator, raw: []const u8) ParseError!?[][]const u8 {
-    return parseInner(allocator, raw, true);
-}
-
-/// Split extra browser arguments using the same argv syntax as wrappers,
-/// without requiring `argv[0]` to be non-empty.
-pub fn parseArgs(allocator: std.mem.Allocator, raw: []const u8) ParseError!?[][]const u8 {
-    return parseInner(allocator, raw, false);
-}
-
-/// Select (`flag` wins over `AEROGEL_BROWSER_ARGS`) and parse extra browser
-/// arguments without resolving executables. Returns `null` when unset/empty.
-pub fn parseArgsFromEnv(
-    allocator: std.mem.Allocator,
-    environ: *const std.process.Environ.Map,
-    flag: ?[]const u8,
-) ParseError!?[][]const u8 {
-    const raw = selectRawArgs(flag, environ) orelse return null;
-    return parseArgs(allocator, raw) catch |err| {
-        log_mod.logger.err("Invalid browser args '{s}': {s}", .{ raw, @errorName(err) });
-        return err;
-    };
-}
-
-fn parseInner(allocator: std.mem.Allocator, raw: []const u8, require_first_non_empty: bool) ParseError!?[][]const u8 {
+/// Split a wrapper command or extra browser args string into argv tokens
+/// without invoking a shell. Returns `null` when `raw` is empty or
+/// whitespace-only. Caller owns the returned slice and every token string
+/// (free with `freeArgv`).
+pub fn parse(allocator: std.mem.Allocator, raw: []const u8, kind: Kind) ParseError!?[][]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
 
@@ -103,16 +86,9 @@ fn parseInner(allocator: std.mem.Allocator, raw: []const u8, require_first_non_e
                 break;
             } else if (c == '\'') {
                 i += 1;
-                var closed = false;
-                while (i < trimmed.len) : (i += 1) {
-                    if (trimmed[i] == '\'') {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    try token.append(allocator, trimmed[i]);
-                }
-                if (!closed) return error.UnclosedQuote;
+                const end = std.mem.indexOfScalarPos(u8, trimmed, i, '\'') orelse return error.UnclosedQuote;
+                try token.appendSlice(allocator, trimmed[i..end]);
+                i = end + 1;
             } else if (c == '"') {
                 i += 1;
                 var closed = false;
@@ -151,7 +127,7 @@ fn parseInner(allocator: std.mem.Allocator, raw: []const u8, require_first_non_e
     }
 
     if (tokens.items.len == 0) return null;
-    if (require_first_non_empty and tokens.items[0].len == 0) return error.EmptyWrapperExecutable;
+    if (kind == .wrapper and tokens.items[0].len == 0) return error.EmptyWrapperExecutable;
     return try tokens.toOwnedSlice(allocator);
 }
 
@@ -244,19 +220,22 @@ pub fn resolveExecutable(
     return error.BrowserWrapperNotFound;
 }
 
-/// Select (`flag` wins over `AEROGEL_BROWSER_WRAPPER`), parse into argv, and
-/// resolve `argv[0]` to an executable path. Returns `null` when unset/empty.
-pub fn parseAndResolve(
+/// Select (`flag` wins over `kind.envVar()`), parse into argv, and for
+/// `.wrapper` resolve `argv[0]` to an executable path. Returns `null` when
+/// unset or empty.
+pub fn parseFromEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
     flag: ?[]const u8,
-) !?[][]const u8 {
-    const raw = selectRaw(flag, environ) orelse return null;
-    const argv = (parse(allocator, raw) catch |err| {
-        log_mod.logger.err("Invalid browser wrapper '{s}': {s}", .{ raw, @errorName(err) });
+    kind: Kind,
+) (ParseError || ResolveError)!?[][]const u8 {
+    const raw = selectRaw(flag, environ, kind) orelse return null;
+    const argv = (parse(allocator, raw, kind) catch |err| {
+        log_mod.logger.err("Invalid browser {s} '{s}': {s}", .{ @tagName(kind), raw, @errorName(err) });
         return err;
     }) orelse return null;
+    if (kind != .wrapper) return argv;
     errdefer freeArgv(allocator, argv);
 
     const resolved = try resolveExecutable(allocator, io, environ, argv[0]);
@@ -321,24 +300,30 @@ test "wrapper: selectRaw prefers flag over env (including explicit empty)" {
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
 
-    try std.testing.expectEqual(@as(?[]const u8, null), selectRaw(null, &env));
-
+    try std.testing.expectEqual(@as(?[]const u8, null), selectRaw(null, &env, .wrapper));
     try env.put(ENV_VAR, "/env/wrap --a");
-    try std.testing.expectEqualStrings("/env/wrap --a", selectRaw(null, &env).?);
-    try std.testing.expectEqualStrings("/flag/wrap --b", selectRaw("/flag/wrap --b", &env).?);
-    try std.testing.expectEqualStrings("", selectRaw("", &env).?);
+    try std.testing.expectEqualStrings("/env/wrap --a", selectRaw(null, &env, .wrapper).?);
+    try std.testing.expectEqualStrings("/flag/wrap --b", selectRaw("/flag/wrap --b", &env, .wrapper).?);
+    try std.testing.expectEqualStrings("", selectRaw("", &env, .wrapper).?);
+
+    try std.testing.expectEqual(@as(?[]const u8, null), selectRaw(null, &env, .args));
+    try env.put(ARGS_ENV_VAR, "--disable-gpu --in-process-gpu");
+    try std.testing.expectEqualStrings("--disable-gpu --in-process-gpu", selectRaw(null, &env, .args).?);
+    try std.testing.expectEqualStrings("--flag=1", selectRaw("--flag=1", &env, .args).?);
+    try std.testing.expectEqualStrings("", selectRaw("", &env, .args).?);
 }
 
 test "wrapper: parse splits whitespace, quotes, and escapes without shell expansion" {
     const alloc = std.testing.allocator;
 
     // Empty / whitespace-only -> null
-    try std.testing.expectEqual(@as(?[][]const u8, null), try parse(alloc, ""));
-    try std.testing.expectEqual(@as(?[][]const u8, null), try parse(alloc, "   \t\r\n  "));
+    try std.testing.expectEqual(@as(?[][]const u8, null), try parse(alloc, "", .wrapper));
+    try std.testing.expectEqual(@as(?[][]const u8, null), try parse(alloc, "   \t\r\n  ", .wrapper));
+    try std.testing.expectEqual(@as(?[][]const u8, null), try parse(alloc, "   ", .args));
 
     // Simple command and args
     {
-        const argv = (try parse(alloc, "  /usr/bin/wrap   --flag=1  value ")).?;
+        const argv = (try parse(alloc, "  /usr/bin/wrap   --flag=1  value ", .wrapper)).?;
         defer freeArgv(alloc, argv);
         try std.testing.expectEqual(@as(usize, 3), argv.len);
         try std.testing.expectEqualStrings("/usr/bin/wrap", argv[0]);
@@ -348,7 +333,7 @@ test "wrapper: parse splits whitespace, quotes, and escapes without shell expans
 
     // Quotes, escapes, literal shell metacharacters, empty non-zero arg
     {
-        const argv = (try parse(alloc, "'/opt/my wrap/bin' \"a\\\"b\\\\c\\n\" \"$HOME\" '' a\\ b")).?;
+        const argv = (try parse(alloc, "'/opt/my wrap/bin' \"a\\\"b\\\\c\\n\" \"$HOME\" '' a\\ b", .wrapper)).?;
         defer freeArgv(alloc, argv);
         try std.testing.expectEqual(@as(usize, 5), argv.len);
         try std.testing.expectEqualStrings("/opt/my wrap/bin", argv[0]);
@@ -360,7 +345,7 @@ test "wrapper: parse splits whitespace, quotes, and escapes without shell expans
 
     // Shell operators stay literal tokens, never interpreted
     {
-        const argv = (try parse(alloc, "/bin/wrap; echo $(id) ~/*")).?;
+        const argv = (try parse(alloc, "/bin/wrap; echo $(id) ~/*", .wrapper)).?;
         defer freeArgv(alloc, argv);
         try std.testing.expectEqual(@as(usize, 4), argv.len);
         try std.testing.expectEqualStrings("/bin/wrap;", argv[0]);
@@ -371,27 +356,39 @@ test "wrapper: parse splits whitespace, quotes, and escapes without shell expans
 
     // Single quotes preserve backslashes verbatim
     {
-        const argv = (try parse(alloc, "/bin/wrap 'x\\y\"z'")).?;
+        const argv = (try parse(alloc, "/bin/wrap 'x\\y\"z'", .wrapper)).?;
         defer freeArgv(alloc, argv);
         try std.testing.expectEqualStrings("x\\y\"z", argv[1]);
     }
 
     // Adjacent quoted and unquoted segments merge into one token
     {
-        const argv = (try parse(alloc, "wrap --dir=\"/tmp/a b\"/sub")).?;
+        const argv = (try parse(alloc, "wrap --dir=\"/tmp/a b\"/sub", .wrapper)).?;
         defer freeArgv(alloc, argv);
         try std.testing.expectEqual(@as(usize, 2), argv.len);
         try std.testing.expectEqualStrings("--dir=/tmp/a b/sub", argv[1]);
+    }
+
+    // .args allows an empty first token and uses the same quoting rules
+    {
+        const args = (try parse(alloc, "'' --disable-gpu '--label=a b' \"--x=\\\"y\\\"\"", .args)).?;
+        defer freeArgv(alloc, args);
+        try std.testing.expectEqual(@as(usize, 4), args.len);
+        try std.testing.expectEqualStrings("", args[0]);
+        try std.testing.expectEqualStrings("--disable-gpu", args[1]);
+        try std.testing.expectEqualStrings("--label=a b", args[2]);
+        try std.testing.expectEqualStrings("--x=\"y\"", args[3]);
     }
 }
 
 test "wrapper: parse rejects malformed syntax and empty executable" {
     const alloc = std.testing.allocator;
-    try std.testing.expectError(error.UnclosedQuote, parse(alloc, "/bin/wrap 'unterminated"));
-    try std.testing.expectError(error.UnclosedQuote, parse(alloc, "/bin/wrap \"unterminated"));
-    try std.testing.expectError(error.TrailingBackslash, parse(alloc, "/bin/wrap \\"));
-    try std.testing.expectError(error.EmptyWrapperExecutable, parse(alloc, "\"\" --flag"));
-    try std.testing.expectError(error.EmptyWrapperExecutable, parse(alloc, "''"));
+    try std.testing.expectError(error.UnclosedQuote, parse(alloc, "/bin/wrap 'unterminated", .wrapper));
+    try std.testing.expectError(error.UnclosedQuote, parse(alloc, "/bin/wrap \"unterminated", .wrapper));
+    try std.testing.expectError(error.TrailingBackslash, parse(alloc, "/bin/wrap \\", .wrapper));
+    try std.testing.expectError(error.EmptyWrapperExecutable, parse(alloc, "\"\" --flag", .wrapper));
+    try std.testing.expectError(error.EmptyWrapperExecutable, parse(alloc, "''", .wrapper));
+    try std.testing.expectError(error.UnclosedQuote, parse(alloc, "--x='oops", .args));
 }
 
 test "wrapper: resolveExecutable finds executable paths and rejects missing or non-exec" {
@@ -476,26 +473,4 @@ test "wrapper: argvEqual, prependArgv, and formatArgv" {
     const quoted_str = try formatArgv(alloc, &.{ "/my wrap/bin", "--k=v" });
     defer alloc.free(quoted_str);
     try std.testing.expectEqualStrings("\"/my wrap/bin\" --k=v", quoted_str);
-}
-
-test "wrapper: selectRawArgs and parseArgs use wrapper syntax without executable check" {
-    const alloc = std.testing.allocator;
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-
-    try std.testing.expectEqual(@as(?[]const u8, null), selectRawArgs(null, &env));
-    try env.put(ARGS_ENV_VAR, "--disable-gpu --in-process-gpu");
-    try std.testing.expectEqualStrings("--disable-gpu --in-process-gpu", selectRawArgs(null, &env).?);
-    try std.testing.expectEqualStrings("--flag=1", selectRawArgs("--flag=1", &env).?);
-    try std.testing.expectEqualStrings("", selectRawArgs("", &env).?);
-
-    try std.testing.expectEqual(@as(?[][]const u8, null), try parseArgs(alloc, "   "));
-    const args = (try parseArgs(alloc, "--disable-gpu '--label=a b' \"--x=\\\"y\\\"\"")).?;
-    defer freeArgv(alloc, args);
-    try std.testing.expectEqual(@as(usize, 3), args.len);
-    try std.testing.expectEqualStrings("--disable-gpu", args[0]);
-    try std.testing.expectEqualStrings("--label=a b", args[1]);
-    try std.testing.expectEqualStrings("--x=\"y\"", args[2]);
-
-    try std.testing.expectError(error.UnclosedQuote, parseArgs(alloc, "--x='oops"));
 }

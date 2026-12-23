@@ -180,10 +180,10 @@ pub const Daemon = struct {
         };
         errdefer allocator.free(profile_dir);
 
-        const browser_wrapper_argv = try wrapper_mod.parseAndResolve(allocator, io, process_init.environ_map, options.browser_wrapper);
+        const browser_wrapper_argv = try wrapper_mod.parseFromEnv(allocator, io, process_init.environ_map, options.browser_wrapper, .wrapper);
         errdefer if (browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
 
-        const browser_args_argv = try wrapper_mod.parseArgsFromEnv(allocator, process_init.environ_map, options.browser_args);
+        const browser_args_argv = try wrapper_mod.parseFromEnv(allocator, io, process_init.environ_map, options.browser_args, .args);
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
         // A stable port keeps each app's origin, and so its stored data,
