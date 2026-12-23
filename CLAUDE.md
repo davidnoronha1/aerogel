@@ -18,7 +18,7 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
   helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
 - `diskspace/`, `gsnode/`, `demos/bridge_demo/` — individual microapps. Each has its own
   `native/` (C or Zig sources) and a TypeScript frontend: Preact in `diskspace` (Vite) and
-  `bridge_demo` (`bun build`), React in `gsnode` (Vite).
+  `bridge_demo` (`bun build`), Preact with `@xyflow/react` in `gsnode` (Vite).
 - `src-zig/platform/` — the single platform layer (see `docs/platform.md`). **Rule: OS-specific
   code goes only in `src-zig/platform/`.** Everywhere else, no `std.os.linux`, `std.os.windows`,
   raw `std.c`/`std.posix` syscalls, `/proc`, or `builtin.os.tag` behavior switches; call a
@@ -196,7 +196,7 @@ mostly free at that scale. Status:
   `runtime/aerogel.js`, with `native/src/schema.h` and `native/src/exports.c`,
   no `.proto`, no generated code, and no protobuf-c dependency. `call()` writes
   typed arena requests and resolves to lazy views; its TS service converts
-  those views into plain objects for React (including mapping repeated
+  those views into plain objects for the UI (including mapping repeated
   key/value entries back to `Record<string, string>`).
 - Do not port more apps to protobuf, and do not add a new schema mechanism,
   without re-reading `docs/bridge.md` §4 — the options (keep protobuf but
