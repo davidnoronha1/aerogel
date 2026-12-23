@@ -16,21 +16,19 @@
 //!     });
 //!     defer app.deinit();
 //!
-//!     try app.server.?.get("/api/health", health);
+//!     try app.server.?.useFirst(null, health);
 //!     try app.run();
 //! }
 //!
-//! fn health(req: *aerogel.Request, res: *aerogel.Response) anyerror!void {
-//!     _ = req;
+//! fn health(_: ?*anyopaque, req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
+//!     if (!std.mem.eql(u8, req.path, "/api/health")) return next.run();
 //!     try res.text("ok");
 //! }
 //! ```
 //!
-//! Middleware runs in registration order. `App.init` registers
-//! the static `file_server` during config setup, so middleware added after
-//! `App.init` only sees requests the file server passes through; insert at index
-//! 0 of `app.server.?.middlewares` to run before it. The bridge's own
-//! `/_aerogel/` paths are answered before any middleware.
+//! `App.init` adds the static file server. `useFirst` puts middleware ahead of
+//! it; `use` puts it behind, where it sees only what the file server passes on.
+//! The bridge's own `/_aerogel/` paths are answered before any middleware.
 
 const app_mod = @import("app.zig");
 const config_mod = @import("config.zig");
@@ -58,7 +56,7 @@ pub const PermissionsDisk = config_mod.PermissionsDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 
-/// Express-style HTTP server and middleware types.
+/// HTTP server and middleware types.
 pub const BridgeHttpServer = server_mod.BridgeHttpServer;
 pub const Request = server_mod.Request;
 pub const Response = server_mod.Response;
@@ -66,9 +64,6 @@ pub const Middleware = server_mod.Middleware;
 pub const Next = server_mod.Next;
 pub const AssetSource = server_mod.AssetSource;
 pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
-pub const SimpleMiddlewareFn = server_mod.SimpleMiddlewareFn;
-pub const RouteHandlerFn = server_mod.RouteHandlerFn;
-pub const PlainHandlerFn = server_mod.PlainHandlerFn;
 
 /// Bridge and package access for advanced consumers/custom hooks.
 pub const BridgeServer = bridge_mod.BridgeServer;

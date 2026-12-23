@@ -39,11 +39,16 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     defer alloc.free(origin);
     try srv.setOrigin(origin);
     const CatchAll = struct {
-        fn run(_: *server_mod.Request, res: *server_mod.Response, _: *const server_mod.Next) anyerror!void {
+        fn run(_: ?*anyopaque, _: *server_mod.Request, res: *server_mod.Response, _: *const server_mod.Next) anyerror!void {
             try res.text("middleware");
         }
+        fn first(_: ?*anyopaque, req: *server_mod.Request, res: *server_mod.Response, next: *const server_mod.Next) anyerror!void {
+            if (!std.mem.eql(u8, req.path, "/first")) return next.run();
+            try res.text("first");
+        }
     };
-    try srv.useSimple(CatchAll.run);
+    try srv.use(null, CatchAll.run);
+    try srv.useFirst(null, CatchAll.first);
 
     var future = try io.concurrent(ServerRunner.run, .{srv});
     defer {
@@ -54,6 +59,10 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     const other = try test_http.exchangeClose(alloc, io, srv.port, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
     defer alloc.free(other);
     try std.testing.expectEqualStrings("middleware", test_http.body(other));
+
+    const first = try test_http.exchangeClose(alloc, io, srv.port, "GET /first HTTP/1.1\r\nHost: a\r\n\r\n");
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("first", test_http.body(first));
 
     // The shim follows `setOrigin`, and carries the bridge's CSP.
     const shim = try test_http.exchangeClose(alloc, io, srv.port, "GET /_aerogel/shim.js HTTP/1.1\r\nHost: a\r\n\r\n");

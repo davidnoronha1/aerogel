@@ -243,7 +243,7 @@ pub const Daemon = struct {
         self.http.released_ctx = self;
         self.http.released_fn = onHttpSocketReleased;
 
-        try http_server.useNamed("daemon_router", self, daemonRouterMiddleware);
+        try http_server.use(self, daemonRouterMiddleware);
 
         const server_origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{self.http_port});
         defer allocator.free(server_origin);

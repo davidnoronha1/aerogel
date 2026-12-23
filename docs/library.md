@@ -86,27 +86,23 @@ pub fn main(init: std.process.Init) !void {
 
     const server = app.server.?;
 
-    // Middleware and routes are added before the built-in defaults are
-    // appended, so they run first (Express-style order).
-    try server.useSimple(logRequest);
-    try server.get("/api/health", health);
-    try server.post("/api/echo", echo);
+    // Ahead of the file server. The last one added runs first.
+    try server.useFirst(null, api);
+    try server.useFirst(null, logRequest);
 
     try app.run();
 }
 
-fn logRequest(req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
+fn logRequest(_: ?*anyopaque, req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
     _ = res;
     std.debug.print("{s} {s}\n", .{ req.method, req.path });
     try next.run();
 }
 
-fn health(_: *aerogel.Request, res: *aerogel.Response) anyerror!void {
-    try res.json(Health{ .ok = true });
-}
-
-fn echo(req: *aerogel.Request, res: *aerogel.Response) anyerror!void {
-    try res.text(req.body);
+fn api(_: ?*anyopaque, req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
+    if (std.mem.eql(u8, req.path, "/api/health")) return res.json(Health{ .ok = true });
+    if (std.mem.eql(u8, req.path, "/api/echo")) return res.text(req.body);
+    try next.run();
 }
 ```
 
@@ -159,52 +155,28 @@ Useful `options` fields:
 
 `BridgeHttpServer` serves both the app's pages and the bridge they talk to. It
 answers the bridge's own paths under `/_aerogel/` first (WebSocket, blobs, file
-grants and the JS shim), then runs an ordered middleware list. `App.init` puts
-`file_server` in that list: static files (embedded package or disk), HTML shim
-injection, manifest origin rewrite, directory listing.
+grants and the JS shim), then runs its middleware in order. `App.init` adds one:
+the file server, for static files (embedded package or disk), HTML shim
+injection, manifest origin rewrite and directory listings.
 
-Routes and middleware added after `App.init` therefore see only requests that
-the file server passes on. To run before it, insert at the front:
-
-```zig
-try server.middlewares.insert(0, .{ .name = "custom", .ctx = ctx, .handler = ctxMiddleware });
-```
-
-### Route shortcuts
+### Middleware
 
 ```zig
-const server = app.server.?;
+const Api = struct {
+    greeting: []const u8,
 
-try server.get("/hello", handler);
-try server.post("/submit", handler);
-try server.put("/item", handler);
-try server.patch("/item", handler);
-try server.del("/item", handler);
-
-// Route with captured context:
-try server.addRouteWithCtx("GET", "/items", ctx, handlerWithCtx);
-```
-
-Route handlers receive `*Request` and `*Response`.
-
-### Custom middleware
-
-```zig
-// No captured state:
-fn auth(req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
-    if (req.header("Authorization") == null) {
-        try res.sendEmpty(401);
-        return;
+    fn handle(ctx: ?*anyopaque, req: *aerogel.Request, res: *aerogel.Response, next: *const aerogel.Next) anyerror!void {
+        const self: *Api = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.eql(u8, req.path, "/hello")) return next.run();
+        try res.text(self.greeting);
     }
-    try next.run();
-}
-try server.useSimple(auth);
+};
 
-// With captured context:
-try server.use(ctx, ctxMiddleware);
-try server.useNamed("custom", ctx, ctxMiddleware);
+try server.useFirst(&api, Api.handle); // ahead of the file server
+try server.use(null, fallback);        // behind it: only what it passes on
 ```
 
+`ctx` is handed to the handler unchanged and must outlive the server.
 Middleware that does not finish the response must call `try next.run()`. If the
 response is not sent after the chain completes, the server sends `404`.
 

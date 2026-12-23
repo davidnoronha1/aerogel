@@ -79,10 +79,8 @@ const Shim = struct {
     }
 };
 
+/// Answers the request, or calls `next.run()` to pass it on.
 pub const MiddlewareHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void;
-pub const SimpleMiddlewareFn = *const fn (req: *Request, res: *Response, next: *const Next) anyerror!void;
-pub const RouteHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Response) anyerror!void;
-pub const PlainHandlerFn = *const fn (req: *Request, res: *Response) anyerror!void;
 
 pub const Request = struct {
     server: *BridgeHttpServer,
@@ -282,15 +280,8 @@ pub const Next = struct {
 };
 
 pub const Middleware = struct {
-    name: []const u8 = "",
-    ctx: ?*anyopaque = null,
-    handler: ?MiddlewareHandlerFn = null,
-    fn_handler: ?SimpleMiddlewareFn = null,
-    route_handler: ?RouteHandlerFn = null,
-    plain_handler: ?PlainHandlerFn = null,
-    method: ?[]const u8 = null,
-    path: ?[]const u8 = null,
-    owns_route: bool = false,
+    ctx: ?*anyopaque,
+    handler: MiddlewareHandlerFn,
 };
 
 fn statusFromU16(status: u16) std.http.Status {
@@ -488,12 +479,6 @@ pub const BridgeHttpServer = struct {
             self.allocator.free(r);
         }
         self.allowed_roots.deinit();
-        for (self.middlewares.items) |mw| {
-            if (mw.owns_route) {
-                if (mw.path) |p| self.allocator.free(p);
-                if (mw.method) |m| self.allocator.free(m);
-            }
-        }
         self.middlewares.deinit();
         self.allocator.destroy(self);
     }
@@ -539,82 +524,17 @@ pub const BridgeHttpServer = struct {
     }
 
     // ---------------------------------------------------------------------
-    // Middleware API (Express-style)
+    // Middleware
     // ---------------------------------------------------------------------
 
-    /// Append a context-aware middleware. Call `next.run()` to continue.
+    /// Add middleware after what is there.
     pub fn use(self: *BridgeHttpServer, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
-        try self.middlewares.append(.{
-            .ctx = ctx,
-            .handler = handler,
-        });
+        try self.middlewares.append(.{ .ctx = ctx, .handler = handler });
     }
 
-    /// Append a middleware that needs no captured context.
-    pub fn useSimple(self: *BridgeHttpServer, handler: SimpleMiddlewareFn) !void {
-        try self.middlewares.append(.{
-            .name = "middleware",
-            .fn_handler = handler,
-        });
-    }
-
-    pub fn useNamed(self: *BridgeHttpServer, name: []const u8, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
-        try self.middlewares.append(.{
-            .name = name,
-            .ctx = ctx,
-            .handler = handler,
-        });
-    }
-
-    fn addRouteEntry(
-        self: *BridgeHttpServer,
-        method: []const u8,
-        path: []const u8,
-        ctx: ?*anyopaque,
-        plain_handler: ?PlainHandlerFn,
-        route_handler: ?RouteHandlerFn,
-    ) !void {
-        const method_copy = try self.allocator.dupe(u8, method);
-        errdefer self.allocator.free(method_copy);
-        const path_copy = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(path_copy);
-        try self.middlewares.append(.{
-            .name = "route",
-            .ctx = ctx,
-            .method = method_copy,
-            .path = path_copy,
-            .owns_route = true,
-            .plain_handler = plain_handler,
-            .route_handler = route_handler,
-        });
-    }
-
-    pub fn addRoute(self: *BridgeHttpServer, method: []const u8, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRouteEntry(method, path, null, handler, null);
-    }
-
-    pub fn addRouteWithCtx(self: *BridgeHttpServer, method: []const u8, path: []const u8, ctx: ?*anyopaque, handler: RouteHandlerFn) !void {
-        try self.addRouteEntry(method, path, ctx, null, handler);
-    }
-
-    pub fn get(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRoute("GET", path, handler);
-    }
-
-    pub fn post(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRoute("POST", path, handler);
-    }
-
-    pub fn put(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRoute("PUT", path, handler);
-    }
-
-    pub fn patch(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRoute("PATCH", path, handler);
-    }
-
-    pub fn del(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
-        try self.addRoute("DELETE", path, handler);
+    /// Add middleware ahead of what is there, such as the file server.
+    pub fn useFirst(self: *BridgeHttpServer, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
+        try self.middlewares.insert(0, .{ .ctx = ctx, .handler = handler });
     }
 
     /// Answer a request: the bridge's own paths first, then the middleware.
@@ -628,42 +548,15 @@ pub const BridgeHttpServer = struct {
     fn dispatchFrom(self: *BridgeHttpServer, index: usize, req: *Request, res: *Response) anyerror!void {
         if (res.sent or index >= self.middlewares.items.len) return;
         const mw = self.middlewares.items[index];
-        if (mw.path) |route_path| {
-            if (!std.ascii.eqlIgnoreCase(req.method, mw.method orelse "GET") or !std.mem.eql(u8, req.path, route_path)) {
-                var next = Next{ .server = self, .index = index + 1, .req = req, .res = res };
-                try next.run();
-                return;
-            }
-            if (mw.plain_handler) |handler| {
-                try handler(req, res);
-                return;
-            }
-            if (mw.route_handler) |handler| {
-                try handler(mw.ctx, req, res);
-                return;
-            }
-            return;
-        }
-        var next = Next{ .server = self, .index = index + 1, .req = req, .res = res };
-        if (mw.handler) |handler| {
-            try handler(mw.ctx, req, res, &next);
-        } else if (mw.fn_handler) |handler| {
-            try handler(req, res, &next);
-        } else {
-            try next.run();
-        }
+        const next = Next{ .server = self, .index = index + 1, .req = req, .res = res };
+        try mw.handler(mw.ctx, req, res, &next);
     }
 
-    /// Append the built-in static file server (`file_server`) as the tail of
-    /// the middleware list. Idempotent. Called once from `App.init`, during
+    /// Add the built-in static file server after what is there. Idempotent. Called once from `App.init`, during
     /// config setup.
     pub fn addDefaultMiddleware(self: *BridgeHttpServer) !void {
         if (self.defaults_added) return;
-        try self.middlewares.append(.{
-            .name = "file_server",
-            .ctx = self,
-            .handler = staticMiddleware,
-        });
+        try self.use(self, staticMiddleware);
         self.defaults_added = true;
     }
 
@@ -1487,7 +1380,6 @@ test "bridge_http_server: default middleware is the file server only" {
     try fs.addDefaultMiddleware();
     try fs.addDefaultMiddleware(); // idempotent
     try std.testing.expectEqual(@as(usize, 1), fs.middlewares.items.len);
-    try std.testing.expectEqualStrings("file_server", fs.middlewares.items[0].name);
 }
 
 test "bridge_http_server: cached request arena reuses and caps retained memory" {
