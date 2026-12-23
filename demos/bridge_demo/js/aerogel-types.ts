@@ -70,9 +70,3 @@ export class TypedBridgeClient {
     return this.bridge.call("hello", input);
   }
 }
-
-declare global {
-  interface Window {
-    agLog: (kind: string, ...parts: string[]) => void;
-  }
-}
