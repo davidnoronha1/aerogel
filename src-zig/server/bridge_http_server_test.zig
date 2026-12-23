@@ -1,311 +1,93 @@
-//! Mounts a `BridgeServer` onto an `BridgeHttpServer` as a regular middleware.
-//!
-//! The HTTP server knows nothing about the bridge. This module wires them
-//! together through the server's generic hooks:
-//!   * a middleware (`"bridge"`) serving the WebSocket upgrade, blob downloads
-//!     and the JS shim,
-//!   * `setHtmlInjection` so served HTML pulls in the shim and bridge token,
-//!   * `setCsp` so the bridge's CSP permission applies to every response,
-//!   * `on_stop` / `on_deinit` so connections close and memory is released.
+//! End-to-end tests of the bridge routes: file grants, HTML injection and the
+//! served JS shim.
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
-const bridge_mod = @import("bridge.zig");
+const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const http = @import("../server/bridge_http_server.zig");
-const BridgeHttpServer = http.BridgeHttpServer;
-const Request = http.Request;
-const Response = http.Response;
-const Next = http.Next;
-const WebSocket = @import("../net/websocket.zig").WebSocket;
+const server_mod = @import("bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const js_api = @import("../browser/js_api.zig");
-const compress_mod = @import("../util/compress.zig");
 const files_mod = @import("../files/grants.zig");
-const log_mod = @import("../util/log.zig");
-
-const shim_paths = [_][]const u8{ "/_aerogel/aerogel.js", "/_aerogel/shim.js" };
-
-pub const BridgeMount = struct {
-    allocator: std.mem.Allocator,
-    server: *BridgeHttpServer,
-    bridge: *BridgeServer,
-
-    exact_origin: bool = false,
-    ws_upgrade_ctx: ?*anyopaque = null,
-    ws_upgrade_cb: ?WsUpgradeCallback = null,
-
-    /// Guards the shim cache below. Requests build it lazily on first use.
-    lock: std.Io.Mutex = .init,
-    shim_js: ?[]u8 = null,
-    shim_js_gz: ?[]u8 = null,
-    /// The origin/port the cached shim was built for. The cache is rebuilt if
-    /// the server's origin changes (`BridgeHttpServer.setOrigin`, only legal before
-    /// `run()` starts worker threads), so a stale origin is never served.
-    shim_origin: ?[]u8 = null,
-    shim_port: u16 = 0,
-
-    const Shim = struct { js: []const u8, gz: ?[]const u8 };
-
-    /// Return the cached shim, building it if missing or built for an older
-    /// origin. The returned slices stay valid until the origin changes, which
-    /// cannot happen once the server is running.
-    fn shim(self: *BridgeMount) !Shim {
-        self.lock.lockUncancelable(self.server.io);
-        defer self.lock.unlock(self.server.io);
-
-        const server = self.server;
-        if (self.shim_js) |js| {
-            if (self.shim_port == server.port and std.mem.eql(u8, self.shim_origin.?, server.origin)) {
-                return .{ .js = js, .gz = self.shim_js_gz };
-            }
-        }
-        self.clearShim();
-
-        var url_buf: [256]u8 = undefined;
-        const url = blk: {
-            if (std.mem.startsWith(u8, server.origin, "https://")) {
-                break :blk std.fmt.bufPrint(&url_buf, "wss://{s}{s}", .{ server.origin["https://".len..], bridge_mod.WsPath }) catch "";
-            }
-            if (std.mem.startsWith(u8, server.origin, "http://")) {
-                break :blk std.fmt.bufPrint(&url_buf, "ws://{s}{s}", .{ server.origin["http://".len..], bridge_mod.WsPath }) catch "";
-            }
-            break :blk std.fmt.bufPrint(&url_buf, "ws://localhost:{d}{s}", .{ server.port, bridge_mod.WsPath }) catch "";
-        };
-        // The served script is fetchable by any local process on the port, so
-        // it carries no launch args (file grant tokens and paths), just like
-        // the bridge secret above. A page gets its `launchArgs` from the
-        // CDP-injected copy, which runs first and makes this script a no-op
-        // (see the guard in js_api.zig). Without CDP injection, `launchArgs`
-        // is null.
-        const js = try js_api.buildJSApiSourceWithLaunch(self.allocator, url, server.origin, null, null);
-        errdefer self.allocator.free(js);
-        const origin = try self.allocator.dupe(u8, server.origin);
-
-        self.shim_js = js;
-        self.shim_origin = origin;
-        self.shim_port = server.port;
-        if (js.len > 256) self.shim_js_gz = compress_mod.tryCompressGzip(self.allocator, js);
-        return .{ .js = js, .gz = self.shim_js_gz };
-    }
-
-    fn clearShim(self: *BridgeMount) void {
-        if (self.shim_js) |s| self.allocator.free(s);
-        if (self.shim_js_gz) |gz| self.allocator.free(gz);
-        if (self.shim_origin) |o| self.allocator.free(o);
-        self.shim_js = null;
-        self.shim_js_gz = null;
-        self.shim_origin = null;
-    }
-
-    fn onStop(ctx: ?*anyopaque) void {
-        const self: *BridgeMount = @ptrCast(@alignCast(ctx.?));
-        // Close active bridge WebSockets so their worker loops terminate.
-        self.bridge.closeAllConnections();
-    }
-
-    fn onDeinit(ctx: ?*anyopaque) void {
-        const self: *BridgeMount = @ptrCast(@alignCast(ctx.?));
-        self.clearShim();
-        self.allocator.destroy(self);
-    }
-
-    fn isShimPath(path: []const u8) bool {
-        inline for (shim_paths) |p| {
-            if (std.mem.eql(u8, path, p)) return true;
-        }
-        return false;
-    }
-
-    fn originAllowed(self: *const BridgeMount, origin_val: ?[]const u8) bool {
-        const br = self.bridge;
-        if (br.permissions.strictOrigin) {
-            const orig = origin_val orelse {
-                log_mod.logger.warn("Rejected bridge connection: missing Origin header", .{});
-                return false;
-            };
-            const localhost = "http://localhost:";
-            const loopback = "http://127.0.0.1:";
-            const match = if (self.exact_origin)
-                std.ascii.eqlIgnoreCase(orig, br.origin)
-            else
-                std.ascii.eqlIgnoreCase(orig, br.origin) or
-                    (std.mem.startsWith(u8, br.origin, localhost) and std.mem.startsWith(u8, orig, loopback) and
-                        std.mem.eql(u8, br.origin[localhost.len..], orig[loopback.len..])) or
-                    (std.mem.startsWith(u8, br.origin, loopback) and std.mem.startsWith(u8, orig, localhost) and
-                        std.mem.eql(u8, br.origin[loopback.len..], orig[localhost.len..]));
-            if (!match) {
-                log_mod.logger.warn("Rejected bridge connection from disallowed origin '{s}' (expected '{s}')", .{ orig, br.origin });
-            }
-            return match;
-        }
-        if (origin_val) |orig| {
-            if (!std.mem.eql(u8, orig, "null") and !std.ascii.eqlIgnoreCase(orig, br.origin)) {
-                log_mod.logger.warn("Rejected bridge connection from origin {s}", .{orig});
-                return false;
-            }
-        }
-        return true;
-    }
-
-    fn handleWs(self: *BridgeMount, req: *Request, res: *Response) !void {
-        const sec_key = switch (res.http.upgradeRequested()) {
-            .websocket => |key_opt| key_opt orelse {
-                log_mod.logger.debug("[HTTP] 400 Bad Request: Missing Sec-WebSocket-Key on {s}", .{req.raw_url});
-                try res.send(400, "text/plain; charset=utf-8", "Bad Request");
-                return;
-            },
-            else => {
-                log_mod.logger.debug("[HTTP] 400 Bad Request: Invalid WebSocket upgrade on {s}", .{req.raw_url});
-                try res.send(400, "text/plain; charset=utf-8", "Bad Request");
-                return;
-            },
-        };
-
-        if (!self.originAllowed(req.header("Origin"))) {
-            try res.send(403, "text/plain; charset=utf-8", "Forbidden");
-            return;
-        }
-
-        log_mod.logger.debug("[HTTP] 101 Switching Protocols: WebSocket connected on {s}", .{req.raw_url});
-        var std_ws = try res.http.respondWebSocket(.{ .key = sec_key });
-        try std_ws.flush();
-        res.sent = true;
-        res.socket_released = true;
-
-        const leftover = std_ws.input.buffered();
-        if (self.ws_upgrade_cb) |cb| {
-            cb(self.ws_upgrade_ctx, self.bridge, res.sock.stream.socket.handle, leftover);
-            return;
-        }
-        var ws = try WebSocket.fromUpgraded(self.server.allocator, self.server.io, res.sock, leftover);
-        defer ws.deinit();
-        try self.bridge.handleWebSocketConnection(&ws);
-    }
-
-    fn handleShim(self: *BridgeMount, req: *Request, res: *Response) !void {
-        const s = try self.shim();
-        if (req.acceptsGzip()) {
-            if (s.gz) |gz| {
-                log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim gzip ({d} bytes)", .{ req.raw_url, gz.len });
-                try self.server.sendWithSecurityHeaders(res, "application/javascript", gz, "gzip");
-                return;
-            }
-        }
-        log_mod.logger.debug("[HTTP] 200 OK: {s} -> cached bridge shim ({d} bytes)", .{ req.raw_url, s.js.len });
-        try self.server.sendWithSecurityHeaders(res, "application/javascript", s.js, null);
-    }
-
-    fn middleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
-        const self: *BridgeMount = @ptrCast(@alignCast(ctx.?));
-
-        const is_ws = std.mem.eql(u8, req.path, bridge_mod.WsPath);
-        const is_blob = std.mem.startsWith(u8, req.path, bridge_mod.BlobPathPrefix);
-        const is_file = std.mem.startsWith(u8, req.path, files_mod.FilePathPrefix);
-        const is_shim = isShimPath(req.path);
-        if (!is_ws and !is_blob and !is_file and !is_shim) return next.run();
-
-        if (is_file) {
-            const fg = self.bridge.files orelse {
-                try res.send(404, "text/plain; charset=utf-8", "Not Found");
-                return;
-            };
-            const token = req.path[files_mod.FilePathPrefix.len..];
-            return fg.handleRequest(req, res, token, self.bridge.origin, self.bridge.permissions.strictOrigin);
-        }
-
-        if (!std.mem.eql(u8, req.method, "GET")) {
-            log_mod.logger.debug("[HTTP] 405 Method Not Allowed: {s} {s}", .{ req.method, req.raw_url });
-            try res.send(405, "text/plain; charset=utf-8", "Method Not Allowed");
-            return;
-        }
-
-        if (is_ws) return self.handleWs(req, res);
-        if (is_blob) {
-            const id_str = req.path[bridge_mod.BlobPathPrefix.len..];
-            log_mod.logger.debug("[HTTP] 200 OK: Blob {s}", .{req.raw_url});
-            return self.bridge.blobs.serve(res, id_str, req.acceptsGzip());
-        }
-        return self.handleShim(req, res);
-    }
-};
-
-pub const WsUpgradeCallback = *const fn (
-    ctx: ?*anyopaque,
-    bridge: *BridgeServer,
-    fd: platform.Handle,
-    leftover: []const u8,
-) void;
-
-pub const MountOptions = struct {
-    /// Require an exact (case-insensitive) Origin match without aliasing
-    /// `localhost` <-> `127.0.0.1`. Used by daemon mode for strict per-app isolation.
-    exact_origin: bool = false,
-    /// When set, upgraded WebSocket sockets are handed off to this callback
-    /// instead of blocking the calling thread (used by the daemon event loop).
-    ws_upgrade_ctx: ?*anyopaque = null,
-    ws_upgrade_cb: ?WsUpgradeCallback = null,
-};
-
-/// Attach `bridge` to `server`. Registers the `"bridge"` middleware at the
-/// current end of the middleware list, so call this before
-/// `server.addDefaultMiddleware()` to have bridge routes win over static files.
-/// The mount is owned by the server and freed in `server.deinit()`.
-pub fn mount(allocator: std.mem.Allocator, server: *BridgeHttpServer, bridge: *BridgeServer) !void {
-    return mountWithOptions(allocator, server, bridge, .{});
-}
-
-pub fn mountWithOptions(allocator: std.mem.Allocator, server: *BridgeHttpServer, bridge: *BridgeServer, options: MountOptions) !void {
-    const self = try allocator.create(BridgeMount);
-    errdefer allocator.destroy(self);
-    self.* = .{
-        .allocator = allocator,
-        .server = server,
-        .bridge = bridge,
-        .exact_origin = options.exact_origin,
-        .ws_upgrade_ctx = options.ws_upgrade_ctx,
-        .ws_upgrade_cb = options.ws_upgrade_cb,
-    };
-
-    var tag_buf: [256]u8 = undefined;
-    const tag = try std.fmt.bufPrint(
-        &tag_buf,
-        "<meta name=\"aerogel-bridge-token\" content=\"{s}\"><script src=\"/_aerogel/aerogel.js\"></script>",
-        .{bridge.secret},
-    );
-    try server.setHtmlInjection(tag);
-    try server.setCsp(bridge.permissions.csp);
-
-    try server.add(.{
-        .name = "bridge",
-        .ctx = self,
-        .handler = BridgeMount.middleware,
-        .on_stop = BridgeMount.onStop,
-        .on_deinit = BridgeMount.onDeinit,
-    });
-}
-
 const test_http = @import("../util/test_http.zig");
 
-test "bridge mount: registers middleware and injects token into HTML" {
+test "bridge_http_server: injects the bridge token into HTML" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const br = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
+    const br = try BridgeServer.init(alloc, io, null, null);
     defer br.deinit();
 
-    var srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
+    var srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = "." }, .bridge = br });
     defer srv.deinit();
-
-    try mount(alloc, srv, br);
-    try srv.addDefaultMiddleware();
-    try std.testing.expectEqual(@as(usize, 2), srv.middlewares.items.len);
-    try std.testing.expectEqualStrings("bridge", srv.middlewares.items[0].name);
-    try std.testing.expectEqualStrings("file_server", srv.middlewares.items[1].name);
 
     const injected = try srv.injectShim("<!DOCTYPE html><html><head><title>T</title></head><body></body></html>");
     defer alloc.free(injected);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
+}
+
+test "bridge_http_server: bridge routes win over middleware and check the page's origin" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const br = try BridgeServer.init(alloc, io, null, .{ .csp = "default-src 'self'" });
+    defer br.deinit();
+    const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = "." }, .bridge = br });
+    defer srv.deinit();
+    const origin = try std.fmt.allocPrint(alloc, "http://localhost:{d}", .{srv.port});
+    defer alloc.free(origin);
+    try srv.setOrigin(origin);
+    const CatchAll = struct {
+        fn run(_: *server_mod.Request, res: *server_mod.Response, _: *const server_mod.Next) anyerror!void {
+            try res.text("middleware");
+        }
+    };
+    try srv.useSimple(CatchAll.run);
+
+    var future = try io.concurrent(ServerRunner.run, .{srv});
+    defer {
+        srv.stop();
+        _ = future.await(io);
+    }
+
+    const other = try test_http.exchangeClose(alloc, io, srv.port, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("middleware", test_http.body(other));
+
+    // The shim follows `setOrigin`, and carries the bridge's CSP.
+    const shim = try test_http.exchangeClose(alloc, io, srv.port, "GET /_aerogel/shim.js HTTP/1.1\r\nHost: a\r\n\r\n");
+    defer alloc.free(shim);
+    const ws_url = try std.fmt.allocPrint(alloc, "ws://localhost:{d}{s}", .{ srv.port, bridge_mod.WsPath });
+    defer alloc.free(ws_url);
+    try std.testing.expect(std.mem.indexOf(u8, test_http.body(shim), ws_url) != null);
+    try std.testing.expectEqualStrings("default-src 'self'", test_http.header(shim, "Content-Security-Policy").?);
+
+    const post = try test_http.exchangeClose(alloc, io, srv.port, "POST /_aerogel/ws HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n");
+    defer alloc.free(post);
+    try std.testing.expect(std.mem.startsWith(u8, post, "HTTP/1.1 405 "));
+
+    const not_upgrade = try test_http.exchangeClose(alloc, io, srv.port, "GET /_aerogel/ws HTTP/1.1\r\nHost: a\r\n\r\n");
+    defer alloc.free(not_upgrade);
+    try std.testing.expect(std.mem.startsWith(u8, not_upgrade, "HTTP/1.1 400 "));
+
+    for ([_][]const u8{ "", "Origin: null\r\n", "Origin: http://evil.example\r\n" }) |header| {
+        const req = try std.fmt.allocPrint(alloc, "GET /_aerogel/ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{s}\r\n", .{header});
+        defer alloc.free(req);
+        const r = try test_http.exchangeClose(alloc, io, srv.port, req);
+        defer alloc.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 403 "));
+    }
+}
+
+test "originMatches: loopback names are one origin, a daemon app's is its own" {
+    const matches = files_mod.originMatches;
+    try std.testing.expect(matches("http://localhost:80", "http://127.0.0.1:80"));
+    try std.testing.expect(!matches("http://localhost:80", "http://127.0.0.1:81"));
+    try std.testing.expect(matches("http://app-a.localhost:80", "http://app-a.localhost:80"));
+    for ([_][]const u8{ "http://app-b.localhost:80", "http://127.0.0.1:80", "http://localhost:80", "null" }) |o| {
+        try std.testing.expect(!matches("http://app-a.localhost:80", o));
+    }
 }
 
 test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, append, 1GiB sparse" {
@@ -358,18 +140,16 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     const ro_tok = try fg.grant(file_abs, .{ .read = true, .write = false });
     const sp_tok = try fg.grant(sparse_abs, .{ .read = true, .write = false });
 
-    const br = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
+    const br = try BridgeServer.init(alloc, io, null, null);
     defer br.deinit();
     br.files = fg;
 
-    var srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
+    var srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = dir_abs }, .bridge = br });
     defer srv.deinit();
-    try mount(alloc, srv, br);
     try srv.addDefaultMiddleware();
     // Rewrite origin to actual ephemeral port.
     var orig_buf: [64]u8 = undefined;
     const orig = try std.fmt.bufPrint(&orig_buf, "http://localhost:{d}", .{srv.port});
-    try br.setOrigin(orig);
     try srv.setOrigin(orig);
 
     const http_conn = @import("../daemon/http_conn.zig");
@@ -608,18 +388,16 @@ const LaunchFixture = struct {
         );
         errdefer alloc.free(launch_json);
 
-        const br = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
+        const br = try BridgeServer.init(alloc, io, null, null);
         errdefer br.deinit();
         br.files = fg;
         br.launch_args_json = launch_json;
 
-        const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
+        const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = dir_abs }, .bridge = br });
         errdefer srv.deinit();
-        try mount(alloc, srv, br);
         try srv.addDefaultMiddleware();
         var orig_buf: [64]u8 = undefined;
         const orig = try std.fmt.bufPrint(&orig_buf, "http://127.0.0.1:{d}", .{srv.port});
-        try br.setOrigin(orig);
         try srv.setOrigin(orig);
 
         return .{

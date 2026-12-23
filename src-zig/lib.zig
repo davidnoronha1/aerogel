@@ -26,13 +26,11 @@
 //! }
 //! ```
 //!
-//! Middleware runs in registration order. `App.init` registers everything
-//! during config setup: the bridge (`bridge/http_mount.zig`, only when a bridge
-//! exists) first, then the static `file_server` via
-//! `BridgeHttpServer.addDefaultMiddleware()`. Middleware added after `App.init` runs
-//! after them, so it only sees requests they pass through. `App` creates the
-//! server inside `init`, so there is currently no way to insert middleware
-//! ahead of the built-ins through the `App` API.
+//! Middleware runs in registration order. `App.init` registers
+//! the static `file_server` during config setup, so middleware added after
+//! `App.init` only sees requests the file server passes through; insert at index
+//! 0 of `app.server.?.middlewares` to run before it. The bridge's own
+//! `/_aerogel/` paths are answered before any middleware.
 
 const app_mod = @import("app.zig");
 const config_mod = @import("config.zig");

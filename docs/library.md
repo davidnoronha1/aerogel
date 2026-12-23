@@ -157,15 +157,18 @@ Useful `options` fields:
 
 ## 3. HTTP Server & Middleware
 
-`BridgeHttpServer` keeps an ordered middleware list. `run()` (or `App.start()`)
-appends the built-in defaults at the end if they are not present:
+`BridgeHttpServer` serves both the app's pages and the bridge they talk to. It
+answers the bridge's own paths under `/_aerogel/` first (WebSocket, blobs, file
+grants and the JS shim), then runs an ordered middleware list. `App.init` puts
+`file_server` in that list: static files (embedded package or disk), HTML shim
+injection, manifest origin rewrite, directory listing.
 
-1. `ws_handler` — bridge WebSocket upgrade, blob endpoint, and JS shim routes
-2. `file_server` — static files (embedded package or disk), HTML shim injection,
-   manifest origin rewrite, directory listing
+Routes and middleware added after `App.init` therefore see only requests that
+the file server passes on. To run before it, insert at the front:
 
-Because defaults are appended lazily, handlers/routes added after
-`App.init` run before static files and the bridge routes.
+```zig
+try server.middlewares.insert(0, .{ .name = "custom", .ctx = ctx, .handler = ctxMiddleware });
+```
 
 ### Route shortcuts
 

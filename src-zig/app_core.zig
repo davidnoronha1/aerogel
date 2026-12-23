@@ -11,7 +11,6 @@ const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 const server_mod = @import("server/bridge_http_server.zig");
-const bridge_mount = @import("bridge/http_mount.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
 
 const NativeCapability = native_mod.NativeCapability;
@@ -48,7 +47,7 @@ pub const Services = struct {
     bridge: *BridgeServer,
     /// Null unless the config opts in.
     builtin_fs: ?*BuiltinFs,
-    /// Routes the bridge first, then the app's files.
+    /// Serves the bridge and the app's files.
     server: *BridgeHttpServer,
 };
 
@@ -67,13 +66,13 @@ pub const ServicesOptions = struct {
     port: u16,
     assets: server_mod.AssetSource,
     working_dir: ?[]const u8,
-    mount: bridge_mount.MountOptions = .{},
+    ws_handoff: ?server_mod.WsHandoff = null,
 };
 
 pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: ServicesOptions) !Services {
     const files = try FileGrants.init(allocator, io);
     errdefer files.deinit();
-    const bridge = try BridgeServer.init(allocator, io, options.native, options.origin, options.config.permissions);
+    const bridge = try BridgeServer.init(allocator, io, options.native, options.config.permissions);
     var builtin_fs: ?*BuiltinFs = null;
     errdefer if (builtin_fs) |b| b.deinit();
     errdefer bridge.deinit();
@@ -95,19 +94,17 @@ pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: Service
     }
     bridge.installHostApi();
 
-    const init_server = if (options.listen) &BridgeHttpServer.init else &BridgeHttpServer.initUnbound;
-    const server = try init_server(
-        allocator,
-        io,
-        options.port,
-        options.origin,
-        options.assets,
-        options.working_dir,
-        options.config.allowedPaths,
-    );
+    const server = try BridgeHttpServer.init(allocator, io, .{
+        .port = options.port,
+        .origin = options.origin,
+        .assets = options.assets,
+        .working_dir = options.working_dir,
+        .allowed_paths = options.config.allowedPaths,
+        .listen = options.listen,
+        .bridge = bridge,
+        .ws_handoff = options.ws_handoff,
+    });
     errdefer server.deinit();
-    // The bridge goes first so its WS, blob and shim routes win over files.
-    try bridge_mount.mountWithOptions(allocator, server, bridge, options.mount);
     try server.addDefaultMiddleware();
 
     return .{ .files = files, .bridge = bridge, .builtin_fs = builtin_fs, .server = server };

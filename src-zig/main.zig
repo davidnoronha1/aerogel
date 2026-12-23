@@ -520,7 +520,6 @@ test {
     _ = @import("util/ignore.zig");
     _ = @import("platform/platform.zig");
     _ = @import("util/path.zig");
-    _ = @import("bridge/http_mount.zig");
     _ = @import("packager/package.zig");
     _ = @import("net/socket.zig");
     _ = @import("net/websocket.zig");

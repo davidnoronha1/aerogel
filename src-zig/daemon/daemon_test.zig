@@ -4,7 +4,6 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const bridge_mount = @import("../bridge/http_mount.zig");
 const server_mod = @import("../server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
 const launch_args = @import("launch_args.zig");
@@ -65,15 +64,21 @@ fn makeTestDaemonApp(
         .sub_server = undefined,
     };
 
-    const br = try BridgeServer.init(alloc, io, null, origin, null);
+    const br = try BridgeServer.init(alloc, io, null, null);
     errdefer br.deinit();
     br.files = fg;
     br.secret = platform.random.hex16();
     app.bridge = br;
 
-    const sub = try BridgeHttpServer.initUnbound(alloc, io, port, origin, .{ .disk = dir }, dir, null);
+    const sub = try BridgeHttpServer.init(alloc, io, .{
+        .port = port,
+        .origin = origin,
+        .assets = .{ .disk = dir },
+        .working_dir = dir,
+        .listen = false,
+        .bridge = br,
+    });
     errdefer sub.deinit();
-    try bridge_mount.mountWithOptions(alloc, sub, br, .{ .exact_origin = true });
     try sub.addDefaultMiddleware();
     app.sub_server = sub;
     return app;
@@ -127,7 +132,7 @@ const RouterHarness = struct {
         const self = try alloc.create(RouterHarness);
         errdefer alloc.destroy(self);
 
-        const router = try BridgeHttpServer.init(alloc, io, 0, "http://127.0.0.1:0", .{ .disk = "." }, null, null);
+        const router = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://127.0.0.1:0", .assets = .{ .disk = "." } });
         errdefer router.deinit();
         const port = router.port;
 
@@ -139,11 +144,7 @@ const RouterHarness = struct {
         };
         errdefer ctx.apps.deinit();
 
-        try router.add(.{
-            .name = "daemon_router_test",
-            .ctx = ctx,
-            .handler = testRouterHandler,
-        });
+        try router.use(ctx, testRouterHandler);
         try router.addDefaultMiddleware();
 
         const future = try io.concurrent(TestRouterRun.run, .{router});

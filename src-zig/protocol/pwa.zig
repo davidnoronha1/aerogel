@@ -108,7 +108,7 @@ pub fn resolveManifestId(
     // Already absolute (has scheme)
     if (std.mem.indexOf(u8, raw, "://") != null) {
         // Rewrite legacy http://localhost:8080 placeholder that
-        // http_server.zig already rewrites it for the served manifest.
+        // bridge_http_server.zig already rewrites it for the served manifest.
         if (std.mem.startsWith(u8, raw, "http://localhost:8080")) {
             return std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, raw["http://localhost:8080".len..] });
         }

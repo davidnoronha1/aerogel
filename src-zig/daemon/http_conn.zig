@@ -14,7 +14,7 @@
 //!              `platform.fs.sendFileSlice` slices, one per POLLOUT.
 //!
 //! The request is handed to the same middleware stack standalone mode uses
-//! (`BridgeHttpServer.dispatchFrom`) once its head (and small body) is buffered:
+//! (`BridgeHttpServer.dispatch`) once its head (and small body) is buffered:
 //! `std.http.Server` parses the buffered head and writes the response into
 //! memory, so handlers are unchanged. Slow work comes back in
 //! `Response.deferred`.
@@ -957,7 +957,7 @@ const StaticFixture = struct {
         errdefer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
         errdefer alloc.free(root);
-        const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+        const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = root } });
         errdefer srv.deinit();
         try srv.addDefaultMiddleware();
         const loop = try TestLoop.start(alloc, io, srv);
@@ -1162,7 +1162,7 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     const doc_tok = try fg.grant(doc_path, .{ .read = true, .write = true });
     const huge_tok = try fg.grant(huge_path, .{ .read = true, .write = false });
 
-    const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = root } });
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);
@@ -1408,7 +1408,7 @@ test "http_conn: first-time gzip runs on the worker, and twice at once is safe" 
     const page = try std.mem.concat(alloc, u8, &.{ "<html><head></head><body>", text, "</body></html>" });
     defer alloc.free(page);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "page.html", .data = page });
-    try fx.srv.setHtmlInjection("<script>injected()</script>");
+    fx.srv.html_injection = try alloc.dupe(u8, "<script>injected()</script>");
     try fx.loop.run();
 
     const request = "GET /a.js HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n";
@@ -1448,7 +1448,7 @@ test "http_conn: a client vanishing mid-upload leaves the file alone and no temp
     const fg = try files_mod.FileGrants.init(alloc, io);
     defer fg.deinit();
     const token = try fg.grant(doc_path, .{ .read = true, .write = true });
-    const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = root } });
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);

@@ -53,7 +53,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
 fn serveWindow(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, wanted_port: u16, profile: []const u8, browser: []const u8) !void {
     const wanted = if (wanted_port == 0) socket_mod.findFreePort(io) else wanted_port;
     const origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{wanted});
-    var srv = try server_mod.BridgeHttpServer.init(allocator, io, wanted, origin, .{ .disk = dir }, null, null);
+    var srv = try server_mod.BridgeHttpServer.init(allocator, io, .{ .port = wanted, .origin = origin, .assets = .{ .disk = dir } });
     defer srv.deinit();
     try srv.addDefaultMiddleware();
     try srv.start();

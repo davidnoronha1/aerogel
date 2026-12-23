@@ -267,9 +267,6 @@ pub const App = struct {
             const new_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{actual_port});
             allocator.free(self.origin.?);
             self.origin = new_origin;
-            if (self.bridge) |b| {
-                try b.setOrigin(self.origin.?);
-            }
             try self.server.?.setOrigin(self.origin.?);
         }
 

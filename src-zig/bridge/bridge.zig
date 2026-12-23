@@ -49,7 +49,6 @@ pub const BridgeServer = struct {
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
     /// follow the native library's, see `functionList`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
-    origin: []const u8,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
     /// Per-instance callback slot (isolates native callbacks across daemon apps).
@@ -71,14 +70,12 @@ pub const BridgeServer = struct {
     install_handler: ?InstallerHook = null,
     uninstall_handler: ?InstallerHook = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, origin: []const u8, permissions: ?PermissionsConfig) !*BridgeServer {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, permissions: ?PermissionsConfig) !*BridgeServer {
         const self = try allocator.create(BridgeServer);
-        errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .io = io,
             .native = native,
-            .origin = try allocator.dupe(u8, origin),
             .secret = platform.random.hex16(),
             .permissions = permissions orelse .{},
             .queue = .{ .allocator = allocator, .io = io },
@@ -110,7 +107,6 @@ pub const BridgeServer = struct {
         self.outbox.deinit();
         self.blobs.deinit();
 
-        self.allocator.free(self.origin);
         self.allocator.destroy(self);
     }
 
@@ -120,12 +116,6 @@ pub const BridgeServer = struct {
 
     pub fn setUninstallHandler(self: *BridgeServer, ctx: *anyopaque, callback: *const fn (ctx: *anyopaque) void) void {
         self.uninstall_handler = .{ .ctx = ctx, .callback = callback };
-    }
-
-    pub fn setOrigin(self: *BridgeServer, new_origin: []const u8) !void {
-        const duped = try self.allocator.dupe(u8, new_origin);
-        self.allocator.free(self.origin);
-        self.origin = duped;
     }
 
     pub fn installHostApi(self: *BridgeServer) void {
@@ -519,7 +509,7 @@ test "bridge: manifest filtering based on permissions" {
         .strictOrigin = true,
     };
 
-    var bridge = try BridgeServer.init(alloc, std.testing.io, null, "http://localhost:8080", perms);
+    var bridge = try BridgeServer.init(alloc, std.testing.io, null, perms);
     defer bridge.deinit();
 
     try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));
@@ -532,7 +522,7 @@ test "bridge: manifest filtering based on permissions" {
 
 test "bridge: the manifest says whether page messages have a listener" {
     const alloc = std.testing.allocator;
-    const br = try BridgeServer.init(alloc, std.testing.io, null, "http://localhost:8080", null);
+    const br = try BridgeServer.init(alloc, std.testing.io, null, null);
     defer br.deinit();
 
     const silent = try br.buildManifest();
@@ -554,9 +544,9 @@ test "bridge: callback slots isolate messages across multiple bridges" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const br_a = try BridgeServer.init(alloc, io, null, "http://app-a.localhost:5000", null);
+    const br_a = try BridgeServer.init(alloc, io, null, null);
     defer br_a.deinit();
-    const br_b = try BridgeServer.init(alloc, io, null, "http://app-b.localhost:5000", null);
+    const br_b = try BridgeServer.init(alloc, io, null, null);
     defer br_b.deinit();
 
     const slot_a = host_api.allocateBridgeSlot(br_a).?;
@@ -595,7 +585,7 @@ test "bridge: stopWorker wakes a waiter that is blocked on a running browser" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const br = try BridgeServer.init(alloc, io, null, "http://stop.localhost:5000", null);
+    const br = try BridgeServer.init(alloc, io, null, null);
     defer br.deinit();
 
     const spawned = try platform.process.spawnBrowserWithPipes(alloc, &.{ "/bin/sleep", "30" });
@@ -617,7 +607,7 @@ test "bridge: a browser exit ends the wait after the first-connect grace, with n
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const br = try BridgeServer.init(alloc, io, null, "http://exit.localhost:5000", null);
+    const br = try BridgeServer.init(alloc, io, null, null);
     defer br.deinit();
 
     const spawned = try platform.process.spawnBrowserWithPipes(alloc, &.{ "/bin/sh", "-c", "exit 0" });
@@ -649,7 +639,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
     defer b.deinit();
 
     // Permissions that allow everything else (`functions` null) do not imply fs_*.
-    var bridge = try BridgeServer.init(alloc, io, null, "http://localhost:8080", .{});
+    var bridge = try BridgeServer.init(alloc, io, null, .{});
     defer bridge.deinit();
     try bridge.attachBuiltinFs(b);
     try std.testing.expect(!bridge.functionAllowed("fs_open"));

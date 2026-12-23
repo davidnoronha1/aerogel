@@ -204,7 +204,7 @@ pub fn getOrLoadApp(
         .port = self.http_port,
         .assets = .{ .disk = resolved_app_dir },
         .working_dir = app.working_dir,
-        .mount = .{ .exact_origin = true, .ws_upgrade_ctx = self, .ws_upgrade_cb = Daemon.onWsUpgrade },
+        .ws_handoff = .{ .ctx = self, .callback = Daemon.onWsUpgrade },
     });
     errdefer services.files.deinit();
     errdefer if (services.builtin_fs) |b| b.deinit();

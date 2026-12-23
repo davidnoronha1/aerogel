@@ -322,7 +322,9 @@ fn fsyncDir(dir_z: [*:0]const u8) void {
     pfs.syncDir(dir_z);
 }
 
-fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
+/// Case-insensitive, and `localhost` and `127.0.0.1` on one port are the same.
+/// A daemon app's `<slug>.localhost` matches only itself.
+pub fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
     const localhost = "http://localhost:";
     const loopback = "http://127.0.0.1:";
     return std.ascii.eqlIgnoreCase(origin_val, expected_origin) or

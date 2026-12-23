@@ -46,7 +46,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
 
     if (!opts.uninstall) {
         const dir = opts.dir orelse return usage("--dir is required for install");
-        var srv = try server_mod.BridgeHttpServer.init(allocator, io, opts.port, origin, .{ .disk = dir }, null, null);
+        var srv = try server_mod.BridgeHttpServer.init(allocator, io, .{ .port = opts.port, .origin = origin, .assets = .{ .disk = dir } });
         defer srv.deinit();
         try srv.addDefaultMiddleware();
         try srv.start();

@@ -78,7 +78,7 @@ pub fn dispatchByHost(
         try res.send(404, "text/plain; charset=utf-8", "Aerogel app unloading");
         return;
     }
-    try app.sub_server.dispatchFrom(0, req, res);
+    try app.sub_server.dispatch(req, res);
 }
 
 var global_stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -187,15 +187,11 @@ pub const Daemon = struct {
         // A stable port keeps each app's origin, and so its stored data,
         // across daemon restarts. Derived from the profile the data is in.
         const preferred_port = if (options.port != 0) options.port else socket_mod.stablePort(profile_dir);
-        const http_server = try BridgeHttpServer.init(
-            allocator,
-            io,
-            preferred_port,
-            "http://localhost:0",
-            .{ .disk = "." },
-            null,
-            null,
-        );
+        const http_server = try BridgeHttpServer.init(allocator, io, .{
+            .port = preferred_port,
+            .origin = "http://localhost:0",
+            .assets = .{ .disk = "." },
+        });
         errdefer http_server.deinit();
         if (http_server.port != preferred_port) {
             log_mod.logger.warn("[daemon] Port {d} is taken; using {d}. Pages get new origins and will not see stored data until it is free again.", .{ preferred_port, http_server.port });
