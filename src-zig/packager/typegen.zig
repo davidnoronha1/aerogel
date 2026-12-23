@@ -20,25 +20,21 @@ const AG_BLOB: u8 = 10;
 const AG_MSG: u8 = 11;
 const AG_ARRAY: u8 = 12;
 
-fn agTypeToTs(ag_type: u8, elem_type: u8, msg_name: ?[]const u8) []const u8 {
-    return switch (ag_type) {
-        AG_BOOL => "boolean",
-        AG_I32, AG_U32, AG_I64, AG_U64, AG_F32, AG_F64 => "number",
-        AG_STR => "string",
-        AG_BYTES => "Uint8Array",
-        AG_BLOB => "bigint",
-        AG_MSG => msg_name orelse "unknown",
-        AG_ARRAY => switch (elem_type) {
-            AG_BOOL => "boolean[]",
-            AG_I32, AG_U32, AG_I64, AG_U64, AG_F32, AG_F64 => "number[]",
-            AG_STR => "string[]",
-            AG_BYTES => "Uint8Array[]",
-            AG_BLOB => "bigint[]",
-            AG_MSG => msg_name orelse "unknown[]", // caller appends []
-            else => "any[]",
+fn writeAgTypeToTs(w: *std.Io.Writer, ag_type: u8, elem_type: u8, msg_name: ?[]const u8) std.Io.Writer.Error!void {
+    switch (ag_type) {
+        AG_BOOL => try w.writeAll("boolean"),
+        AG_I32, AG_U32, AG_I64, AG_U64, AG_F32, AG_F64 => try w.writeAll("number"),
+        AG_STR => try w.writeAll("string"),
+        AG_BYTES => try w.writeAll("Uint8Array"),
+        AG_BLOB => try w.writeAll("bigint"),
+        AG_MSG => try w.writeAll(msg_name orelse "unknown"),
+        AG_ARRAY => {
+            // Schema only stores one elem_type level, so pass 0 to avoid unbounded recursion.
+            try writeAgTypeToTs(w, elem_type, 0, msg_name);
+            try w.writeAll("[]");
         },
-        else => "any",
-    };
+        else => try w.writeAll("any"),
+    }
 }
 
 fn isVoidType(raw: []const u8) bool {
@@ -134,11 +130,9 @@ pub fn generateTypes(
             const camel = try caseFromSnake(allocator, f.name, false);
             defer allocator.free(camel);
             const nested_pascal: ?[]const u8 = if (f.msg) |mn| (pascal_names.get(mn) orelse mn) else null;
-            if (f.type == AG_ARRAY and f.elem_type == AG_MSG) {
-                try w.print("  {s}: {s}[];\n", .{ camel, nested_pascal orelse "unknown" });
-            } else {
-                try w.print("  {s}: {s};\n", .{ camel, agTypeToTs(f.type, f.elem_type, nested_pascal) });
-            }
+            try w.print("  {s}: ", .{camel});
+            try writeAgTypeToTs(w, f.type, f.elem_type, nested_pascal);
+            try w.writeAll(";\n");
         }
         try w.writeAll("}\n\n");
     }
