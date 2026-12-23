@@ -15,7 +15,7 @@ my-microapp/
 │   │   └── api.c             # Exported C functions
 │   ├── build.zig             # Zig build definition (or CMakeLists.txt / meson.build)
 │   └── libnative.so          # Compiled shared library
-├── src/                      # Frontend web application (React, Vite, HTML/JS)
+├── src/                      # Frontend web application (Preact, Vite, HTML/JS)
 │   ├── App.tsx
 │   └── main.tsx
 ├── index.html
@@ -260,10 +260,10 @@ cp build/libnative.so .
 
 ## 7. Step 5: Frontend Development
 
-In your web application (e.g. React/Vite in `src/App.tsx`), call native functions using the injected `window.aerogel` client:
+In your web application (e.g. Preact/Vite in `src/App.tsx`), call native functions using the injected `window.aerogel` client:
 
 ```typescript
-import React, { useState } from "react";
+import { useState } from "preact/hooks";
 
 export function App() {
   const [result, setResult] = useState<string>("Ready");
@@ -285,7 +285,7 @@ export function App() {
   }
 
   return (
-    <div style={{ padding: 24, fontFamily: "sans-serif" }}>
+    <div style={{ padding: "24px", fontFamily: "sans-serif" }}>
       <h1>My Aerogel Microapp</h1>
       <button onClick={handleCompute}>Run Calculation</button>
       <p>Status: {result}</p>

@@ -17,7 +17,8 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
   JS-side runtime shared by every microapp (the flat-arena schema layer, blob
   helpers, function export macros; `aerogel.zig` is the pure-Zig SDK with comptime reflection).
 - `diskspace/`, `gsnode/`, `demos/bridge_demo/` — individual microapps. Each has its own
-  `native/` (C or Zig sources) and a Vite+TS frontend.
+  `native/` (C or Zig sources) and a TypeScript frontend: Preact in `diskspace` (Vite) and
+  `bridge_demo` (`bun build`), React in `gsnode` (Vite).
 - `src-zig/platform/` — the single platform layer (see `docs/platform.md`). **Rule: OS-specific
   code goes only in `src-zig/platform/`.** Everywhere else, no `std.os.linux`, `std.os.windows`,
   raw `std.c`/`std.posix` syscalls, `/proc`, or `builtin.os.tag` behavior switches; call a
@@ -26,7 +27,7 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 - `docs/daemon.md` — shared daemon mode architecture, control socket protocol, origin isolation, lifecycle, and launcher client API.
 - `docs/bridge.md` — deep-dive design doc for the data-plane rewrite (read
   this for full rationale; the summary below is derived from it).
-- `demos/install_demo/` — installer flow prototype.
+- `demos/install_demo/` — installer flow prototype (Preact + htm, no build step).
 - `build.zig` — Zig build definitions for `aerogel-prod`, `aerogel-debug`, `aerogel-tool`, etc.
 
 ## Data architecture: two planes, kept deliberately separate
@@ -50,7 +51,7 @@ CDP is *not* used to move application data anymore — see below.
 ### 2. Data plane — WebSocket bridge (`src-zig/bridge/bridge.zig`)
 
 `callFn(name, Uint8Array) -> Promise<Uint8Array>` is the entire surface the
-app code (`diskscan.ts`, `gst.ts`) touches. Underneath, `src-zig/bridge/bridge.zig` opens a
+app code (`aerogel-types.ts`, `gst.ts`) touches. Underneath, `src-zig/bridge/bridge.zig` opens a
 WebSocket to `BridgeServer` and every call is one round-trip:
 
 ```
@@ -135,7 +136,7 @@ concurrency are guarded by a `platform_mutex` embedded in `scan_state`
 **alignment matters**: the mutex storage must be `_Alignas(max_align_t)` or a
 misaligned embedded `pthread_mutex_t` corrupts its futex word and aborts the
 process; this was a real, TSan-confirmed bug during development, not a
-hypothetical). `diskspace/src/hooks/useScan.ts` has no server-driven progress
+hypothetical). `diskspace/src/useScan.ts` has no server-driven progress
 either — it refetches the visible tree on its own timer while `scanning` is
 true, which works because `get_tree_node` is safe to call concurrently with
 the scan thread.

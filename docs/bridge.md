@@ -12,7 +12,7 @@ Aerogel uses a strict multi-threaded architecture across process boundaries to s
 flowchart TD
     subgraph BrowserProcess ["Browser Process (Chrome / Firefox)"]
         subgraph BrowserMainThread ["Browser Main / Renderer Thread"]
-            UI["Web UI (React / DOM / Canvas)"]
+            UI["Web UI (Preact / DOM / Canvas)"]
             DOMHead["DOM Meta Tag (Bridge Token)"]
             JSBridge["aerogel.js (Private Closure)"]
         end
