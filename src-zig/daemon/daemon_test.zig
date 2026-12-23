@@ -104,16 +104,23 @@ fn testRouterHandler(
 
 const ServerEventLoop = @import("../server/event_loop.zig").EventLoop;
 
-fn testHttpRequest(
+/// A request for a file grant, addressed to `app`'s own origin.
+fn fileRequest(
     alloc: std.mem.Allocator,
     io: std.Io,
     port: u16,
-    comptime fmt: []const u8,
-    args: anytype,
-) ![]u8 {
-    const req = try std.fmt.allocPrint(alloc, fmt, args);
-    defer alloc.free(req);
-    return test_http.exchangeClose(alloc, io, port, req);
+    app: []const u8,
+    method: std.http.Method,
+    token: []const u8,
+    extra: []const std.http.Header,
+) !test_http.Reply {
+    const path = try std.fmt.allocPrint(alloc, "/_aerogel/file/{s}", .{token});
+    defer alloc.free(path);
+    const host = try std.fmt.allocPrint(alloc, "{s}.localhost:{d}", .{ app, port });
+    defer alloc.free(host);
+    const headers = try std.mem.concat(alloc, std.http.Header, &.{ &.{.{ .name = "Host", .value = host }}, extra });
+    defer alloc.free(headers);
+    return test_http.fetch(alloc, io, port, .{ .method = method, .path = path, .headers = headers });
 }
 
 const RouterHarness = struct {
@@ -197,42 +204,46 @@ test "daemon: file grants are isolated across app origins" {
 
     // App A's own origin resolves its token.
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nOrigin: http://app-a.localhost:{d}\r\n\r\n", .{ tok_a, h.port, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", test_http.body(r));
+        const origin = try std.fmt.allocPrint(alloc, "http://app-a.localhost:{d}", .{h.port});
+        defer alloc.free(origin);
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &tok_a, &.{.{ .name = "Origin", .value = origin }});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.ok, r.status);
+        try std.testing.expectEqualStrings("HELLO_DAEMON_FILE", r.body);
     }
 
     // App B's origin presenting App A's valid token -> 404.
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nOrigin: http://app-b.localhost:{d}\r\n\r\n", .{ tok_a, h.port, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const origin = try std.fmt.allocPrint(alloc, "http://app-b.localhost:{d}", .{h.port});
+        defer alloc.free(origin);
+        const r = try fileRequest(alloc, io, h.port, "app-b", .GET, &tok_a, &.{.{ .name = "Origin", .value = origin }});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
 
     // Same for HEAD and PUT: never cross origins.
     {
-        const r = try testHttpRequest(alloc, io, h.port, "HEAD /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\n\r\n", .{ tok_a, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const r = try fileRequest(alloc, io, h.port, "app-b", .HEAD, &tok_a, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port, "PUT /_aerogel/file/{s} HTTP/1.1\r\nHost: app-b.localhost:{d}\r\nX-Aerogel-Force: 1\r\nContent-Length: 0\r\n\r\n", .{ tok_a, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const r = try fileRequest(alloc, io, h.port, "app-b", .PUT, &tok_a, &.{.{ .name = "X-Aerogel-Force", .value = "1" }});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
 
     // App A's token also splits by method/rights and ranges as expected.
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\nRange: bytes=0-4\r\n\r\n", .{ tok_a, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 206 "));
-        try std.testing.expectEqualStrings("HELLO", test_http.body(r));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &tok_a, &.{.{ .name = "Range", .value = "bytes=0-4" }});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.partial_content, r.status);
+        try std.testing.expectEqualStrings("HELLO", r.body);
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ tok_b, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &tok_b, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
 }
 
@@ -260,9 +271,9 @@ test "daemon: window close and app unload revoke file grants" {
     defer alloc.free(win_info.path);
 
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ win_info.token, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &win_info.token, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.ok, r.status);
     }
 
     // Window close (Target.targetDestroyed / detached -> removeTarget) revokes
@@ -274,23 +285,23 @@ test "daemon: window close and app unload revoke file grants" {
     };
     revokeWindowGrants(app_a, &entry);
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ win_info.token, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &win_info.token, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ app_tok, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &app_tok, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.ok, r.status);
     }
 
     // App unload (DaemonApp.deinit -> files.deinit -> revokeAll) drops
     // everything, including app-wide/native grants.
     app_a.files.revokeAll();
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ app_tok, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 404 "));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, &app_tok, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.not_found, r.status);
     }
     try std.testing.expectEqual(@as(usize, 0), app_a.files.count());
 }
@@ -363,10 +374,10 @@ test "daemon: launch-argument files are granted and exposed in launchArgs" {
 
     // The token from launchArgs resolves on the app's origin.
     {
-        const r = try testHttpRequest(alloc, io, h.port, "GET /_aerogel/file/{s} HTTP/1.1\r\nHost: app-a.localhost:{d}\r\n\r\n", .{ jf[0].token, h.port });
-        defer alloc.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-        try std.testing.expectEqualStrings("%PDF-1.4 launch arg", test_http.body(r));
+        const r = try fileRequest(alloc, io, h.port, "app-a", .GET, jf[0].token, &.{});
+        defer r.deinit(alloc);
+        try std.testing.expectEqual(.ok, r.status);
+        try std.testing.expectEqualStrings("%PDF-1.4 launch arg", r.body);
     }
 }
 
