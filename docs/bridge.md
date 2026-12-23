@@ -10,7 +10,7 @@ Aerogel uses a strict multi-threaded architecture across process boundaries to s
 
 ```mermaid
 flowchart TD
-    subgraph BrowserProcess ["Browser Process (Chrome / Firefox)"]
+    subgraph BrowserProcess ["Browser Process (Chromium family)"]
         subgraph BrowserMainThread ["Browser Main / Renderer Thread"]
             UI["Web UI (Preact / DOM / Canvas)"]
             DOMHead["DOM Meta Tag (Bridge Token)"]

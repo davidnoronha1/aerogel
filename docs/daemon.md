@@ -180,7 +180,7 @@ Runs the browser through an argv prefix:
   - An empty or whitespace-only string means no wrapper. Unclosed quotes and trailing backslashes fail immediately.
   - No environment-variable, tilde, or glob expansion is performed.
 - **Executable resolution**: if `argv[0]` contains a path separator, it is resolved relative to the current directory; bare command names are searched in `$PATH` only. A missing, non-executable, or directory target fails immediately with a clear error (`BrowserWrapperNotFound` / `BrowserWrapperNotExecutable`).
-- **Scope**: applies to every real browser launch — daemon mode and standalone mode (both Chromium and Firefox). It is **not** applied to the short-lived headless PWA install run (`pwa.performHeadlessInstall`), which runs with `--headless=new`, creates no visible window, writes manifest state to disk, and exits; wrapping it would run an extra side-effecting wrapper instance for a non-window process.
+- **Scope**: applies to every real browser launch — daemon mode and standalone mode. It is **not** applied to the short-lived headless PWA install run (`pwa.performHeadlessInstall`), which runs with `--headless=new`, creates no visible window, writes manifest state to disk, and exits; wrapping it would run an extra side-effecting wrapper instance for a non-window process.
 - **Descriptors**: Chromium's `--remote-debugging-pipe` descriptors (fds 3 and 4) are cleared of `FD_CLOEXEC` before `exec`, so they reach the browser as long as the wrapper preserves them and `exec`s the browser.
 - **Daemon lifecycle and mismatch handling**:
   - When `aerogel launch` autostarts a daemon, it passes `--browser-wrapper=<raw>` forward.

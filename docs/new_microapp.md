@@ -80,9 +80,6 @@ Create `aerogel.cfg.json` in the root of your microapp:
       "appDirectory": "./dist",
       "autoRun": ""
     },
-    "firefox": {
-      "browser": "firefox"
-    },
     "macos": {
       "loadLibrary": ["./native/libnative.dylib"]
     },

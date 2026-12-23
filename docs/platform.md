@@ -74,7 +74,7 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | process | `ExitWaiter` (one thread that blocks until the child exits, then calls back; reaps it) | waitpid(0) on a 1 MiB thread | same | WaitForSingleObject on a thread (unverified) | — |
 | process | `installStopHandler` | sigaction INT/TERM | same | not installed | — |
 | process | `currentPid`, `effectiveUserId`, `getCacheDir`, `getTempDir`, `userDataDir`, `findExecutable` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
-| browser | `findBrowser`, `resolveFirefoxProfileDir` | bin dirs + `$PATH`, snap Firefox | `/Applications` on macOS | Program Files / LocalAppData | — |
+| browser | `findBrowser` | bin dirs + `$PATH` | `/Applications` on macOS | Program Files / LocalAppData | — |
 | dynlib | `Library.open/lookup/close` | std.DynLib | std.DynLib | LoadLibraryW / GetProcAddress / FreeLibrary shim | std.DynLib |
 | dynlib | `MemoryImage` | memfd + `/proc/self/fd/N` | none, so a temp file is used | none, so a temp file is used | none |
 | sandbox | `apply`, `abiVersion`, `available` | Landlock | none: `apply` returns `.unsupported_os` | same | none |
@@ -96,8 +96,7 @@ never pretends: where there is no backend, `security/sandbox.zig` logs a
   load through the LoadLibraryW shim, and shortcuts, the CSPRNG and the
   user-directory helpers are implemented. Spawning Chromium over CDP pipes
   (so standalone Chromium windows too), daemon mode and file grants return
-  `Unsupported`. The Firefox/BiDi path uses `std.process` and is not blocked
-  by the layer. None of it has been run on Windows.
+  `Unsupported`. None of it has been run on Windows.
 
 Build checks (all must pass):
 

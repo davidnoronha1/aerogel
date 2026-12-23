@@ -25,7 +25,7 @@
 
 - **Compact Binary Footprint**: Complete standalone microapps package into approximately 500 KB total binary size, including the compressed Web UI bundle, native dynamic libraries, configuration, and host runtime.
 - **Zero-Codegen Binary Protocol**: Flat memory arena buffers and offset-based references (`aerogel.h`) eliminate serialization boilerplate and codegen build steps between TypeScript and native C/Zig.
-- **Native Browser Engine Integration**: Attaches directly to installed system browsers via Chrome DevTools Protocol (CDP) or WebDriver BiDi with isolated user data profiles and custom window frames.
+- **Native Browser Engine Integration**: Attaches directly to installed system browsers via Chrome DevTools Protocol (CDP) with isolated user data profiles and custom window frames.
 - **Solid Single-Binary Packaging**: Combines frontend distribution assets, native binaries, and the host executable into a single self-extracting archive using solid Gzip Level 9 and optional UPX compression.
 - **Granular Security and Sandboxing**: Linux Landlock LSM sandbox restricts filesystem, network, and subprocess access per thread, combined with strict origin validation and Content-Security-Policy (CSP) headers.
 - **Dynamic Runtime Linking**: Resolves system libraries (such as `libarchive` or `libgstreamer-1.0`) at runtime via `dlopen`/`LoadLibrary` without static bloat.
@@ -40,7 +40,7 @@ Aerogel separates application execution into two high-performance planes: an emb
 
 ```mermaid
 flowchart TD
-    subgraph BrowserProcess ["Browser Process (Chrome / Firefox)"]
+    subgraph BrowserProcess ["Browser Process (Chromium family)"]
         subgraph BrowserMainThread ["Browser Main / Renderer Thread"]
             UI["Web UI (Preact / DOM / Canvas)"]
             DOMHead["DOM Meta Tag (Bridge Token)"]
@@ -297,7 +297,7 @@ aerogel/
 │   ├── package.zig       # Self-extracting archive reader and single-binary unpacker
 │   ├── tool.zig          # Unified CLI: package / inspect / unpack / types (TypeScript codegen)
 │   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, and blob server
-│   ├── browser/          # CDP / BiDi browser launcher and JS API shim generation
+│   ├── browser/          # CDP browser launcher and JS API shim generation
 │   ├── server/           # Embedded streaming HTTP file server with strict origin guards
 │   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
 │   ├── security/         # Sandbox config (Landlock backend lives in platform/)

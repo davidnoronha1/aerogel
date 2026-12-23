@@ -35,14 +35,14 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 Each microapp window has **two independent channels** to the host process,
 each doing one job:
 
-### 1. Control plane — CDP / BiDi (`src-zig/protocol/cdp.zig`, `src-zig/protocol/bidi.zig`)
+### 1. Control plane — CDP (`src-zig/protocol/cdp.zig`, `src-zig/daemon/cdp_host.zig`)
 
 The host launches the browser with remote debugging enabled and attaches over
-the Chrome DevTools Protocol or WebDriver BiDi (Firefox). CDP/BiDi is used **only** for what it's good at:
+the Chrome DevTools Protocol. CDP is used **only** for what it's good at:
 
 - launching/positioning the browser window,
 - page lifecycle,
-- injecting the JS shim (`Page.addScriptToEvaluateOnNewDocument` / `browsingContext.addPreloadScript`) that seeds
+- injecting the JS shim (`Page.addScriptToEvaluateOnNewDocument`) that seeds
   `window["🦆"]` with the bridge URL, origin, and one-time secret before any
   app script runs.
 
@@ -225,12 +225,12 @@ mostly free at that scale. Status:
 
 ## Browser support
 
-The host supports Chromium-family browsers (Chrome/Edge/Brave/Chromium) via CDP (`src-zig/protocol/cdp.zig`)
-as well as Firefox via WebDriver BiDi (`src-zig/protocol/bidi.zig`).
+The host supports Chromium-family browsers (Chrome/Edge/Brave/Chromium) via CDP
+(`src-zig/protocol/cdp.zig`). Firefox is not supported.
 
-The reason this is tractable: the data plane described above (the bridge WebSocket) is browser-agnostic —
-it's a plain `WebSocket` the page's own JS opens. The control plane handles browser discovery, launch flags,
-and shim injection.
+The data plane described above (the bridge WebSocket) is browser-agnostic: it's
+a plain `WebSocket` the page's own JS opens. The control plane handles browser
+discovery, launch flags, and shim injection.
 
 ## Working in this repo
 
