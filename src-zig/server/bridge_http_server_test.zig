@@ -122,7 +122,7 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
     defer alloc.free(file_abs);
     const file_z = try alloc.dupeSentinel(u8, file_abs, 0);
     defer alloc.free(file_z);
-    try pfs.chmod(file_z.ptr, 0o640);
+    try tmp.dir.setFilePermissions(io, "sample.txt", .fromMode(0o640), .{});
 
     // 2. 1 GiB sparse file with a marker at 500 MiB.
     const sparse_abs = try std.fs.path.join(alloc, &.{ dir_abs, "huge.bin" });

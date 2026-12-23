@@ -57,11 +57,6 @@ pub fn fchmod(fd: H, mode: u32) error{ ChmodFailed, Unsupported }!void {
     _ = mode;
     return error.Unsupported;
 }
-pub fn chmod(path: [*:0]const u8, mode: u32) error{ ChmodFailed, Unsupported }!void {
-    _ = path;
-    _ = mode;
-    return error.Unsupported;
-}
 pub fn canonicalize(path: [*:0]const u8, out: *fs.PathBuf) error{ FileNotFound, Unsupported }![:0]const u8 {
     _ = path;
     _ = out;

@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log_mod = @import("../util/log.zig");
 
-pub fn getShortcutFolder(
+fn getShortcutFolder(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
 ) ![]const u8 {
@@ -47,19 +47,13 @@ pub fn getShortcutPath(
     const folder = try getShortcutFolder(allocator, environ);
     defer allocator.free(folder);
 
-    if (builtin.os.tag == .windows) {
-        const file_name = try std.fmt.allocPrint(allocator, "{s}.bat", .{name});
-        defer allocator.free(file_name);
-        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
-    } else if (builtin.os.tag == .macos) {
-        const file_name = try std.fmt.allocPrint(allocator, "{s}.app", .{name});
-        defer allocator.free(file_name);
-        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
-    } else {
-        const file_name = try std.fmt.allocPrint(allocator, "{s}.desktop", .{app_id});
-        defer allocator.free(file_name);
-        return try std.fs.path.join(allocator, &[_][]const u8{ folder, file_name });
-    }
+    const file_name = try switch (builtin.os.tag) {
+        .windows => std.fmt.allocPrint(allocator, "{s}.bat", .{name}),
+        .macos => std.fmt.allocPrint(allocator, "{s}.app", .{name}),
+        else => std.fmt.allocPrint(allocator, "{s}.desktop", .{app_id}),
+    };
+    defer allocator.free(file_name);
+    return try std.fs.path.join(allocator, &.{ folder, file_name });
 }
 
 pub fn shortcutExists(
@@ -107,71 +101,38 @@ pub fn createShortcut(
 
     log_mod.logger.info("Creating OS application shortcut at: {s}", .{target_path});
 
-    if (builtin.os.tag == .windows) {
-        var file = try std.Io.Dir.cwd().createFile(io, target_path, .{ .truncate = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, "@echo off\r\n");
-        if (opts.working_dir) |wd| {
-            const cd_line = try std.fmt.allocPrint(allocator, "cd /d \"{s}\"\r\n", .{wd});
-            defer allocator.free(cd_line);
-            try file.writeStreamingAll(io, cd_line);
-        }
-        try file.writeStreamingAll(io, "start \"\" ");
-        try file.writeStreamingAll(io, opts.exec_cmd);
-        try file.writeStreamingAll(io, "\r\n");
-    } else if (builtin.os.tag == .macos) {
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const macos_dir = try std.fmt.bufPrint(&buf, "{s}/Contents/MacOS", .{target_path});
+    var exec_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file_path = target_path;
+    if (builtin.os.tag == .macos) {
+        const macos_dir = try std.fmt.bufPrint(&exec_buf, "{s}/Contents/MacOS", .{target_path});
         try std.Io.Dir.cwd().createDirPath(io, macos_dir);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        file_path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ macos_dir, opts.name });
+    }
+    var file = try std.Io.Dir.cwd().createFile(io, file_path, .{ .truncate = true });
+    defer file.close(io);
+    var write_buf: [1024]u8 = undefined;
+    var writer = file.writerStreaming(io, &write_buf);
+    const out = &writer.interface;
 
-        var exec_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const exec_file_path = try std.fmt.bufPrint(&exec_buf, "{s}/{s}", .{ macos_dir, opts.name });
-        var file = try std.Io.Dir.cwd().createFile(io, exec_file_path, .{ .truncate = true });
-        defer file.close(io);
-
-        try file.writeStreamingAll(io, "#!/bin/bash\nexec ");
-        try file.writeStreamingAll(io, opts.exec_cmd);
-        try file.writeStreamingAll(io, "\n");
+    if (builtin.os.tag == .windows) {
+        try out.writeAll("@echo off\r\n");
+        if (opts.working_dir) |wd| try out.print("cd /d \"{s}\"\r\n", .{wd});
+        try out.print("start \"\" {s}\r\n", .{opts.exec_cmd});
+    } else if (builtin.os.tag == .macos) {
+        try out.print("#!/bin/bash\nexec {s}\n", .{opts.exec_cmd});
         // rwxr-xr-x on the open file (path-based chmod needed a NUL-terminated copy).
         file.setPermissions(io, @fromBackingInt(@intCast(0o755))) catch {};
     } else {
         // Linux standard XDG Desktop Entry
-        var file = try std.Io.Dir.cwd().createFile(io, target_path, .{ .truncate = true });
-        defer file.close(io);
-
-        try file.writeStreamingAll(io, "[Desktop Entry]\n");
-        try file.writeStreamingAll(io, "Version=1.0\n");
-        try file.writeStreamingAll(io, "Type=Application\n");
-        const name_line = try std.fmt.allocPrint(allocator, "Name={s}\n", .{opts.name});
-        defer allocator.free(name_line);
-        try file.writeStreamingAll(io, name_line);
-
-        if (opts.comment) |c| {
-            const comment_line = try std.fmt.allocPrint(allocator, "Comment={s}\n", .{c});
-            defer allocator.free(comment_line);
-            try file.writeStreamingAll(io, comment_line);
-        }
-
-        const exec_line = try std.fmt.allocPrint(allocator, "Exec={s}\n", .{opts.exec_cmd});
-        defer allocator.free(exec_line);
-        try file.writeStreamingAll(io, exec_line);
-
-        if (opts.icon_path) |ip| {
-            const icon_line = try std.fmt.allocPrint(allocator, "Icon={s}\n", .{ip});
-            defer allocator.free(icon_line);
-            try file.writeStreamingAll(io, icon_line);
-        }
-
-        if (opts.working_dir) |wd| {
-            const path_line = try std.fmt.allocPrint(allocator, "Path={s}\n", .{wd});
-            defer allocator.free(path_line);
-            try file.writeStreamingAll(io, path_line);
-        }
-
-        try file.writeStreamingAll(io, "Terminal=false\n");
-        try file.writeStreamingAll(io, "Categories=Utility;\n");
-        try file.writeStreamingAll(io, "StartupNotify=true\n");
+        try out.print("[Desktop Entry]\nVersion=1.0\nType=Application\nName={s}\n", .{opts.name});
+        if (opts.comment) |c| try out.print("Comment={s}\n", .{c});
+        try out.print("Exec={s}\n", .{opts.exec_cmd});
+        if (opts.icon_path) |ip| try out.print("Icon={s}\n", .{ip});
+        if (opts.working_dir) |wd| try out.print("Path={s}\n", .{wd});
+        try out.writeAll("Terminal=false\nCategories=Utility;\nStartupNotify=true\n");
     }
+    try out.flush();
 }
 
 test "shortcuts: createShortcut and shortcutExists" {

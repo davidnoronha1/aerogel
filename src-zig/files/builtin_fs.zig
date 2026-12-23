@@ -280,9 +280,9 @@ pub const BuiltinFs = struct {
         var entries = try self.allocator.alloc(Entry, self.roots.len);
         defer self.allocator.free(entries);
         for (self.roots, 0..) |r, i| {
-            entries[i] = .{ .path = r.dir, .access = accessName(r.access) };
+            entries[i] = .{ .path = r.dir, .access = @tagName(r.access) };
         }
-        return stringify(out_alloc, Out{ .roots = entries, .home = self.home });
+        return std.json.Stringify.valueAlloc(out_alloc, Out{ .roots = entries, .home = self.home }, .{});
     }
 
     fn fsStat(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -297,20 +297,20 @@ pub const BuiltinFs = struct {
             access: []const u8 = "",
         };
         const found = self.resolveExisting(req.path) catch |e| switch (e) {
-            error.NotFound => return stringify(out_alloc, Out{ .exists = false }),
+            error.NotFound => return std.json.Stringify.valueAlloc(out_alloc, Out{ .exists = false }, .{}),
             else => return e,
         };
         defer self.allocator.free(found.canon);
         const v = try openVerified(found.root, found.canon, false);
         defer pfs.close(v.fd);
-        return stringify(out_alloc, Out{
+        return std.json.Stringify.valueAlloc(out_alloc, Out{
             .exists = true,
-            .kind = kindName(v.st.kind),
+            .kind = @tagName(v.st.kind),
             .size = v.st.id.size,
             .mtimeMs = mtimeMs(v.st.id),
             .mode = v.st.mode,
-            .access = accessName(found.root.access),
-        });
+            .access = @tagName(found.root.access),
+        }, .{});
     }
 
     fn fsList(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -336,10 +336,10 @@ pub const BuiltinFs = struct {
         const entries = try a.alloc(Entry, names.len);
         for (names, 0..) |n, i| {
             entries[i] = .{ .name = n };
-            const st = self.entryStat(try joinZ(a, found.canon, n)) orelse continue;
-            entries[i] = .{ .name = n, .kind = kindName(st.kind), .size = st.id.size, .mtimeMs = mtimeMs(st.id) };
+            const st = self.entryStat(try std.fs.path.joinZ(a, &.{ found.canon, n })) orelse continue;
+            entries[i] = .{ .name = n, .kind = @tagName(st.kind), .size = st.id.size, .mtimeMs = mtimeMs(st.id) };
         }
-        return stringify(out_alloc, Out{ .entries = entries });
+        return std.json.Stringify.valueAlloc(out_alloc, Out{ .entries = entries }, .{});
     }
 
     /// Metadata for one listed entry, without opening it. A symlink is followed
@@ -353,26 +353,34 @@ pub const BuiltinFs = struct {
         return pfs.lstat(canon.ptr) catch st;
     }
 
+    const Child = struct { parent: [:0]u8, root: *const Resolved, path: [:0]u8 };
+
+    /// Where a new entry `req` would go: its parent must be an existing directory
+    /// inside a writable root. `parent` is freed by the caller.
+    fn resolveNew(self: *const BuiltinFs, a: std.mem.Allocator, req: []const u8) !Child {
+        try checkSyntax(req);
+        const base = std.fs.path.basename(req);
+        if (base.len == 0 or std.mem.eql(u8, base, ".")) return error.InvalidPath;
+        const parent_req = std.fs.path.dirname(req) orelse return error.InvalidPath;
+
+        const parent = try self.resolveExisting(parent_req);
+        errdefer self.allocator.free(parent.canon);
+        if (parent.root.access != .read_write) return error.ReadOnlyRoot;
+        const pv = try openVerified(parent.root, parent.canon, true);
+        pfs.close(pv.fd);
+        if (pv.st.kind != .directory) return error.NotDirectory;
+        return .{ .parent = parent.canon, .root = parent.root, .path = try std.fs.path.joinZ(a, &.{ parent.canon, base }) };
+    }
+
     /// Create one directory. Its parent must exist inside a writable root.
     fn fsMkdir(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
         const Req = struct { path: []const u8 = "" };
         const req = try parse(Req, a, payload);
-        try checkSyntax(req.path);
-
-        const base = std.fs.path.basename(req.path);
-        if (base.len == 0 or std.mem.eql(u8, base, ".")) return error.InvalidPath;
-        const parent_req = std.fs.path.dirname(req.path) orelse return error.InvalidPath;
-
-        const parent = try self.resolveExisting(parent_req);
-        defer self.allocator.free(parent.canon);
-        if (parent.root.access != .read_write) return error.ReadOnlyRoot;
-        const pv = try openVerified(parent.root, parent.canon, true);
-        pfs.close(pv.fd);
-
-        const target = try joinZ(a, parent.canon, base);
-        pfs.makeDir(target.ptr, 0o755) catch |e| return mapOpenError(e);
+        const new = try self.resolveNew(a, req.path);
+        defer self.allocator.free(new.parent);
+        pfs.makeDir(new.path.ptr, 0o755) catch |e| return mapOpenError(e);
         const Out = struct { path: []const u8 };
-        return stringify(out_alloc, Out{ .path = target });
+        return std.json.Stringify.valueAlloc(out_alloc, Out{ .path = new.path }, .{});
     }
 
     fn fsOpen(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -403,7 +411,7 @@ pub const BuiltinFs = struct {
             read: bool,
             write: bool,
         };
-        return stringify(out_alloc, Out{
+        return std.json.Stringify.valueAlloc(out_alloc, Out{
             .token = &info.token,
             .path = found.canon,
             .etag = info.identity.formatQuoted(&etag_buf),
@@ -412,7 +420,7 @@ pub const BuiltinFs = struct {
             .mode = info.mode,
             .read = true,
             .write = writable,
-        });
+        }, .{});
     }
 
     fn fsRevoke(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
@@ -420,7 +428,7 @@ pub const BuiltinFs = struct {
         const req = try parse(Req, a, payload);
         const ok = files_mod.isValidToken(req.token) and self.files.revoke(req.token);
         const Out = struct { ok: bool };
-        return stringify(out_alloc, Out{ .ok = ok });
+        return std.json.Stringify.valueAlloc(out_alloc, Out{ .ok = ok }, .{});
     }
 
     /// Create a new file (or replace one, if `overwrite`), atomically.
@@ -433,24 +441,12 @@ pub const BuiltinFs = struct {
 
         const Req = struct { path: []const u8 = "", overwrite: bool = false };
         const req = try parse(Req, a, header);
-        try checkSyntax(req.path);
-
-        const base = std.fs.path.basename(req.path);
-        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidPath;
-        const parent_req = std.fs.path.dirname(req.path) orelse return error.InvalidPath;
-
-        // The parent must exist inside a writable root.
-        const parent = try self.resolveExisting(parent_req);
-        defer self.allocator.free(parent.canon);
-        if (parent.root.access != .read_write) return error.ReadOnlyRoot;
-        const pv = try openVerified(parent.root, parent.canon, true);
-        pfs.close(pv.fd);
-        if (pv.st.kind != .directory) return error.NotDirectory;
-
-        const target = try joinZ(a, parent.canon, base);
+        const new = try self.resolveNew(a, req.path);
+        defer self.allocator.free(new.parent);
+        const target = new.path;
         // Existing target: refuse symlinks, and non-files.
         var existing_mode: ?u32 = null;
-        if (openVerified(parent.root, target, false)) |tv| {
+        if (openVerified(new.root, target, false)) |tv| {
             defer pfs.close(tv.fd);
             if (tv.st.kind != .file) return error.NotRegularFile;
             existing_mode = tv.st.mode;
@@ -460,7 +456,7 @@ pub const BuiltinFs = struct {
             else => return e,
         }
 
-        const tmp = try tempName(a, parent.canon, base);
+        const tmp = try tempName(a, new.parent, std.fs.path.basename(target));
         const tmp_fd = pfs.createExclusive(tmp.ptr, existing_mode orelse 0o644) catch |e| return mapOpenError(e);
         var committed = false;
         defer {
@@ -483,18 +479,18 @@ pub const BuiltinFs = struct {
         }
         committed = true;
         if (!req.overwrite) pfs.unlink(tmp.ptr);
-        pfs.syncDir(parent.canon.ptr);
+        pfs.syncDir(new.parent.ptr);
 
         // Report the file as it now is.
-        const after = try openVerified(parent.root, target, false);
+        const after = try openVerified(new.root, target, false);
         defer pfs.close(after.fd);
         const Out = struct { path: []const u8, size: u64, mtimeMs: i64, mode: u32 };
-        return stringify(out_alloc, Out{
+        return std.json.Stringify.valueAlloc(out_alloc, Out{
             .path = target,
             .size = after.st.id.size,
             .mtimeMs = mtimeMs(after.st.id),
             .mode = after.st.mode,
-        });
+        }, .{});
     }
 };
 
@@ -511,21 +507,6 @@ pub fn isWithin(dir: []const u8, p: []const u8) bool {
     return p[dir.len] == '/';
 }
 
-fn accessName(a: Access) []const u8 {
-    return switch (a) {
-        .read => "read",
-        .read_write => "read_write",
-    };
-}
-
-fn kindName(k: pfs.Kind) []const u8 {
-    return switch (k) {
-        .file => "file",
-        .directory => "directory",
-        .other => "other",
-    };
-}
-
 fn mtimeMs(id: pfs.Identity) i64 {
     return id.mtime_sec * 1000 + @divTrunc(@as(i64, id.mtime_nsec), 1_000_000);
 }
@@ -534,26 +515,16 @@ fn lessThanName(_: void, lhs: []u8, rhs: []u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
 
-fn joinZ(a: std.mem.Allocator, dir: []const u8, base: []const u8) ![:0]u8 {
-    const sep: []const u8 = if (dir.len > 0 and dir[dir.len - 1] == '/') "" else "/";
-    return std.fmt.allocPrintSentinel(a, "{s}{s}{s}", .{ dir, sep, base }, 0);
-}
-
 fn tempName(a: std.mem.Allocator, dir: []const u8, base: []const u8) ![:0]u8 {
     var raw: [8]u8 = undefined;
     platform.random.fill(&raw) catch return error.RandomFailed;
     const hex = std.fmt.bytesToHex(raw, .lower);
     const name = try std.fmt.allocPrint(a, ".{s}.{s}.aerogel-tmp", .{ base, &hex });
-    return joinZ(a, dir, name);
+    return std.fs.path.joinZ(a, &.{ dir, name });
 }
 
 fn parse(comptime T: type, a: std.mem.Allocator, bytes: []const u8) !T {
-    const parsed = std.json.parseFromSliceLeaky(T, a, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidJson;
-    return parsed;
-}
-
-fn stringify(out_alloc: std.mem.Allocator, value: anytype) ![]u8 {
-    return std.fmt.allocPrint(out_alloc, "{f}", .{std.json.fmt(value, .{})});
+    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .ignore_unknown_fields = true }) catch error.InvalidJson;
 }
 
 // ---------------------------------------------------------------------------
@@ -783,7 +754,6 @@ test "builtinFs: read-only root grants read only, and refuses saves" {
     defer alloc.free(target);
     const payload = try env.saveAsPayload(target, false, "x");
     defer alloc.free(payload);
-    try std.testing.expectError(error.ReadOnlyRoot, env.fs.call("fs_save_as", payload, alloc));
     try std.testing.expectError(error.ReadOnlyRoot, env.fs.call("fs_save_as", payload, alloc));
 }
 

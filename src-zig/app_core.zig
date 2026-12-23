@@ -6,6 +6,7 @@ const std = @import("std");
 const log_mod = @import("util/log.zig");
 const native_mod = @import("native.zig");
 const bridge_mod = @import("bridge/bridge.zig");
+const host_api = @import("bridge/host_api.zig");
 const config_mod = @import("config.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
@@ -19,25 +20,21 @@ const BuiltinFs = builtin_fs_mod.BuiltinFs;
 const FileGrants = files_mod.FileGrants;
 const Config = config_mod.Config;
 
-/// Load the app's native library. A failure is logged and the app runs without it.
-pub fn loadNative(allocator: std.mem.Allocator, io: std.Io, label: []const u8, path: []const u8) ?NativeCapability {
-    log_mod.logger.info("[{s}] Loading native library: {s}", .{ label, path });
-    return NativeCapability.load(allocator, io, path) catch |err| {
+/// Load the app's native library, a relative path being taken from `base_dir`.
+/// A failure is logged and the app runs without it.
+pub fn loadNativeFrom(allocator: std.mem.Allocator, io: std.Io, label: []const u8, base_dir: []const u8, path: []const u8) !?NativeCapability {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const full = try config_mod.pathIn(arena.allocator(), base_dir, path);
+    log_mod.logger.info("[{s}] Loading native library: {s}", .{ label, full });
+    return NativeCapability.load(allocator, io, full) catch |err| {
         if (err == error.LibcDependencyInNolibcHost) {
-            log_mod.logger.warn("[{s}] Skipped loading '{s}' on libc-free host. Run with the standard 'aerogel' binary (with libc) to use native C/glibc libraries.", .{ label, path });
+            log_mod.logger.warn("[{s}] Skipped loading '{s}' on libc-free host. Run with the standard 'aerogel' binary (with libc) to use native C/glibc libraries.", .{ label, full });
         } else {
-            log_mod.logger.err("[{s}] Failed to load native library {s}: {any}", .{ label, path, err });
+            log_mod.logger.err("[{s}] Failed to load native library {s}: {any}", .{ label, full, err });
         }
         return null;
     };
-}
-
-/// The app's native library, with a relative path taken from `base_dir`.
-pub fn loadNativeFrom(allocator: std.mem.Allocator, io: std.Io, label: []const u8, base_dir: []const u8, path: []const u8) !?NativeCapability {
-    if (std.fs.path.isAbsolute(path)) return loadNative(allocator, io, label, path);
-    const full = try std.fs.path.join(allocator, &.{ base_dir, path });
-    defer allocator.free(full);
-    return loadNative(allocator, io, label, full);
 }
 
 /// What stands behind an app's pages. The host owns all of it, and frees the
@@ -92,7 +89,7 @@ pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: Service
             };
         }
     }
-    bridge.installHostApi();
+    host_api.install(bridge);
 
     const server = try BridgeHttpServer.init(allocator, io, .{
         .port = options.port,
@@ -114,7 +111,6 @@ pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: Service
 /// Does nothing unless the config enables it.
 pub fn sandboxThread(
     allocator: std.mem.Allocator,
-    io: std.Io,
     label: []const u8,
     config: *const Config,
     working_dir: ?[]const u8,
@@ -128,7 +124,6 @@ pub fn sandboxThread(
     };
     sandbox_mod.applySandbox(
         allocator,
-        io,
         config.permissions.sandbox,
         config.allowedPaths,
         working_dir,
@@ -141,5 +136,5 @@ pub fn sandboxThread(
 
 /// Run the bridge's calls on this thread until it is told to stop.
 pub fn serveCalls(bridge: *BridgeServer) void {
-    while (bridge.waitForNativeCall()) |req| bridge.executeNativeCall(req);
+    while (bridge.queue.wait()) |req| bridge.executeNativeCall(req);
 }

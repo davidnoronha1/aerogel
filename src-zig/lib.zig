@@ -36,7 +36,7 @@ const server_mod = @import("server/bridge_http_server.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 const client_mod = @import("daemon/client.zig");
 
-pub const AEROGEL_VERSION = "0.0.1";
+pub const AEROGEL_VERSION = @import("banner.zig").version;
 
 // ---------------------------------------------------------------------------
 // App

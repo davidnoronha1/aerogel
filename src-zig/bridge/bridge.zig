@@ -20,8 +20,6 @@ const host_api = @import("host_api.zig");
 const manifest_mod = @import("manifest.zig");
 const caller = @import("caller.zig");
 
-pub const FileGrants = files_mod.FileGrants;
-pub const PermissionsConfig = config_mod.PermissionsConfig;
 pub const Peer = queue_mod.Peer;
 pub const NativeCallRequest = queue_mod.NativeCallRequest;
 pub const OutboundFrame = outbox_mod.OutboundFrame;
@@ -39,16 +37,16 @@ pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     native: ?*NativeCapability,
-    files: ?*FileGrants = null,
+    files: ?*files_mod.FileGrants = null,
     /// `launchArgs` JSON for the page, set before the first page loads.
     /// Null outside a launch that carries files. Borrowed: the caller keeps it
     /// alive until the server stops.
     launch_args_json: ?[]const u8 = null,
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
-    /// follow the native library's, see `functionList`.
+    /// follow the native library's, see `caller.listFunctions`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
     secret: [32]u8,
-    permissions: PermissionsConfig = .{},
+    permissions: config_mod.PermissionsConfig = .{},
 
     queue: queue_mod.CallQueue,
     outbox: outbox_mod.Outbox,
@@ -62,7 +60,7 @@ pub const BridgeServer = struct {
     install_handler: ?InstallerHook = null,
     uninstall_handler: ?InstallerHook = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, permissions: ?PermissionsConfig) !*BridgeServer {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, permissions: ?config_mod.PermissionsConfig) !*BridgeServer {
         const self = try allocator.create(BridgeServer);
         self.* = .{
             .allocator = allocator,
@@ -82,7 +80,7 @@ pub const BridgeServer = struct {
     pub fn deinit(self: *BridgeServer) void {
         // First the worker and the library, so that nothing calls in while we free.
         self.queue.stop();
-        host_api.uninstall(self);
+        if (self.native) |nat| nat.installHostApi(.{});
         self.queue.deinit();
 
         self.pending_async_lock.lockUncancelable(self.io);
@@ -103,21 +101,12 @@ pub const BridgeServer = struct {
         self.uninstall_handler = .{ .ctx = ctx, .callback = callback };
     }
 
-    pub fn installHostApi(self: *BridgeServer) void {
-        host_api.install(self);
-    }
-
     // -----------------------------------------------------------------------
     // Scheduling & running calls
     // -----------------------------------------------------------------------
 
     pub fn stopWorker(self: *BridgeServer) void {
         self.queue.stop();
-    }
-
-    /// The next call to run, or null when the worker should stop.
-    pub fn waitForNativeCall(self: *BridgeServer) ?NativeCallRequest {
-        return self.queue.wait();
     }
 
     pub fn executeNativeCall(self: *BridgeServer, req: NativeCallRequest) void {
@@ -256,21 +245,16 @@ pub const BridgeServer = struct {
     // Replies and messages
     // -----------------------------------------------------------------------
 
-    /// Queue an encoded reply for the event loop to write, taking ownership of it.
-    fn post(self: *BridgeServer, peer: Peer, frame: []u8) void {
-        self.outbox.addFrame(peer, frame);
-    }
-
     fn sendAck(self: *BridgeServer, peer: Peer, token: u32) void {
-        self.post(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, "", false) catch return);
+        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, "", false) catch return);
     }
 
     fn sendError(self: *BridgeServer, peer: Peer, token: u32, message: []const u8) void {
-        self.post(peer, wire.encodeReply(self.allocator, token, wire.StatusError, message, false) catch return);
+        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusError, message, false) catch return);
     }
 
     fn sendResult(self: *BridgeServer, peer: Peer, token: u32, payload: []const u8) void {
-        self.post(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, payload, true) catch return);
+        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, payload, true) catch return);
     }
 
     /// Queue a message for every page. Safe to call from any thread.
@@ -291,7 +275,7 @@ pub const BridgeServer = struct {
         }
         log_mod.logger.info("Bridge client authenticated successfully", .{});
         self.blobs.sweepExpired();
-        return self.buildManifest();
+        return manifest_mod.build(self);
     }
 
     // -----------------------------------------------------------------------
@@ -305,16 +289,8 @@ pub const BridgeServer = struct {
         self.builtin = b;
     }
 
-    pub fn functionList(self: *const BridgeServer, allocator: std.mem.Allocator) ![]FunctionInfo {
-        return caller.listFunctions(allocator, self.native, self.builtin);
-    }
-
     pub fn functionAllowed(self: *const BridgeServer, name: []const u8) bool {
         return caller.isAllowed(self.builtin, &self.permissions, name);
-    }
-
-    pub fn buildManifest(self: *BridgeServer) ![]u8 {
-        return manifest_mod.build(self);
     }
 };
 

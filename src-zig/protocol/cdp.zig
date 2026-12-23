@@ -46,7 +46,6 @@ pub const AttachToTargetResult = struct {
 
 pub const AddScriptParams = struct {
     source: []const u8,
-    worldName: ?[]const u8 = null,
     runImmediately: bool = true,
 };
 
@@ -96,20 +95,12 @@ pub const CdpSession = struct {
             .params = params,
         };
 
-        const req_json = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(req, .{ .emit_null_optional_fields = false })});
+        // Null-terminated JSON request
+        const req_json = try std.fmt.allocPrintSentinel(self.allocator, "{f}", .{std.json.fmt(req, .{ .emit_null_optional_fields = false })}, 0);
         defer self.allocator.free(req_json);
 
         const p = &self.pipe;
-        // Write null-terminated JSON request
-        const req_with_null = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{req_json});
-        defer self.allocator.free(req_with_null);
-
-        var written: usize = 0;
-        while (written < req_with_null.len) {
-            const n = platform.handle.write(p.write_fd, req_with_null[written..]) catch return error.ConnectionClosed;
-            if (n == 0) return error.ConnectionClosed;
-            written += n;
-        }
+        platform.handle.writeAll(p.write_fd, req_json[0 .. req_json.len + 1]) catch return error.ConnectionClosed;
 
         // Read until null byte, matching id
         var temp_buf: [4096]u8 = undefined;
@@ -157,10 +148,7 @@ pub const CdpSession = struct {
 
 pub const EvaluateParams = struct {
     expression: []const u8,
-    includeCommandLineAPI: bool = false,
-    silent: bool = false,
     returnByValue: bool = false,
-    generatePreview: bool = false,
     userGesture: bool = true,
     awaitPromise: bool = false,
 };

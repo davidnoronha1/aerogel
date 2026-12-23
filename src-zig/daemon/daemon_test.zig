@@ -303,7 +303,7 @@ test "daemon: window close and app unload revoke file grants" {
         defer r.deinit(alloc);
         try std.testing.expectEqual(.not_found, r.status);
     }
-    try std.testing.expectEqual(@as(usize, 0), app_a.files.count());
+    try std.testing.expectEqual(@as(usize, 0), app_a.files.grants.count());
 }
 
 test "daemon: launch-argument files are granted and exposed in launchArgs" {
@@ -518,7 +518,7 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
     try std.testing.expectEqual(@as(usize, 1), d.idle_timer.active_windows);
     try std.testing.expect(!d.idle_timer.shouldExit(100_000));
 
-    const open_line = (try protocol.readLineFd(alloc, client_fd, 4096)).?;
+    const open_line = (try protocol.readLineFd(alloc, client_fd, 4096, null)).?;
     defer alloc.free(open_line);
     const open_parsed = try std.json.parseFromSlice(protocol.ClientResponse, alloc, open_line, .{ .ignore_unknown_fields = true });
     defer open_parsed.deinit();
@@ -530,8 +530,8 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
     try std.testing.expectEqual(@as(usize, 0), d.external_windows.items.len);
     try std.testing.expectEqual(@as(usize, 0), d.idle_timer.active_windows);
 
-    const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096)).?;
+    const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096, null)).?;
     defer alloc.free(closed_line);
     try std.testing.expectEqualStrings("{\"event\":\"closed\"}", closed_line);
-    try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096));
+    try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096, null));
 }

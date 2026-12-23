@@ -14,6 +14,7 @@ const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const wrapper_mod = @import("../browser/wrapper.zig");
+const cdp = @import("../protocol/cdp.zig");
 
 pub const EventHandler = struct {
     ctx: *anyopaque,
@@ -39,8 +40,15 @@ pub const EventHandler = struct {
 const RawEnvelope = struct {
     id: ?u32 = null,
     method: ?[]const u8 = null,
-    params: ?std.json.Value = null,
+    params: ?EventParams = null,
     sessionId: ?[]const u8 = null,
+};
+
+/// The parameters of the `Target.*` events the daemon reads.
+const EventParams = struct {
+    targetId: ?[]const u8 = null,
+    sessionId: []const u8 = "",
+    targetInfo: cdp.TargetInfo = .{},
 };
 
 pub const CdpHost = struct {
@@ -71,8 +79,7 @@ pub const CdpHost = struct {
     }
 
     pub fn readFd(self: *const CdpHost) ?platform.Handle {
-        if (!self.alive or !platform.handle.isValid(self.read_fd)) return null;
-        return self.read_fd;
+        return if (self.isAlive()) self.read_fd else null;
     }
 
     /// Spawn Chromium with `--remote-debugging-pipe` and attach without extra threads.
@@ -93,9 +100,7 @@ pub const CdpHost = struct {
 
         const browser_path = blk: {
             if (browser_path_override) |bp| break :blk try a.dupe(u8, bp);
-            const found = try platform.browser.findBrowser(a, self.io, .chrome, environ);
-            if (found) |f| break :blk f.path;
-            return error.BrowserNotFound;
+            break :blk try platform.browser.findBrowser(a, self.io, environ) orelse return error.BrowserNotFound;
         };
 
         if (self.browser_path) |old| self.allocator.free(old);
@@ -116,14 +121,11 @@ pub const CdpHost = struct {
             try browser_argv.appendSlice(a, extra);
         }
 
-        const spawn_argv = try wrapper_mod.prependArgv(a, browser_wrapper, browser_argv.items);
-        if (browser_wrapper) |w| {
-            if (w.len > 0) {
-                const wrap_str = try wrapper_mod.formatArgv(a, w);
-                log_mod.logger.info("Daemon spawning Chromium via wrapper {s}: {s} --user-data-dir={s}", .{ wrap_str, browser_path, profile_dir });
-            } else {
-                log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
-            }
+        const spawn_argv = try std.mem.concat(a, []const u8, &.{ browser_wrapper orelse &.{}, browser_argv.items });
+        const wrapper = browser_wrapper orelse &.{};
+        if (wrapper.len > 0) {
+            const wrap_str = try wrapper_mod.formatArgv(a, wrapper);
+            log_mod.logger.info("Daemon spawning Chromium via wrapper {s}: {s} --user-data-dir={s}", .{ wrap_str, browser_path, profile_dir });
         } else {
             log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
         }
@@ -178,24 +180,26 @@ pub const CdpHost = struct {
         }
     }
 
-    /// Read all currently available bytes from the CDP pipe and dispatch events.
-    pub fn pumpReadable(self: *CdpHost) void {
-        if (!self.alive or !platform.handle.isValid(self.read_fd)) return;
-
+    /// Append everything the pipe has ready to `read_buf`.
+    fn drain(self: *CdpHost) error{ ConnectionClosed, OutOfMemory }!void {
         var temp: [8192]u8 = undefined;
         while (true) {
             const n = platform.handle.read(self.read_fd, &temp) catch |err| {
-                if (err == error.WouldBlock) break;
-                self.markDisconnected();
-                return;
+                if (err == error.WouldBlock) return;
+                return error.ConnectionClosed;
             };
-            if (n == 0) {
-                self.markDisconnected();
-                return;
-            }
-            self.read_buf.appendSlice(self.allocator, temp[0..@intCast(n)]) catch return;
+            if (n == 0) return error.ConnectionClosed;
+            try self.read_buf.appendSlice(self.allocator, temp[0..@intCast(n)]);
         }
+    }
 
+    /// Read all currently available bytes from the CDP pipe and dispatch events.
+    pub fn pumpReadable(self: *CdpHost) void {
+        if (!self.isAlive()) return;
+        self.drain() catch |err| {
+            if (err == error.ConnectionClosed) self.markDisconnected();
+            return;
+        };
         while (std.mem.indexOfScalar(u8, self.read_buf.items, 0) != null) {
             _ = self.extractMessage(null);
         }
@@ -244,39 +248,23 @@ pub const CdpHost = struct {
 
         const method = parsed.value.method orelse return null;
         const params = parsed.value.params orelse return null;
-        if (params != .object) return null;
-
         if (std.mem.eql(u8, method, "Target.targetDestroyed")) {
-            if (params.object.get("targetId")) |tid_val| {
-                if (tid_val == .string) {
-                    self.events.on_target_destroyed(self.events.ctx, tid_val.string);
-                }
-            }
+            if (params.targetId) |tid| self.events.on_target_destroyed(self.events.ctx, tid);
         } else if (std.mem.eql(u8, method, "Target.detachedFromTarget")) {
-            const sid = if (params.object.get("sessionId")) |v| (if (v == .string) v.string else "") else "";
-            const tid: ?[]const u8 = if (params.object.get("targetId")) |v| (if (v == .string) v.string else null) else null;
-            if (sid.len > 0) {
-                self.events.on_target_detached(self.events.ctx, sid, tid);
+            if (params.sessionId.len > 0) {
+                self.events.on_target_detached(self.events.ctx, params.sessionId, params.targetId);
             }
         } else if (std.mem.eql(u8, method, "Target.attachedToTarget")) {
             if (self.events.on_target_attached) |cb| {
-                const child_sid = if (params.object.get("sessionId")) |v| (if (v == .string) v.string else "") else "";
-                const info = if (params.object.get("targetInfo")) |v| (if (v == .object) v.object else null) else null;
-                const tid = if (info) |ti| (if (ti.get("targetId")) |v| (if (v == .string) v.string else "") else "") else "";
-                const ttype = if (info) |ti| (if (ti.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
-                if (child_sid.len > 0 and tid.len > 0) {
-                    cb(self.events.ctx, parsed.value.sessionId, child_sid, tid, ttype);
+                const info = params.targetInfo;
+                if (params.sessionId.len > 0 and info.targetId.len > 0) {
+                    cb(self.events.ctx, parsed.value.sessionId, params.sessionId, info.targetId, info.type);
                 }
             }
         } else if (std.mem.eql(u8, method, "Target.targetCreated") or std.mem.eql(u8, method, "Target.targetInfoChanged")) {
             if (self.events.on_target_info) |cb| {
-                const info = if (params.object.get("targetInfo")) |v| (if (v == .object) v.object else null) else null;
-                const tid = if (info) |ti| (if (ti.get("targetId")) |v| (if (v == .string) v.string else "") else "") else "";
-                const ttype = if (info) |ti| (if (ti.get("type")) |v| (if (v == .string) v.string else "") else "") else "";
-                const url = if (info) |ti| (if (ti.get("url")) |v| (if (v == .string) v.string else "") else "") else "";
-                if (tid.len > 0) {
-                    cb(self.events.ctx, tid, ttype, url);
-                }
+                const info = params.targetInfo;
+                if (info.targetId.len > 0) cb(self.events.ctx, info.targetId, info.type, info.url);
             }
         }
         return null;
@@ -307,18 +295,10 @@ pub const CdpHost = struct {
         }
         try req_buf.appendSlice(self.allocator, "}\x00");
 
-        var off: usize = 0;
-        while (off < req_buf.items.len) {
-            const n = platform.handle.write(self.write_fd, req_buf.items[off..]) catch {
-                self.markDisconnected();
-                return error.ConnectionClosed;
-            };
-            if (n == 0) {
-                self.markDisconnected();
-                return error.ConnectionClosed;
-            }
-            off += @intCast(n);
-        }
+        platform.handle.writeAll(self.write_fd, req_buf.items) catch {
+            self.markDisconnected();
+            return error.ConnectionClosed;
+        };
         return id;
     }
 
@@ -337,6 +317,11 @@ pub const CdpHost = struct {
         return self.sendAsync(method, session_id, params_json);
     }
 
+    /// Ask the browser to close a target, without waiting for the reply.
+    pub fn closeTarget(self: *CdpHost, target_id: []const u8) !void {
+        _ = try self.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{ .targetId = target_id });
+    }
+
     /// Send a raw CDP command and wait for its matching response synchronously.
     /// Safe ONLY for browser-scoped commands that never trigger HTTP requests back
     /// to this daemon (e.g. `Browser.getVersion` during startup). For window
@@ -352,7 +337,6 @@ pub const CdpHost = struct {
         const id = try self.sendAsync(method, session_id, params_json);
 
         const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(timeout_ms));
-        var temp: [8192]u8 = undefined;
         while (true) {
             // Check already-buffered messages first.
             while (std.mem.indexOfScalar(u8, self.read_buf.items, 0) != null) {
@@ -371,19 +355,20 @@ pub const CdpHost = struct {
             };
             if (prc == 0) continue;
 
-            while (true) {
-                const n = platform.handle.read(self.read_fd, &temp) catch |err| {
-                    if (err == error.WouldBlock) break;
-                    self.markDisconnected();
-                    return error.ConnectionClosed;
-                };
-                if (n == 0) {
-                    self.markDisconnected();
-                    return error.ConnectionClosed;
-                }
-                try self.read_buf.appendSlice(self.allocator, temp[0..@intCast(n)]);
-            }
+            self.drain() catch |err| {
+                if (err == error.ConnectionClosed) self.markDisconnected();
+                return err;
+            };
         }
+    }
+
+    /// Whether `pid` exits within `tries` waits of 50 ms.
+    fn waitExited(pid: platform.process.Pid, tries: usize) bool {
+        for (0..tries) |_| {
+            if (platform.process.hasExited(pid)) return true;
+            time_mod.sleepMs(50);
+        }
+        return platform.process.hasExited(pid);
     }
 
     pub fn shutdown(self: *CdpHost) void {
@@ -393,24 +378,9 @@ pub const CdpHost = struct {
                 self.allocator.free(r);
             } else |_| {}
         }
-        if (self.pid != platform.process.no_pid) {
-            const proc = platform.process;
-            var waited: usize = 0;
-            while (waited < 30) : (waited += 1) {
-                if (proc.hasExited(self.pid)) break;
-                time_mod.sleepMs(50);
-            }
-            if (!proc.hasExited(self.pid)) {
-                proc.terminate(self.pid);
-                waited = 0;
-                while (waited < 20) : (waited += 1) {
-                    if (proc.hasExited(self.pid)) break;
-                    time_mod.sleepMs(50);
-                }
-                if (!proc.hasExited(self.pid)) {
-                    proc.forceKill(self.pid);
-                }
-            }
+        if (self.pid != platform.process.no_pid and !waitExited(self.pid, 30)) {
+            platform.process.terminate(self.pid);
+            if (!waitExited(self.pid, 20)) platform.process.forceKill(self.pid);
         }
         self.alive = false;
         self.cleanupDead();

@@ -35,7 +35,7 @@ pub const Options = struct {
     browser: ?[]const u8 = null,
 };
 
-const default_browser = "/usr/bin/chromium";
+const default_browser = pwa_install.default_browser;
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, opts: Options) !void {
     const dir = opts.dir orelse return usage("--dir is required");
@@ -73,7 +73,7 @@ fn serveWindow(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, wanted
     const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{profile});
     const app_arg = try std.fmt.allocPrint(allocator, "--app={s}", .{url});
     const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.quiet ++ [_][]const u8{ "--new-window", app_arg };
-    try platform.process.spawnDetached(allocator, browser, &argv, log_path);
+    _ = try platform.process.spawnBackground(allocator, browser, &argv, log_path);
 
     // Chromium keeps SingletonLock (a link to "<host>-<pid>") while a browser runs on the profile.
     // That pid is the one to wait for: it is the window's process even when our own child handed
@@ -97,7 +97,7 @@ const OpenFileOptions = struct {
 fn openFile(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, opts: OpenFileOptions) !void {
     const real = try std.Io.Dir.cwd().realPathFileAlloc(io, opts.file, allocator);
     const origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{opts.port});
-    const manifest_id = try pwa.resolveManifestId(allocator, origin, "/");
+    const manifest_id = try pwa.manifestIdFor(allocator, origin);
 
     // Install every time: it keeps the app id and brings the cached app up to date with `dir`.
     // The install step refuses a busy port with its own error.
@@ -118,7 +118,7 @@ fn openFile(allocator: std.mem.Allocator, io: std.Io, environ: *const std.proces
     const id_arg = try std.fmt.allocPrint(allocator, "--app-id={s}", .{app_id});
     const log_path = try std.fmt.allocPrint(allocator, "{s}/aerogel-app.log", .{opts.profile});
     const argv = [_][]const u8{ opts.browser, udir_arg, id_arg, real };
-    try platform.process.spawnDetached(allocator, opts.browser, &argv, log_path);
+    _ = try platform.process.spawnBackground(allocator, opts.browser, &argv, log_path);
 }
 
 /// The pid in SingletonLock ("<host>-<pid>"), or null if there is no live holder in `timeout_ms`.

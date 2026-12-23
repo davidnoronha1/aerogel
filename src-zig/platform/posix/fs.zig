@@ -100,10 +100,6 @@ pub fn fchmod(fd: c.fd_t, mode: u32) error{ ChmodFailed, Unsupported }!void {
     if (c.fchmod(fd, @intCast(mode)) != 0) return error.ChmodFailed;
 }
 
-pub fn chmod(path: [*:0]const u8, mode: u32) error{ ChmodFailed, Unsupported }!void {
-    if (c.chmod(path, @intCast(mode)) != 0) return error.ChmodFailed;
-}
-
 pub fn canonicalize(path: [*:0]const u8, out: *fs.PathBuf) error{ FileNotFound, Unsupported }![:0]const u8 {
     const p = c.realpath(path, out) orelse return error.FileNotFound;
     return std.mem.span(p);

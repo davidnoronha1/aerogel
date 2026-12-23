@@ -179,7 +179,6 @@ const Task = struct {
 };
 
 const Conn = struct {
-    sock: socket_mod.Socket,
     fd: platform.Handle,
     phase: Phase = .head,
     closed: bool = false,
@@ -365,13 +364,8 @@ pub const Engine = struct {
                 platform.handle.close(fd);
                 continue;
             };
-            // Handlers only read the handle from `sock` (WebSocket upgrade).
-            const sock: socket_mod.Socket = .{ .stream = .{ .socket = .{
-                .handle = fd,
-                .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) },
-            } } };
             const now = self.nowMs();
-            c.* = .{ .sock = sock, .fd = fd, .deadline_ms = now + self.header_timeout_ms, .idle_since_ms = now };
+            c.* = .{ .fd = fd, .deadline_ms = now + self.header_timeout_ms, .idle_since_ms = now };
             self.conns.append(self.allocator, c) catch {
                 self.allocator.destroy(c);
                 platform.handle.close(fd);
@@ -671,7 +665,7 @@ pub const Engine = struct {
             .server = self.server,
             .arena = arena,
             .http = &http_req,
-            .sock = c.sock,
+            .fd = c.fd,
             .keep_alive = reusable(c.head) and c.input_done,
             .gzipped = c.gzip,
         };

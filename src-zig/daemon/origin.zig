@@ -20,7 +20,7 @@ fn isDnsLabelChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-';
 }
 
-fn isCleanDnsLabel(s: []const u8) bool {
+pub fn isCleanDnsLabel(s: []const u8) bool {
     if (s.len == 0 or s.len > MAX_LABEL_LEN) return false;
     if (s[0] == '-' or s[s.len - 1] == '-') return false;
     for (s) |c| {
@@ -126,17 +126,12 @@ pub fn extractLocalhostSlug(hostname: []const u8) ?[]const u8 {
     return slug;
 }
 
-/// Route a raw HTTP `Host` header + daemon port to an app slug.
-/// Enforces that if a port is present (or always when `require_port` is true),
-/// it matches `expected_port`.
-pub fn routeHostToSlug(raw_host_header: ?[]const u8, expected_port: u16, require_port: bool) ?[]const u8 {
+/// Route a raw HTTP `Host` header to an app slug. The header must carry
+/// `expected_port`.
+pub fn routeHostToSlug(raw_host_header: ?[]const u8, expected_port: u16) ?[]const u8 {
     const raw = raw_host_header orelse return null;
     const parts = parseHostHeader(raw) orelse return null;
-    if (parts.port) |p| {
-        if (p != expected_port) return null;
-    } else if (require_port) {
-        return null;
-    }
+    if (parts.port != expected_port) return null;
     return extractLocalhostSlug(parts.host);
 }
 
@@ -203,11 +198,10 @@ test "origin: parseHostHeader and extractLocalhostSlug" {
 }
 
 test "origin: routeHostToSlug enforces port and subdomain" {
-    try std.testing.expectEqualStrings("app-a", routeHostToSlug("app-a.localhost:12345", 12345, true).?);
-    try std.testing.expect(routeHostToSlug("app-a.localhost:9999", 12345, true) == null);
-    try std.testing.expect(routeHostToSlug("app-a.localhost", 12345, true) == null);
-    try std.testing.expectEqualStrings("app-a", routeHostToSlug("app-a.localhost", 12345, false).?);
-    try std.testing.expect(routeHostToSlug("localhost:12345", 12345, true) == null);
-    try std.testing.expect(routeHostToSlug("127.0.0.1:12345", 12345, true) == null);
-    try std.testing.expect(routeHostToSlug("sub.app-a.localhost:12345", 12345, true) == null);
+    try std.testing.expectEqualStrings("app-a", routeHostToSlug("app-a.localhost:12345", 12345).?);
+    try std.testing.expect(routeHostToSlug("app-a.localhost:9999", 12345) == null);
+    try std.testing.expect(routeHostToSlug("app-a.localhost", 12345) == null);
+    try std.testing.expect(routeHostToSlug("localhost:12345", 12345) == null);
+    try std.testing.expect(routeHostToSlug("127.0.0.1:12345", 12345) == null);
+    try std.testing.expect(routeHostToSlug("sub.app-a.localhost:12345", 12345) == null);
 }

@@ -21,12 +21,7 @@ pub fn getPayload(bytes: []const u8) ![]const u8 {
         if (std.mem.eql(u8, trailer_magic, MAGIC_TRAILER)) {
             const payload_len = std.mem.readInt(u64, bytes[bytes.len - 16 .. bytes.len - 8][0..8], .little);
             if (bytes.len >= 16 + payload_len) {
-                const start = bytes.len - 16 - payload_len;
-                const slice = bytes[start .. bytes.len - 16];
-                if (slice.len >= 2 and slice[0] == 0x1f and slice[1] == 0x8b) {
-                    return slice;
-                }
-                return slice;
+                return bytes[bytes.len - 16 - payload_len .. bytes.len - 16];
             }
         }
     }
@@ -106,27 +101,10 @@ pub const PackageReader = struct {
     }
 
     /// Opens self executable as a self-extracting single binary archive.
-    pub fn openSelf(allocator: std.mem.Allocator, io: std.Io) !?PackageReader {
+    pub fn openSelf(allocator: std.mem.Allocator, io: std.Io) ?PackageReader {
         const self_path = std.process.executablePathAlloc(io, allocator) catch return null;
         defer allocator.free(self_path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, self_path, allocator, .limited(500 * 1024 * 1024)) catch return null;
-        defer allocator.free(bytes);
-
-        const payload_slice = getPayload(bytes) catch return null;
-        const tar_data = compress_mod.decompressGzip(allocator, payload_slice) catch return null;
-        errdefer allocator.free(tar_data);
-
-        const entries = readTarEntries(allocator, tar_data) catch {
-            allocator.free(tar_data);
-            return null;
-        };
-
-        return PackageReader{
-            .allocator = allocator,
-            .io = io,
-            .tar_data = tar_data,
-            .entries = entries,
-        };
+        return open(allocator, io, self_path) catch null;
     }
 
     pub fn deinit(self: *PackageReader) void {
@@ -141,15 +119,7 @@ pub const PackageReader = struct {
             self._mem_image = null;
             self._temp_native_path = null;
         } else if (self._temp_native_path) |p| {
-            {
-                if (self.io) |io| {
-                    if (std.fs.path.isAbsolute(p)) {
-                        std.Io.Dir.deleteFileAbsolute(io, p) catch {};
-                    } else {
-                        std.Io.Dir.cwd().deleteFile(io, p) catch {};
-                    }
-                }
-            }
+            if (self.io) |io| std.Io.Dir.cwd().deleteFile(io, p) catch {};
             self.allocator.free(p);
             self._temp_native_path = null;
         }
@@ -161,11 +131,6 @@ pub const PackageReader = struct {
             if (std.mem.eql(u8, e.name, clean)) return e;
         }
         return null;
-    }
-
-    pub fn getEmbeddedConfigJson(self: *PackageReader) !?[]u8 {
-        const entry = self.find("config") orelse return null;
-        return try self.allocator.dupe(u8, entry.content);
     }
 
     pub fn extractNativeLibToTempFile(

@@ -61,14 +61,6 @@ pub const FileIdentity = struct {
         return self.mtime_sec * 1000 + @divTrunc(@as(i64, self.mtime_nsec), 1_000_000);
     }
 
-    pub fn eql(self: FileIdentity, other: FileIdentity) bool {
-        return self.dev == other.dev and
-            self.ino == other.ino and
-            self.size == other.size and
-            self.mtime_sec == other.mtime_sec and
-            self.mtime_nsec == other.mtime_nsec;
-    }
-
     /// Strong ETag derived from (dev, ino, size, mtime_sec, mtime_nsec).
     /// Output is the unquoted hex tag; callers quote it for HTTP headers.
     pub fn formatTag(self: FileIdentity, buf: *[96]u8) []const u8 {
@@ -226,13 +218,6 @@ pub fn isValidToken(token: []const u8) bool {
     return true;
 }
 
-fn generateCsprngToken(io: std.Io) !Token {
-    _ = io;
-    var raw: [16]u8 = undefined;
-    platform.random.fill(&raw) catch return error.RandomFailed;
-    return std.fmt.bytesToHex(raw, .lower);
-}
-
 // ---------------------------------------------------------------------------
 // File system helpers
 // ---------------------------------------------------------------------------
@@ -298,29 +283,12 @@ pub fn probeLaunchPath(allocator: std.mem.Allocator, path: []const u8) !LaunchFi
     };
 }
 
-fn preadAll(fd: pfs.Fd, buf: []u8, offset: u64) !usize {
-    return pfs.preadAll(fd, buf, offset) catch error.ReadFailed;
-}
-
-fn writeAllFd(fd: pfs.Fd, buf: []const u8) !void {
-    return pfs.writeAll(fd, buf) catch error.WriteFailed;
-}
-
-fn copyPrefixToFd(src_fd: pfs.Fd, dst_fd: pfs.Fd, count: u64, scratch: []u8) !void {
-    return pfs.copyRange(src_fd, 0, dst_fd, count, scratch) catch |err| switch (err) {
-        error.UnexpectedEof => error.UnexpectedEof,
-        error.ReadFailed => error.ReadFailed,
-        error.WriteFailed => error.WriteFailed,
-        else => error.CopyFailed,
-    };
-}
-
 fn hashPrefixSha256(fd: pfs.Fd, length: u64, scratch: []u8) ![64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var offset: u64 = 0;
     while (offset < length) {
         const to_read: usize = @intCast(@min(length - offset, scratch.len));
-        const n = try preadAll(fd, scratch[0..to_read], offset);
+        const n = pfs.preadAll(fd, scratch[0..to_read], offset) catch return error.ReadFailed;
         if (n == 0) return error.UnexpectedEof;
         hasher.update(scratch[0..n]);
         offset += n;
@@ -328,10 +296,6 @@ fn hashPrefixSha256(fd: pfs.Fd, length: u64, scratch: []u8) ![64]u8 {
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
-}
-
-fn fsyncDir(dir_z: [*:0]const u8) void {
-    pfs.syncDir(dir_z);
 }
 
 // ---------------------------------------------------------------------------
@@ -350,26 +314,29 @@ pub fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
             std.mem.eql(u8, expected_origin[loopback.len..], origin_val[localhost.len..]));
 }
 
+fn writeHeaderLines(out: *std.Io.Writer, headers: []const std.http.Header) !void {
+    for (headers) |h| try out.print("{s}: {s}\r\n", .{ h.name, h.value });
+    try out.writeAll("\r\n");
+}
+
+fn reasonPhrase(status: u16) []const u8 {
+    const st: std.http.Status = @fromBackingInt(@intCast(status));
+    return st.phrase() orelse "";
+}
+
 fn writeRawHeadResponse(
     res: anytype,
     status: u16,
-    reason: []const u8,
     content_length: u64,
     headers: []const std.http.Header,
 ) !void {
     if (res.sent) return error.ResponseAlreadySent;
     res.sent = true;
     const out = res.http.server.out;
-    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
+    try out.print("HTTP/1.1 {d} {s}\r\n", .{ status, reasonPhrase(status) });
     if (!res.keep_alive) try out.writeAll("connection: close\r\n");
     try out.print("content-length: {d}\r\n", .{content_length});
-    for (headers) |h| {
-        try out.writeAll(h.name);
-        try out.writeAll(": ");
-        try out.writeAll(h.value);
-        try out.writeAll("\r\n");
-    }
-    try out.writeAll("\r\n");
+    try writeHeaderLines(out, headers);
     try out.flush();
 }
 
@@ -384,16 +351,9 @@ pub const RawResponse = struct {
     pub fn sendWithHeaderSlice(self: *RawResponse, status: u16, body: []const u8, headers: []const std.http.Header) !void {
         if (self.sent) return error.ResponseAlreadySent;
         self.sent = true;
-        const st: std.http.Status = @fromBackingInt(@intCast(status));
         const close = if (self.keep_alive and status < 400) "" else "connection: close\r\n";
-        try self.out.print("HTTP/1.1 {d} {s}\r\n{s}content-length: {d}\r\n", .{ status, st.phrase() orelse "", close, body.len });
-        for (headers) |h| {
-            try self.out.writeAll(h.name);
-            try self.out.writeAll(": ");
-            try self.out.writeAll(h.value);
-            try self.out.writeAll("\r\n");
-        }
-        try self.out.writeAll("\r\n");
+        try self.out.print("HTTP/1.1 {d} {s}\r\n{s}content-length: {d}\r\n", .{ status, reasonPhrase(status), close, body.len });
+        try writeHeaderLines(self.out, headers);
         try self.out.writeAll(body);
     }
 
@@ -402,6 +362,15 @@ pub const RawResponse = struct {
         try self.sendWithHeaderSlice(status, body, &hdrs);
     }
 };
+
+/// The headers every cross-origin reply needs; nothing without an allowed origin.
+/// `expose` names the response headers the page may read.
+fn appendCors(headers: *std.ArrayList(std.http.Header), cors_origin: ?[]const u8, expose: ?[]const u8) void {
+    const origin = cors_origin orelse return;
+    headers.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Origin", .value = origin });
+    if (expose) |names| headers.appendAssumeCapacity(.{ .name = "Access-Control-Expose-Headers", .value = names });
+    headers.appendAssumeCapacity(.{ .name = "Vary", .value = "Origin" });
+}
 
 // ---------------------------------------------------------------------------
 // Grant table and request handling
@@ -463,7 +432,9 @@ pub const FileGrants = struct {
         const base_slice = std.fs.path.basename(real_slice);
         const ct = mime.getMimeType(std.fs.path.extension(base_slice));
 
-        const token = try generateCsprngToken(self.io);
+        var raw: [16]u8 = undefined;
+        platform.random.fill(&raw) catch return error.RandomFailed;
+        const token: Token = std.fmt.bytesToHex(raw, .lower);
         const key_owned = try self.allocator.dupe(u8, &token);
         errdefer self.allocator.free(key_owned);
         const path_owned = try self.allocator.dupeSentinel(u8, real_slice, 0);
@@ -533,13 +504,6 @@ pub const FileGrants = struct {
             } else break;
         }
         return removed;
-    }
-
-    /// Number of live grants (diagnostics/tests).
-    pub fn count(self: *FileGrants) usize {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        return self.grants.count();
     }
 
     pub fn revokeAll(self: *FileGrants) void {
@@ -617,23 +581,16 @@ pub const FileGrants = struct {
         }
 
         if (std.mem.eql(u8, req.method, "OPTIONS")) {
-            var hdrs: [6]std.http.Header = undefined;
-            var n: usize = 0;
-            if (cors_origin) |co| {
-                hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-                n += 1;
-                hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-                n += 1;
-            }
-            hdrs[n] = .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, PUT, OPTIONS" };
-            n += 1;
-            hdrs[n] = .{ .name = "Access-Control-Allow-Headers", .value = "Range, If-Range, If-Match, If-None-Match, Content-Type, X-Aerogel-Base-Length, X-Aerogel-Base-Sha256, X-Aerogel-Force" };
-            n += 1;
-            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, Content-Range, Content-Length, Accept-Ranges, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
-            n += 1;
-            hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-            n += 1;
-            try res.sendWithHeaderSlice(204, "", hdrs[0..n]);
+            var buf: [6]std.http.Header = undefined;
+            var hdrs: std.ArrayList(std.http.Header) = .initBuffer(&buf);
+            appendCors(&hdrs, cors_origin, null);
+            hdrs.appendSliceAssumeCapacity(&.{
+                .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, PUT, OPTIONS" },
+                .{ .name = "Access-Control-Allow-Headers", .value = "Range, If-Range, If-Match, If-None-Match, Content-Type, X-Aerogel-Base-Length, X-Aerogel-Base-Sha256, X-Aerogel-Force" },
+                .{ .name = "Access-Control-Expose-Headers", .value = "ETag, Content-Range, Content-Length, Accept-Ranges, X-Aerogel-Size, X-Aerogel-Mtime-Ms" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            });
+            try res.sendWithHeaderSlice(204, "", hdrs.items);
             return;
         }
 
@@ -645,7 +602,7 @@ pub const FileGrants = struct {
 
         if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
             const is_head = std.mem.eql(u8, req.method, "HEAD");
-            return self.serveGetOrHead(req, res, &snap, is_head, cors_origin);
+            return serveGetOrHead(req, res, &snap, is_head, cors_origin);
         }
         if (std.mem.eql(u8, req.method, "PUT")) {
             return self.servePut(req, res, token, &snap, cors_origin);
@@ -653,20 +610,7 @@ pub const FileGrants = struct {
         try res.send(405, "text/plain; charset=utf-8", "Method Not Allowed");
     }
 
-    fn sendConflict(
-        self: *FileGrants,
-        res: anytype,
-        status: u16,
-        err_code: []const u8,
-        current_id: FileIdentity,
-        cors_origin: ?[]const u8,
-    ) !void {
-        _ = self;
-        return sendConflictResponse(res, status, err_code, current_id, cors_origin);
-    }
-
     fn serveGetOrHead(
-        self: *FileGrants,
         req: anytype,
         res: anytype,
         snap: *const GrantSnapshot,
@@ -699,8 +643,8 @@ pub const FileGrants = struct {
         }
 
         // Refuse mixed bytes if the file was modified or replaced externally since grant/save.
-        if (!st.id.eql(snap.identity)) {
-            return self.sendConflict(res, 412, "file_changed", st.id, cors_origin);
+        if (!std.meta.eql(st.id, snap.identity)) {
+            return sendConflictResponse(res, 412, "file_changed", st.id, cors_origin);
         }
 
         var raw_tag: [96]u8 = undefined;
@@ -710,27 +654,20 @@ pub const FileGrants = struct {
 
         if (req.header("If-Match")) |im| {
             if (!etagMatches(im, etag_raw, true)) {
-                return self.sendConflict(res, 412, "etag_mismatch", st.id, cors_origin);
+                return sendConflictResponse(res, 412, "etag_mismatch", st.id, cors_origin);
             }
         }
 
         if (req.header("If-None-Match")) |inm| {
             if (etagMatches(inm, etag_raw, false)) {
-                var hdrs: [5]std.http.Header = undefined;
-                var n: usize = 0;
-                hdrs[n] = .{ .name = "ETag", .value = etag_q };
-                n += 1;
-                hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-                n += 1;
-                if (cors_origin) |co| {
-                    hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-                    n += 1;
-                    hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag" };
-                    n += 1;
-                    hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-                    n += 1;
-                }
-                try res.sendWithHeaderSlice(304, "", hdrs[0..n]);
+                var buf: [5]std.http.Header = undefined;
+                var hdrs: std.ArrayList(std.http.Header) = .initBuffer(&buf);
+                hdrs.appendSliceAssumeCapacity(&.{
+                    .{ .name = "ETag", .value = etag_q },
+                    .{ .name = "Cache-Control", .value = "no-store" },
+                });
+                appendCors(&hdrs, cors_origin, "ETag");
+                try res.sendWithHeaderSlice(304, "", hdrs.items);
                 return;
             }
         }
@@ -746,23 +683,15 @@ pub const FileGrants = struct {
         if (range_res == .unsatisfiable) {
             var cr_buf: [64]u8 = undefined;
             const cr = std.fmt.bufPrint(&cr_buf, "bytes */{d}", .{st.id.size}) catch "bytes */*";
-            var hdrs: [6]std.http.Header = undefined;
-            var n: usize = 0;
-            hdrs[n] = .{ .name = "Content-Range", .value = cr };
-            n += 1;
-            hdrs[n] = .{ .name = "ETag", .value = etag_q };
-            n += 1;
-            hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-            n += 1;
-            if (cors_origin) |co| {
-                hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-                n += 1;
-                hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "Content-Range, ETag" };
-                n += 1;
-                hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-                n += 1;
-            }
-            try res.sendWithHeaderSlice(416, "", hdrs[0..n]);
+            var buf: [6]std.http.Header = undefined;
+            var hdrs: std.ArrayList(std.http.Header) = .initBuffer(&buf);
+            hdrs.appendSliceAssumeCapacity(&.{
+                .{ .name = "Content-Range", .value = cr },
+                .{ .name = "ETag", .value = etag_q },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            });
+            appendCors(&hdrs, cors_origin, "Content-Range, ETag");
+            try res.sendWithHeaderSlice(416, "", hdrs.items);
             return;
         }
 
@@ -782,39 +711,21 @@ pub const FileGrants = struct {
             else => {},
         }
 
-        var hdrs: [10]std.http.Header = undefined;
-        var n: usize = 0;
-        hdrs[n] = .{ .name = "Content-Type", .value = snap.content_type };
-        n += 1;
-        hdrs[n] = .{ .name = "Accept-Ranges", .value = "bytes" };
-        n += 1;
-        hdrs[n] = .{ .name = "ETag", .value = etag_q };
-        n += 1;
-        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-        n += 1;
-        hdrs[n] = .{ .name = "X-Content-Type-Options", .value = "nosniff" };
-        n += 1;
-        if (content_range) |cr| {
-            hdrs[n] = .{ .name = "Content-Range", .value = cr };
-            n += 1;
-        }
-        if (cors_origin) |co| {
-            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-            n += 1;
-            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, Content-Range, Content-Length, Accept-Ranges" };
-            n += 1;
-            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-            n += 1;
-        }
+        var buf: [10]std.http.Header = undefined;
+        var hdrs: std.ArrayList(std.http.Header) = .initBuffer(&buf);
+        hdrs.appendSliceAssumeCapacity(&.{
+            .{ .name = "Content-Type", .value = snap.content_type },
+            .{ .name = "Accept-Ranges", .value = "bytes" },
+            .{ .name = "ETag", .value = etag_q },
+            .{ .name = "Cache-Control", .value = "no-store" },
+            .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+        });
+        if (content_range) |cr| hdrs.appendAssumeCapacity(.{ .name = "Content-Range", .value = cr });
+        appendCors(&hdrs, cors_origin, "ETag, Content-Range, Content-Length, Accept-Ranges");
 
-        if (is_head) {
-            const phrase = if (status == 206) "Partial Content" else "OK";
-            return writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
-        }
-
-        // Write the head; the server sends the range (`Response.deferred`).
-        const phrase = if (status == 206) "Partial Content" else "OK";
-        try writeRawHeadResponse(res, status, phrase, length, hdrs[0..n]);
+        try writeRawHeadResponse(res, status, length, hdrs.items);
+        if (is_head) return;
+        // The server sends the range (`Response.deferred`).
         res.deferred = .{ .file = .{ .handle = fd, .offset = start, .length = length } };
         fd_owned = false;
     }
@@ -871,10 +782,10 @@ pub const FileGrants = struct {
 
         if (!force) {
             const im = if_match orelse {
-                return self.sendConflict(res, 412, "if_match_required", st.id, cors_origin);
+                return sendConflictResponse(res, 412, "if_match_required", st.id, cors_origin);
             };
             if (!etagMatches(im, current_etag_raw, true)) {
-                return self.sendConflict(res, 412, "etag_mismatch", st.id, cors_origin);
+                return sendConflictResponse(res, 412, "etag_mismatch", st.id, cors_origin);
             }
         }
 
@@ -891,7 +802,7 @@ pub const FileGrants = struct {
                 return;
             }
             if (base_len > st.id.size) {
-                return self.sendConflict(res, 409, "base_length_exceeds_size", st.id, cors_origin);
+                return sendConflictResponse(res, 409, "base_length_exceeds_size", st.id, cors_origin);
             }
             @memcpy(&want_sha, sha_trimmed);
             append_base_len = base_len;
@@ -912,7 +823,6 @@ pub const FileGrants = struct {
     fn tempErrorText(err: anyerror) []const u8 {
         return switch (err) {
             error.TempPathTooLong => "Temp path too long",
-            error.TempCreateFailed => "Failed to create temp file",
             error.TempExhausted => "Failed to allocate temp file",
             else => "Failed to create temp file",
         };
@@ -951,45 +861,39 @@ pub const FileGrants = struct {
 // Save responses
 // ---------------------------------------------------------------------------
 
-fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {
-    {
-        var new_raw_tag: [96]u8 = undefined;
-        var new_quoted_tag: [98]u8 = undefined;
-        const new_etag_raw = new_st.id.formatTag(&new_raw_tag);
-        const new_etag_q = new_st.id.formatQuoted(&new_quoted_tag);
-        var size_buf: [32]u8 = undefined;
-        var mtime_buf: [32]u8 = undefined;
-        const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{new_st.id.size}) catch "0";
-        const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{new_st.id.mtimeMs()}) catch "0";
-        var resp_buf: [256]u8 = undefined;
-        const resp_body = std.fmt.bufPrint(
-            &resp_buf,
-            "{{\"ok\":true,\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d},\"mode\":{d}}}",
-            .{ new_etag_raw, new_st.id.size, new_st.id.mtimeMs(), new_st.mode },
-        ) catch "{\"ok\":true}";
+/// A save's JSON reply, with the file's current identity in its headers.
+fn sendIdentityJson(
+    res: anytype,
+    status: u16,
+    body: []const u8,
+    id: FileIdentity,
+    cors_origin: ?[]const u8,
+) !void {
+    var quoted_tag: [98]u8 = undefined;
+    var size_buf: [32]u8 = undefined;
+    var mtime_buf: [32]u8 = undefined;
+    var buf: [8]std.http.Header = undefined;
+    var hdrs: std.ArrayList(std.http.Header) = .initBuffer(&buf);
+    hdrs.appendSliceAssumeCapacity(&.{
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "ETag", .value = id.formatQuoted(&quoted_tag) },
+        .{ .name = "X-Aerogel-Size", .value = std.fmt.bufPrint(&size_buf, "{d}", .{id.size}) catch "0" },
+        .{ .name = "X-Aerogel-Mtime-Ms", .value = std.fmt.bufPrint(&mtime_buf, "{d}", .{id.mtimeMs()}) catch "0" },
+        .{ .name = "Cache-Control", .value = "no-store" },
+    });
+    appendCors(&hdrs, cors_origin, "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms");
+    try res.sendWithHeaderSlice(status, body, hdrs.items);
+}
 
-        var hdrs: [8]std.http.Header = undefined;
-        var n: usize = 0;
-        hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
-        n += 1;
-        hdrs[n] = .{ .name = "ETag", .value = new_etag_q };
-        n += 1;
-        hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
-        n += 1;
-        hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
-        n += 1;
-        hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-        n += 1;
-        if (cors_origin) |co| {
-            hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-            n += 1;
-            hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
-            n += 1;
-            hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-            n += 1;
-        }
-        try res.sendWithHeaderSlice(200, resp_body, hdrs[0..n]);
-    }
+fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {
+    var raw_tag: [96]u8 = undefined;
+    var body_buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "{{\"ok\":true,\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d},\"mode\":{d}}}",
+        .{ new_st.id.formatTag(&raw_tag), new_st.id.size, new_st.id.mtimeMs(), new_st.mode },
+    ) catch "{\"ok\":true}";
+    try sendIdentityJson(res, 200, body, new_st.id, cors_origin);
 }
 
 fn sendConflictResponse(
@@ -1000,41 +904,13 @@ fn sendConflictResponse(
     cors_origin: ?[]const u8,
 ) !void {
     var raw_tag: [96]u8 = undefined;
-    var quoted_tag: [98]u8 = undefined;
-    const etag_raw = current_id.formatTag(&raw_tag);
-    const etag_q = current_id.formatQuoted(&quoted_tag);
-    var size_buf: [32]u8 = undefined;
-    var mtime_buf: [32]u8 = undefined;
-    const size_s = std.fmt.bufPrint(&size_buf, "{d}", .{current_id.size}) catch "0";
-    const mtime_s = std.fmt.bufPrint(&mtime_buf, "{d}", .{current_id.mtimeMs()}) catch "0";
     var body_buf: [256]u8 = undefined;
     const body = std.fmt.bufPrint(
         &body_buf,
         "{{\"ok\":false,\"error\":\"{s}\",\"etag\":\"{s}\",\"size\":{d},\"mtimeMs\":{d}}}",
-        .{ err_code, etag_raw, current_id.size, current_id.mtimeMs() },
+        .{ err_code, current_id.formatTag(&raw_tag), current_id.size, current_id.mtimeMs() },
     ) catch "{\"ok\":false,\"error\":\"conflict\"}";
-
-    var hdrs: [8]std.http.Header = undefined;
-    var n: usize = 0;
-    hdrs[n] = .{ .name = "Content-Type", .value = "application/json" };
-    n += 1;
-    hdrs[n] = .{ .name = "ETag", .value = etag_q };
-    n += 1;
-    hdrs[n] = .{ .name = "X-Aerogel-Size", .value = size_s };
-    n += 1;
-    hdrs[n] = .{ .name = "X-Aerogel-Mtime-Ms", .value = mtime_s };
-    n += 1;
-    hdrs[n] = .{ .name = "Cache-Control", .value = "no-store" };
-    n += 1;
-    if (cors_origin) |co| {
-        hdrs[n] = .{ .name = "Access-Control-Allow-Origin", .value = co };
-        n += 1;
-        hdrs[n] = .{ .name = "Access-Control-Expose-Headers", .value = "ETag, X-Aerogel-Size, X-Aerogel-Mtime-Ms" };
-        n += 1;
-        hdrs[n] = .{ .name = "Vary", .value = "Origin" };
-        n += 1;
-    }
-    try res.sendWithHeaderSlice(status, body, hdrs[0..n]);
+    try sendIdentityJson(res, status, body, current_id, cors_origin);
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,7 +1038,7 @@ pub const UploadJob = struct {
                     self.stage = .finished;
                     return;
                 }
-                copyPrefixToFd(self.orig_fd, self.tmp_fd, base_len, scratch) catch {
+                pfs.copyRange(self.orig_fd, 0, self.tmp_fd, base_len, scratch) catch {
                     return self.fail(500, "Failed to copy base file");
                 };
                 self.stage = .receive;
@@ -1174,7 +1050,7 @@ pub const UploadJob = struct {
                 self.tmp_open = false;
                 pfs.atomicReplace(self.tmp_path.ptr, self.target_path.ptr) catch return self.fail(500, "rename failed");
                 self.renamed = true;
-                fsyncDir(self.dir_path.ptr);
+                pfs.syncDir(self.dir_path.ptr);
                 self.outcome = .ok;
                 self.stage = .finished;
             },
@@ -1328,7 +1204,7 @@ test "files: scoped grants revoke per scope and revokeAll clears everything" {
     defer alloc.free(win1.path);
     const win2 = try reg.grantWithInfoScoped(file_abs, .{ .read = true }, 8);
     defer alloc.free(win2.path);
-    try std.testing.expectEqual(@as(usize, 3), reg.count());
+    try std.testing.expectEqual(@as(usize, 3), reg.grants.count());
 
     try std.testing.expectEqual(@as(usize, 1), reg.revokeScope(7));
     try std.testing.expect(reg.snapshot(&win1.token) == null);
@@ -1340,12 +1216,12 @@ test "files: scoped grants revoke per scope and revokeAll clears everything" {
         var s = reg.snapshot(&app_tok) orelse return error.TestUnexpectedResult;
         defer s.deinit(alloc);
     }
-    try std.testing.expectEqual(@as(usize, 2), reg.count());
+    try std.testing.expectEqual(@as(usize, 2), reg.grants.count());
 
     // Scope 0 is the app-wide/default scope; revoking it is explicit.
     try std.testing.expectEqual(@as(usize, 0), reg.revokeScope(99));
     reg.revokeAll();
-    try std.testing.expectEqual(@as(usize, 0), reg.count());
+    try std.testing.expectEqual(@as(usize, 0), reg.grants.count());
 }
 
 test "files: probeLaunchPath resolves and validates client-readable files" {
@@ -1385,7 +1261,7 @@ test "files: probeLaunchPath resolves and validates client-readable files" {
     try std.testing.expectEqualStrings(probe.path, link_probe.path);
 }
 
-test "files: prefix sha256 verification and copyPrefixToFd" {
+test "files: prefix sha256 verification and prefix copy" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1412,8 +1288,8 @@ test "files: prefix sha256 verification and copyPrefixToFd" {
     try std.testing.expectEqualStrings(&exp_hex, &got_hex);
 
     const dfd = try pfs.createExclusive(dst_path.ptr, 0o644);
-    try copyPrefixToFd(sfd, dfd, 16, scratch);
-    try writeAllFd(dfd, "NEW");
+    try pfs.copyRange(sfd, 0, dfd, 16, scratch);
+    try pfs.writeAll(dfd, "NEW");
     pfs.close(dfd);
 
     const out = try tmp.dir.readFileAlloc(io, "dst.bin", alloc, .limited(1024));

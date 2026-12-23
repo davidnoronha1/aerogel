@@ -31,12 +31,10 @@ pub fn encodeReply(allocator: std.mem.Allocator, token: u32, status: u16, payloa
     defer if (compressed) |b| allocator.free(b);
 
     if (compress and payload.len > CompressionThreshold) {
-        if (compress_mod.tryCompressGzip(allocator, payload)) |gz| {
+        if (compress_mod.tryCompressGzip(allocator, &.{payload})) |gz| {
             compressed = gz;
-            if (gz.len < payload.len) {
-                flags |= FlagCompressed;
-                body = gz;
-            }
+            flags |= FlagCompressed;
+            body = gz;
         }
     }
 

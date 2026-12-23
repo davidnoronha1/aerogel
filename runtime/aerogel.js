@@ -8,7 +8,7 @@
 // whole message up front, whereas a treemap can walk 50 000 nodes' sizes here
 // without allocating 50 000 strings for names it never renders.
 //
-// Injected as a classic script alongside the shim; see src/JSApi.cs.
+// Injected as a classic script alongside the shim; see src-zig/browser/js_api.zig.
 
 const AEROGEL = (function () {
   "use strict";
@@ -309,7 +309,6 @@ const AEROGEL = (function () {
     for (const m of messages) registry.set(m.name, { desc: m, size: m.size, align: m.align, View: null });
     for (const m of messages) registry.get(m.name).View = buildViewClass(m, registry, blobBase);
     return {
-      registry,
       // Wraps a received frame. `buf` is the whole ArrayBuffer; offsets inside
       // it are absolute, so no base juggling and no copy.
       read(typeName, frame) {
@@ -338,11 +337,8 @@ const AEROGEL = (function () {
   // server can't know in advance whether the browser's DecompressionStream
   // supports a given codec — gzip is the one universally available choice.
   async function gunzip(bytes) {
-    if (typeof DecompressionStream !== "undefined") {
-      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    return bytes;
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
   }
 
   function fileUrl(base, token) {
@@ -351,5 +347,5 @@ const AEROGEL = (function () {
     return prefix + "/_aerogel/file/" + encodeURIComponent(String(token));
   }
 
-  return { T, Arena, compileSchema, camel, FRAME_HEADER, gunzip, fileUrl };
+  return { compileSchema, gunzip, fileUrl };
 })();

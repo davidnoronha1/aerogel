@@ -76,56 +76,18 @@ pub export fn __aerogel_set_host(api: ?*const AerogelHostApi) callconv(.c) void 
     _host = api;
 }
 
-// Single allocator for aerogel — native lib controls both alloc and free.
-// Use DebugAllocator (backed by page_allocator) for leak detection in Debug.
-var _debug_allocator = std.heap.DebugAllocator(.{ .thread_safe = true }){};
-const _gpa_allocator = _debug_allocator.allocator();
+// Buffers come from libc's allocator, as in aerogel.h: the native library
+// controls both alloc and free.
 
-fn gpaAlloc(cap: u32) ?[*]u8 {
-    const total = @as(usize, cap) + @sizeOf(usize);
-    const slice = _gpa_allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(@alignOf(usize)), total) catch return null;
-    @as(*usize, @ptrCast(@alignCast(slice.ptr))).* = cap;
-    return @ptrCast(slice.ptr + @sizeOf(usize));
-}
-
-fn gpaFree(ptr: [*]u8) void {
-    const header_ptr = ptr - @sizeOf(usize);
-    const cap = @as(*usize, @ptrCast(@alignCast(header_ptr))).*;
-    const total = cap + @sizeOf(usize);
-    const aligned_ptr: [*]align(@alignOf(usize)) u8 = @alignCast(header_ptr);
-    const slice = aligned_ptr[0..total];
-    _gpa_allocator.free(slice);
-}
-
-fn gpaRealloc(old_ptr: [*]u8, new_cap: u32) ?[*]u8 {
-    const header_ptr = old_ptr - @sizeOf(usize);
-    const old_cap = @as(*usize, @ptrCast(@alignCast(header_ptr))).*;
-    const old_total = old_cap + @sizeOf(usize);
-    const aligned_ptr: [*]align(@alignOf(usize)) u8 = @alignCast(header_ptr);
-    const old_slice = aligned_ptr[0..old_total];
-    const new_total = @as(usize, new_cap) + @sizeOf(usize);
-    const new_slice = _gpa_allocator.realloc(old_slice, new_total) catch return null;
-    @as(*usize, @ptrCast(@alignCast(new_slice.ptr))).* = new_cap;
-    return @ptrCast(new_slice.ptr + @sizeOf(usize));
-}
-
-/// A buffer for an `AG_BLOB_OWNED` payload. The host frees it with `__aerogel_free_ptr`
-/// once served, so it must carry the header `gpaAlloc` writes. Memory from
-/// the general allocator has no such header.
+/// A buffer for an `AG_BLOB_OWNED` payload. The host frees it with
+/// `__aerogel_free_ptr` once served, so it must come from here (or `malloc`).
 pub fn blobBuf(len: u32) ?[]u8 {
-    const p = gpaAlloc(len) orelse return null;
+    const p: [*]u8 = @ptrCast(std.c.malloc(@max(len, 1)) orelse return null);
     return p[0..len];
 }
 
 pub export fn __aerogel_free_ptr(ptr: ?*anyopaque) callconv(.c) void {
-    if (ptr) |p| {
-        gpaFree(@ptrCast(p));
-    }
-}
-
-// backwards compat alias used by older host code
-pub export fn __aerogel_init(api: ?*const AerogelHostApi) callconv(.c) void {
-    __aerogel_set_host(api);
+    std.c.free(ptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -163,7 +125,6 @@ pub fn Array(comptime T: type) type {
         count: u32 = 0,
 
         pub const _aerogel_array_elem = T;
-        pub const _is_aerogel_array = true;
 
         pub fn slice(self: @This(), raw: []const u8) []const T {
             if (self.count == 0 or self.off == 0) return &[_]T{};
@@ -180,7 +141,7 @@ pub fn Array(comptime T: type) type {
 
 // ---------------------------------------------------------------------------
 // Arena — flat bump allocator whose buffer IS the message.
-// Backed by GPA; also exposes a standard std.mem.Allocator interface so
+// Backed by malloc; also exposes a standard std.mem.Allocator interface so
 // callers can use `arena.allocator().dupe()`, `std.ArrayList`, `std.fmt`, etc.
 // Matches C's aerogel_arena semantics (zero padding, sticky failed).
 // Wire types (String/Bytes/Array) remain offset/len for JS flat-arena decoding,
@@ -194,13 +155,13 @@ pub const Arena = struct {
 
     pub fn init(self: *Arena, hint: u32) bool {
         const cap: u32 = if (hint < 256) 256 else hint;
-        const ptr = gpaAlloc(cap) orelse {
+        const ptr: [*]u8 = @ptrCast(std.c.malloc(cap) orelse {
             self.buf = null;
             self.cap = 0;
             self.len = 0;
             self.failed = true;
             return false;
-        };
+        });
         self.buf = ptr;
         self.cap = cap;
         self.len = 0;
@@ -210,14 +171,14 @@ pub const Arena = struct {
 
     pub fn deinit(self: *Arena) void {
         if (self.buf) |p| {
-            gpaFree(p);
+            std.c.free(p);
             self.buf = null;
             self.cap = 0;
             self.len = 0;
         }
     }
 
-    // Take ownership — caller must free via __aerogel_free_ptr (GPA).
+    // Take ownership — caller must free via __aerogel_free_ptr.
     pub fn takeBuf(self: *Arena) struct { ptr: ?[*]u8, len: u32 } {
         const p = self.buf;
         const l = self.len;
@@ -237,10 +198,10 @@ pub const Arena = struct {
             }
             cap *= 2;
         }
-        const new_ptr = gpaRealloc(self.buf.?, cap) orelse {
+        const new_ptr: [*]u8 = @ptrCast(std.c.realloc(self.buf, cap) orelse {
             self.failed = true;
             return false;
-        };
+        });
         self.buf = new_ptr;
         self.cap = cap;
         return true;
@@ -323,7 +284,7 @@ pub const Arena = struct {
 
     pub fn alloc(self: *Arena, size: u32, alignment: u32) u32 {
         if (self.failed) return 0;
-        const off: u32 = (self.len + (alignment - 1)) & ~(alignment - 1);
+        const off = std.mem.alignForward(u32, self.len, alignment);
         const end: u64 = @as(u64, off) + size;
         if (end > 0xffffffff) {
             self.failed = true;
@@ -338,25 +299,20 @@ pub const Arena = struct {
         return off;
     }
 
-    pub fn reserveRoot(self: *Arena, comptime T: type) u32 {
-        return self.alloc(@sizeOf(T), @alignOf(T));
-    }
-
     pub fn string(self: *Arena, s: []const u8) !String {
-        if (s.len == 0) return .{};
-        const off = self.alloc(@intCast(s.len), 1);
-        if (self.failed) return error.OutOfMemory;
-        if (off == 0 and s.len != 0 and self.failed) return error.OutOfMemory;
-        @memcpy(self.buf.?[off .. off + s.len], s);
-        return .{ .off = off, .len = @intCast(s.len) };
+        return self.append(String, s);
     }
 
     pub fn bytes(self: *Arena, b: []const u8) !Bytes {
-        if (b.len == 0) return .{};
-        const off = self.alloc(@intCast(b.len), 1);
+        return self.append(Bytes, b);
+    }
+
+    fn append(self: *Arena, comptime Ref: type, data: []const u8) !Ref {
+        if (data.len == 0) return .{};
+        const off = self.alloc(@intCast(data.len), 1);
         if (self.failed) return error.OutOfMemory;
-        @memcpy(self.buf.?[off .. off + b.len], b);
-        return .{ .off = off, .len = @intCast(b.len) };
+        @memcpy(self.buf.?[off .. off + data.len], data);
+        return .{ .off = off, .len = @intCast(data.len) };
     }
 
     pub fn allocArray(self: *Arena, comptime T: type, n: usize, out: *Array(T)) u32 {
@@ -369,7 +325,7 @@ pub const Arena = struct {
             return 0;
         }
         const off = self.alloc(@intCast(total), @alignOf(T));
-        if (off == 0 and self.failed) return 0;
+        if (self.failed) return 0;
         out.off = off;
         out.count = @intCast(n);
         return off;
@@ -466,283 +422,93 @@ pub fn validateRoot(msg: *const AgMsg, buf: []const u8) ?*const anyopaque {
     return @ptrCast(buf.ptr);
 }
 
-pub fn validate(msg: *const AgMsg, buf: []const u8) bool {
-    return validateRoot(msg, buf) != null;
-}
-
 // ---------------------------------------------------------------------------
 // Comptime schema reflection
 // ---------------------------------------------------------------------------
 
-// Detect Array(T) via decl tag
-fn isArrayType(comptime T: type) bool {
-    const ti = @typeInfo(T);
-    if (ti != .@"struct") return false;
-    if (!@hasDecl(T, "_is_aerogel_array")) return false;
-    return T._is_aerogel_array;
-}
-
-fn arrayElemType(comptime T: type) type {
-    if (!isArrayType(T)) return void;
-    return T._aerogel_array_elem;
-}
-
-// Short type name for ABI (strip module prefix)
-fn shortName(comptime T: type) []const u8 {
-    const full = @typeName(T);
-    if (std.mem.lastIndexOfScalar(u8, full, '.')) |idx| {
-        return full[idx + 1 ..];
-    }
-    return full;
-}
-
-// For void (no input/output) we treat as empty message
+/// An empty message: no input or no output.
 pub const VoidMsg = extern struct {};
 
-// Compatibility shim: a simple pair of (name, type) for struct fields
-// because Zig 0.17 changed Type.Struct.fields to field_names/field_types.
-pub const FieldInfo = struct {
-    name: [:0]const u8,
-    type: type,
-};
-
-// Returns a comptime slice of FieldInfo for an extern struct T.
-// Compatible with Zig 0.17's field_names/field_types layout.
-fn fieldsOf(comptime T: type) []const FieldInfo {
-    if (T == void or T == VoidMsg) return &[_]FieldInfo{};
-    const ti = @typeInfo(T);
-    if (ti != .@"struct") @compileError("message must be extern struct, got " ++ @typeName(T));
-    const s = ti.@"struct";
-    const Holder = struct {
-        const storage: [s.field_names.len]FieldInfo = blk: {
-            var arr: [s.field_names.len]FieldInfo = undefined;
-            for (0..s.field_names.len) |i| {
-                arr[i] = .{ .name = s.field_names[i], .type = s.field_types[i] };
-            }
-            break :blk arr;
-        };
-    };
-    return &Holder.storage;
+fn isArrayType(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "_aerogel_array_elem");
 }
 
-// Generate a single AgField at comptime — msg pointer resolved later via descriptorFor
-// We can't resolve msg pointers before all descriptors exist, so we generate placeholders
-// and patch at runtime init. Simpler: generate full descriptor tree at comptime where
-// msg pointers are comptime-known addresses of other descs (since we use &Holder.msg).
+/// Short type name for the ABI (module prefix stripped).
+fn shortName(comptime T: type) [:0]const u8 {
+    const full = @typeName(T);
+    return if (std.mem.lastIndexOfScalar(u8, full, '.')) |idx| full[idx + 1 ..] else full;
+}
 
-// But we can also generate everything comptime if we make descriptorFor recursive and
-// have it return a comptime-known *const AgMsg whose address is stable.
-// That works if we define Holder as a struct with const msg inside.
+/// The wire type of a field that is not a message or an array, else 0.
+fn scalarType(comptime T: type) u8 {
+    return switch (T) {
+        bool => AG_BOOL,
+        i32 => AG_I32,
+        u32 => AG_U32,
+        i64 => AG_I64,
+        u64 => AG_U64,
+        f32 => AG_F32,
+        f64 => AG_F64,
+        String => AG_STR,
+        Bytes => AG_BYTES,
+        Blob => AG_BLOB,
+        else => 0,
+    };
+}
 
+/// The static descriptor of the message `T` (an extern struct).
 pub fn descriptor(comptime T: type) *const AgMsg {
-    if (T == void or T == VoidMsg) {
-        const S = struct {
-            const msg = AgMsg{
-                .name = "void",
-                .size = 0,
-                .align_ = 1,
-                .n_fields = 0,
-                .fields = null,
-            };
-        };
-        return &S.msg;
-    }
     const Holder = struct {
-        // comptime compute short name sentinel — use global string literal pool
-        // We create a sentinel string by creating a const array with 0 terminator.
-        // Since shortName() length is comptime-known, we can create a global via
-        // comptime block that returns a [*:0]const u8 pointing into that array storage.
-        const sn = shortName(T);
-        // Create a null-terminated copy at comptime as a global.
-        // Trick: define a const array with extra 0, then take its ptr.
-        const name_storage: [sn.len:0]u8 = blk: {
-            var arr: [sn.len:0]u8 = undefined;
-            @memcpy(arr[0..sn.len], sn);
-            arr[sn.len] = 0;
-            break :blk arr;
-        };
-        const name_ptr: [*:0]const u8 = @ptrCast(&name_storage);
+        const msg: AgMsg = if (T == void or T == VoidMsg)
+            .{ .name = "void", .align_ = 1 }
+        else
+            .{
+                .name = shortName(T).ptr,
+                .size = @sizeOf(T),
+                .align_ = @alignOf(T),
+                .n_fields = fields.len,
+                .fields = if (fields.len == 0) null else &fields,
+            };
 
-        const n_fields: usize = fieldsOf(T).len;
-
-        // We need to generate fields array comptime. This requires for each field
-        // to compute offset, type, elem_type, and msg pointer (if nested).
-        // msg pointer recursion: descriptor(Elem) for inline msgs or array elem msgs.
-        const fields: [n_fields]AgField = blk: {
-            var out: [n_fields]AgField = undefined;
-            const struct_fields = fieldsOf(T);
-            for (struct_fields, 0..) |sf, idx| {
-                const FT = sf.type;
-                const off: u32 = @intCast(@offsetOf(T, sf.name));
-                // field name sentinel
-                const fname = sf.name;
-                const fname_storage: [fname.len:0]u8 = blk2: {
-                    var a: [fname.len:0]u8 = undefined;
-                    @memcpy(a[0..fname.len], fname);
-                    a[fname.len] = 0;
-                    break :blk2 a;
-                };
-                // Need to store fname_storage globally too — but inside this block
-                // fname_storage would be a temporary var per iteration.
-                // To get stable pointers we instead create a separate Holder per field?
-                // Simpler: we generate name pointers via a global interning table at runtime,
-                // not comptime. For comptime we can store pointers to comptime-known
-                // literals that live as part of Holder's consts.
-                // However loop-local var's address is not stable.
-                // So we generate per-field Holder structs externally.
-                // Instead of trying to generate sentinel strings inside loop,
-                // we use a runtime interning approach: store field names as comptime
-                // strings that are already global literals? But sf.name is a comptime
-                // string slice pointing into type info's data, which is itself a global?
-                // For field names, @typeInfo fields' name slices are slices into the
-                // binary's type name table and they are not null-terminated.
-                // So we must generate our own sentinel copy.
-                // The above per-iteration fname_storage trick won't give stable pointer
-                // because it's inside block var, but we can make it a const inside a
-                // struct decl per field? That's too complex.
-                // Alternative approach: keep field names as runtime-allocated C strings
-                // initialized lazily on first __aerogel_export_messages call, instead
-                // of comptime sentinel. That avoids needing comptime sentinel generation.
-                // For now we generate placeholder with null name and patch at runtime.
-                // We'll set name = null here and let init fill it.
-                _ = fname_storage;
-                var f: AgField = .{
-                    .name = null,
-                    .type = 0,
-                    .elem_type = 0,
-                    .offset = off,
-                    .msg = null,
-                };
-                if (FT == String) {
-                    f.type = AG_STR;
-                } else if (FT == Bytes) {
-                    f.type = AG_BYTES;
-                } else if (FT == Blob) {
-                    f.type = AG_BLOB;
-                } else if (FT == bool) {
-                    f.type = AG_BOOL;
-                } else if (FT == i32) {
-                    f.type = AG_I32;
-                } else if (FT == u32) {
-                    f.type = AG_U32;
-                } else if (FT == i64) {
-                    f.type = AG_I64;
-                } else if (FT == u64) {
-                    f.type = AG_U64;
-                } else if (FT == f32) {
-                    f.type = AG_F32;
-                } else if (FT == f64) {
-                    f.type = AG_F64;
-                } else if (isArrayType(FT)) {
+        const fields = blk: {
+            if (@typeInfo(T) != .@"struct") @compileError("message must be extern struct, got " ++ @typeName(T));
+            const info = @typeInfo(T).@"struct";
+            var out: [info.field_names.len]AgField = undefined;
+            for (info.field_names, info.field_types, &out) |name, FT, *f| {
+                f.* = .{ .name = name.ptr, .type = scalarType(FT), .offset = @offsetOf(T, name) };
+                if (f.type != 0) continue;
+                if (isArrayType(FT)) {
+                    const Elem = FT._aerogel_array_elem;
                     f.type = AG_ARRAY;
-                    const Elem = arrayElemType(FT);
-                    if (Elem == String) {
-                        f.elem_type = AG_STR;
-                    } else if (Elem == Bytes) {
-                        f.elem_type = AG_BYTES;
-                    } else if (Elem == Blob) {
-                        f.elem_type = AG_BLOB;
-                    } else if (Elem == bool) {
-                        f.elem_type = AG_BOOL;
-                    } else if (Elem == i32) {
-                        f.elem_type = AG_I32;
-                    } else if (Elem == u32) {
-                        f.elem_type = AG_U32;
-                    } else if (Elem == i64) {
-                        f.elem_type = AG_I64;
-                    } else if (Elem == u64) {
-                        f.elem_type = AG_U64;
-                    } else if (Elem == f32) {
-                        f.elem_type = AG_F32;
-                    } else if (Elem == f64) {
-                        f.elem_type = AG_F64;
-                    } else {
-                        // array of messages
+                    f.elem_type = scalarType(Elem);
+                    if (f.elem_type == 0) {
                         f.elem_type = AG_MSG;
                         f.msg = descriptor(Elem);
                     }
                 } else {
-                    // nested message inline
                     f.type = AG_MSG;
                     f.msg = descriptor(FT);
                 }
-                out[idx] = f;
             }
             break :blk out;
-        };
-
-        const msg = AgMsg{
-            .name = @ptrCast(name_ptr),
-            .size = @sizeOf(T),
-            .align_ = @alignOf(T),
-            .n_fields = @intCast(n_fields),
-            .fields = if (n_fields == 0) null else @ptrCast(&fields),
         };
     };
     return &Holder.msg;
 }
 
-// But the above still has placeholder null names for fields because we bypassed.
-// To fix field names we need a second pass that actually stores sentinel strings
-// globally. Instead of comptime sentinel inside fields array, we can patch field names
-// at runtime via a separate init that allocates C strings.
-// So we keep Holder.fields with .name = null and at first export call we fill names.
-// However the descriptor() currently returns a pointer to Holder.msg whose fields have null names.
-// The tool reading the library after dlopen will see null names if we don't patch.
-// So we need a runtime patch step that fills names before returning descriptors.
-// We can store a separate table of field names that we allocate at init.
-
-// Instead of complicating comptime, we change approach: descriptors are built
-// lazily at runtime via an init function that allocates AgMsg/AgField structures
-// using C allocator and fills all. The comptime descriptor() is not used directly
-// for export; we use a comptime list of types to know what to build.
-
-// We keep the above descriptor() for validation use inside glue? But for export
-// we will build a separate list via comptime collection.
-
-// Simplify: Keep descriptor() as is but we will add a comptime helper to get
-// message list via collection, and implement __aerogel_export_messages via a
-// generated init that allocates heap structs and fills names correctly.
-
-// To make host/tool reading work, we need heap-allocated descs with correct name strings.
-// So we implement a generic initDescriptors that at first call walks the type list
-// and builds heap descs.
-
-// Implementation approach: exportLibrary will generate at comptime the list of all
-// message types (deduped) by traversing function input/output types.
-// Then at runtime, on first call to __aerogel_export_messages, it builds AgMsg
-// objects on heap with C strings for names/field names, and stores in a global.
-
-// ---------------------------------------------------------------------------
-// Export helpers — exportLibrary
-// ---------------------------------------------------------------------------
-
-fn FnDefSpec(comptime name: []const u8, comptime func: anytype) type {
-    const FT = @TypeOf(func);
-    checkExport(name, FT);
-    const fn_info = @typeInfo(FT).@"fn";
-    // Zig 0.17: Type.Fn uses param_types ([]const ?type) instead of params.
-    // Expected signatures:
-    // fn(arena: *Arena, input: *const In, raw: []const u8) !Out
-    // fn(arena: *Arena, input: *const In) !Out  (raw optional)
-    // fn(arena: *Arena) !Out  (void input)
-    // Out may be void.
-    const param_types = fn_info.param_types;
-    const n_params = param_types.len;
-    return struct {
-        pub const name_str = name;
-        pub const func_ptr = func;
-        pub const Input = if (n_params >= 2) (param_types[1] orelse void) else void;
-        pub const InputDeref = if (Input == void) void else if (@typeInfo(Input) == .pointer) @typeInfo(Input).pointer.child else Input;
-        pub const Output = blk: {
-            const ret = fn_info.return_type orelse void;
-            if (@typeInfo(ret) == .error_union) break :blk @typeInfo(ret).error_union.payload;
-            break :blk ret;
-        };
-        pub const has_arena = n_params >= 1 and param_types[0] != null and param_types[0].? == *Arena;
-        pub const has_raw = n_params >= 3;
-    };
+/// `seen` plus every message type reachable from `T` whose name is new.
+fn messageTypes(comptime seen: []const type, comptime T: type) []const type {
+    if (T == void or T == VoidMsg or scalarType(T) != 0 or @typeInfo(T) != .@"struct") return seen;
+    if (isArrayType(T)) return messageTypes(seen, T._aerogel_array_elem);
+    for (seen) |S| if (std.mem.eql(u8, shortName(S), shortName(T))) return seen;
+    var out: []const type = seen ++ [_]type{T};
+    for (@typeInfo(T).@"struct".field_types) |FT| out = messageTypes(out, FT);
+    return out;
 }
+
+// ---------------------------------------------------------------------------
+// Export helpers
+// ---------------------------------------------------------------------------
 
 /// Fail the build with a readable message unless `FT` is a function the glue
 /// can call.
@@ -774,6 +540,44 @@ fn checkExport(comptime name: []const u8, comptime FT: type) void {
         @compileError(prefix ++ "output must be a struct or void, got " ++ @typeName(Out) ++ shapes);
 }
 
+/// The C ABI thunk around one exported function.
+fn Glue(comptime func: anytype) type {
+    const info = @typeInfo(@TypeOf(func)).@"fn";
+    const n_params = info.param_types.len;
+    return struct {
+        const Input = if (n_params >= 2) @typeInfo(info.param_types[1].?).pointer.child else void;
+        const Output = @typeInfo(info.return_type.?).error_union.payload;
+
+        fn typeName(comptime T: type) ?[*:0]const u8 {
+            return if (T == void or T == VoidMsg) null else shortName(T).ptr;
+        }
+
+        /// Leaves `out_ptr` null on failure, which is what the host checks.
+        fn call(in_ptr: [*]const u8, in_len: u32, out_ptr: *?*anyopaque, out_len: *u32) callconv(.c) void {
+            out_ptr.* = null;
+            out_len.* = 0;
+            var arena: Arena = .{};
+            if (!arena.init(256)) return;
+            const has_output = Output != void and Output != VoidMsg;
+            // Reserve the root struct at the start of the arena.
+            if (has_output) _ = arena.alloc(@sizeOf(Output), @alignOf(Output));
+
+            var args: std.meta.ArgsTuple(@TypeOf(func)) = undefined;
+            if (n_params >= 1) args[0] = &arena;
+            if (n_params >= 2) args[1] = @ptrCast(@alignCast(in_ptr));
+            if (n_params == 3) args[2] = in_ptr[0..in_len];
+            const result = @call(.auto, func, args) catch return arena.deinit();
+
+            if (has_output) {
+                if (arena.buf) |buf| @memcpy(buf[0..@sizeOf(Output)], std.mem.asBytes(&result));
+                out_len.* = arena.len;
+            }
+            // With nothing to return, success is an empty (non-null) buffer.
+            out_ptr.* = arena.takeBuf().ptr;
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------
 // exportLibrary — generates all required C ABI exports for an aerogel native
 // library written in pure Zig.
@@ -795,128 +599,7 @@ fn checkExport(comptime name: []const u8, comptime FT: type) void {
 //   __aerogel_on_message(topic, data, len)
 //   __aerogel_set_host(api)  ← from module-level export
 //   __aerogel_free_ptr(ptr)  ← from module-level export
-//   __aerogel_init(api)      ← backward compat alias
 // ---------------------------------------------------------------------------
-
-// Helper: strdup via GPA (result lives for library lifetime)
-fn mallocDupeZ(s: []const u8) [*:0]const u8 {
-    const buf = _gpa_allocator.alloc(u8, s.len + 1) catch @panic("OOM in mallocDupeZ");
-    @memcpy(buf[0..s.len], s);
-    buf[s.len] = 0;
-    return @ptrCast(buf.ptr);
-}
-
-// Build a heap AgMsg for type T, filling all field names.
-// Uses malloc so memory lives for the library lifetime.
-// built_map prevents duplicate allocations for shared nested types.
-fn buildHeapMsg(comptime T: type, built_map: *std.StringHashMap(*AgMsg)) *AgMsg {
-    const sn = shortName(T);
-    if (built_map.get(sn)) |existing| return existing;
-
-    // Guard against non-message types being requested
-    if (T == void or T == VoidMsg or T == String or T == Bytes or T == Blob) {
-        const dummy = _gpa_allocator.create(AgMsg) catch @panic("OOM");
-        dummy.* = .{ .name = mallocDupeZ(sn), .size = 0, .align_ = 1, .n_fields = 0, .fields = null };
-        return dummy;
-    }
-    const ti = @typeInfo(T);
-    if (ti != .@"struct" or isArrayType(T)) {
-        const dummy = _gpa_allocator.create(AgMsg) catch @panic("OOM");
-        dummy.* = .{ .name = mallocDupeZ(sn), .size = 0, .align_ = 1, .n_fields = 0, .fields = null };
-        return dummy;
-    }
-
-    const heap_msg = _gpa_allocator.create(AgMsg) catch @panic("OOM");
-    built_map.put(sn, heap_msg) catch @panic("OOM"); // insert early to break cycles
-
-    const source = descriptor(T);
-    heap_msg.name = mallocDupeZ(sn);
-    heap_msg.size = source.size;
-    heap_msg.align_ = source.align_;
-    heap_msg.n_fields = source.n_fields;
-
-    if (source.n_fields == 0) {
-        heap_msg.fields = null;
-        return heap_msg;
-    }
-
-    const fields_slice = _gpa_allocator.alloc(AgField, source.n_fields) catch @panic("OOM");
-    const fields_ptr: [*]AgField = fields_slice.ptr;
-    const source_fields = source.fields.?;
-    const s = ti.@"struct";
-    inline for (s.field_names, s.field_types, 0..) |fname, FT, i| {
-        fields_ptr[i].type = source_fields[i].type;
-        fields_ptr[i].elem_type = source_fields[i].elem_type;
-        fields_ptr[i].offset = source_fields[i].offset;
-        fields_ptr[i].name = mallocDupeZ(fname);
-        // Recursively build nested message descriptors — comptime-guarded
-        // to avoid instantiating buildHeapMsg for primitive/array-primitive types.
-        if (comptime isArrayType(FT)) {
-            const ElemT = arrayElemType(FT);
-            const eti = @typeInfo(ElemT);
-            if (eti == .@"struct" and ElemT != String and ElemT != Bytes and ElemT != Blob) {
-                fields_ptr[i].msg = buildHeapMsg(ElemT, built_map);
-            } else {
-                fields_ptr[i].msg = null;
-            }
-        } else if (comptime (@typeInfo(FT) == .@"struct") and FT != String and FT != Bytes and FT != Blob) {
-            fields_ptr[i].msg = buildHeapMsg(FT, built_map);
-        } else {
-            fields_ptr[i].msg = null;
-        }
-    }
-    heap_msg.fields = fields_ptr;
-    return heap_msg;
-}
-
-// Traverse a type and recursively add all message types to the export list
-fn collectMsgTypes(
-    comptime T: type,
-    built_map: *std.StringHashMap(*AgMsg),
-    list: []?*const AgMsg,
-    count: *usize,
-) void {
-    if (T == void or T == VoidMsg or T == String or T == Bytes or T == Blob) return;
-    const ti = @typeInfo(T);
-    if (ti != .@"struct") return;
-    if (isArrayType(T)) {
-        collectMsgTypes(arrayElemType(T), built_map, list, count);
-        return;
-    }
-    const sn = shortName(T);
-    // Already in list?
-    for (0..count.*) |k| {
-        if (list[k]) |m| {
-            if (m.name) |mn| {
-                if (std.mem.eql(u8, std.mem.span(mn), sn)) return;
-            }
-        }
-    }
-    // Build and add
-    const heap = buildHeapMsg(T, built_map);
-    if (count.* < list.len - 1) {
-        list[count.*] = heap;
-        count.* += 1;
-    }
-    // Recurse into fields
-    const s = @typeInfo(T).@"struct";
-    inline for (s.field_types) |FT| {
-        if (FT != String and FT != Bytes and FT != Blob) {
-            if (!isArrayType(FT)) {
-                const fti = @typeInfo(FT);
-                if (fti == .@"struct") {
-                    collectMsgTypes(FT, built_map, list, count);
-                }
-            } else {
-                const Elem = arrayElemType(FT);
-                const eti = @typeInfo(Elem);
-                if (eti == .@"struct" and Elem != String and Elem != Bytes and Elem != Blob) {
-                    collectMsgTypes(Elem, built_map, list, count);
-                }
-            }
-        }
-    }
-}
 
 pub fn exportLibrary(comptime opts: anytype) type {
     const funcs_tuple = if (@hasField(@TypeOf(opts), "functions")) opts.functions else .{};
@@ -929,151 +612,39 @@ pub fn exportLibrary(comptime opts: anytype) type {
     const N = funcs.field_names.len;
 
     return struct {
-        /// The spec of the function at `idx`.
-        fn Spec(comptime idx: usize) type {
-            const field = funcs.field_names[idx];
-            return FnDefSpec(field, @field(funcs_tuple, field));
-        }
-
-        // ---------------------------------------------------------------
-        // Lazily initialized export tables (global to this generated type)
-        // ---------------------------------------------------------------
-        var fn_defs_inited: bool = false;
-        var fn_defs: [N + 1]AerogelFnDef = undefined;
-        var async_defs: [1]AerogelAsyncFnDef = .{.{ .funcPtr = null, .name = null, .inputType = null, .outputType = null }};
-        var msgs_inited: bool = false;
-        var msg_ptrs: [65]?*const AgMsg = undefined;
-
-        // ---------------------------------------------------------------
-        // Init fn_defs on first call
-        // ---------------------------------------------------------------
-        fn ensureFnDefs() void {
-            if (fn_defs_inited) return;
-            fn_defs_inited = true;
-            inline for (0..N) |idx| {
-                const F = Spec(idx);
-                fn_defs[idx] = .{
-                    .funcPtr = @ptrCast(&makeGlue(idx).call),
-                    .name = mallocDupeZ(F.name_str),
-                    .inputType = if (F.InputDeref == void or F.InputDeref == VoidMsg) null else mallocDupeZ(shortName(F.InputDeref)),
-                    .outputType = if (F.Output == void or F.Output == VoidMsg) null else mallocDupeZ(shortName(F.Output)),
+        /// Null-terminated by a zeroed entry.
+        const fn_defs: [N + 1]AerogelFnDef = blk: {
+            var defs: [N + 1]AerogelFnDef = @splat(.{});
+            for (funcs.field_names, defs[0..N]) |name, *def| {
+                const func = @field(funcs_tuple, name);
+                checkExport(name, @TypeOf(func));
+                const G = Glue(func);
+                def.* = .{
+                    .funcPtr = @ptrCast(&G.call),
+                    .name = name.ptr,
+                    .inputType = G.typeName(G.Input),
+                    .outputType = G.typeName(G.Output),
                 };
             }
-            fn_defs[N] = .{ .funcPtr = null, .name = null, .inputType = null, .outputType = null };
-        }
-
-        // ---------------------------------------------------------------
-        // Per-function glue thunk: comptime idx -> runtime C thunk
-        // ---------------------------------------------------------------
-        fn makeGlue(comptime idx: usize) type {
-            const F = Spec(idx);
-            const f: F = .{};
-            return struct {
-                pub fn call(
-                    in_ptr: [*]const u8,
-                    in_len: u32,
-                    out_ptr: *?*anyopaque,
-                    out_len: *u32,
-                ) callconv(.c) void {
-                    const raw_in: []const u8 = in_ptr[0..in_len];
-                    var arena: Arena = .{};
-                    if (!arena.init(256)) {
-                        out_ptr.* = null;
-                        out_len.* = 0;
-                        return;
-                    }
-                    const has_output = F.Output != void and F.Output != VoidMsg;
-                    if (has_output) {
-                        // Reserve root struct at start of arena
-                        _ = arena.reserveRoot(F.Output);
-                        const result: F.Output = callFunc(f, &arena, raw_in) orelse {
-                            arena.deinit();
-                            out_ptr.* = null;
-                            out_len.* = 0;
-                            return;
-                        };
-                        // Write result into arena root slot
-                        if (arena.buf) |buf| {
-                            @memcpy(buf[0..@sizeOf(F.Output)], std.mem.asBytes(&result));
-                        }
-                        const taken = arena.takeBuf();
-                        out_ptr.* = taken.ptr;
-                        out_len.* = taken.len;
-                    } else {
-                        // Null means failure to the host, so success with nothing to
-                        // return is an empty buffer.
-                        const ok = callFuncVoid(f, &arena, raw_in);
-                        if (!ok) arena.deinit();
-                        out_ptr.* = arena.takeBuf().ptr;
-                        out_len.* = 0;
-                    }
-                }
-
-                fn callFunc(comptime spec: anytype, arena: *Arena, raw_in: []const u8) ?@TypeOf(spec).Output {
-                    const S = @TypeOf(spec);
-                    if (S.InputDeref == void or S.InputDeref == VoidMsg) {
-                        if (S.has_arena) {
-                            return S.func_ptr(arena) catch null;
-                        } else {
-                            return S.func_ptr() catch null;
-                        }
-                    } else {
-                        const in_struct: *const S.InputDeref = @ptrCast(@alignCast(raw_in.ptr));
-                        if (S.has_raw) {
-                            return S.func_ptr(arena, in_struct, raw_in) catch null;
-                        } else {
-                            return S.func_ptr(arena, in_struct) catch null;
-                        }
-                    }
-                }
-
-                fn callFuncVoid(comptime spec: anytype, arena: *Arena, raw_in: []const u8) bool {
-                    const S = @TypeOf(spec);
-                    if (S.InputDeref == void or S.InputDeref == VoidMsg) {
-                        if (S.has_arena) {
-                            S.func_ptr(arena) catch return false;
-                        } else {
-                            S.func_ptr() catch return false;
-                        }
-                    } else {
-                        const in_struct: *const S.InputDeref = @ptrCast(@alignCast(raw_in.ptr));
-                        if (S.has_raw) {
-                            S.func_ptr(arena, in_struct, raw_in) catch return false;
-                        } else {
-                            S.func_ptr(arena, in_struct) catch return false;
-                        }
-                    }
-                    return true;
-                }
-            };
-        }
-
-        // ---------------------------------------------------------------
-        // Init message descriptors on first call
-        // ---------------------------------------------------------------
-        fn ensureMessages() void {
-            if (msgs_inited) return;
-            msgs_inited = true;
-            var built_map = std.StringHashMap(*AgMsg).init(std.heap.c_allocator);
-            // Intentionally not deinitialized — memory lives for library lifetime
-            var count: usize = 0;
-            inline for (0..N) |idx| {
-                const F = Spec(idx);
-                if (F.InputDeref != void and F.InputDeref != VoidMsg) {
-                    collectMsgTypes(F.InputDeref, &built_map, &msg_ptrs, &count);
-                }
-                if (F.Output != void and F.Output != VoidMsg) {
-                    collectMsgTypes(F.Output, &built_map, &msg_ptrs, &count);
-                }
+            break :blk defs;
+        };
+        const async_defs: [1]AerogelAsyncFnDef = .{.{}};
+        const msg_ptrs = blk: {
+            @setEvalBranchQuota(100_000);
+            var types: []const type = &.{};
+            for (funcs.field_names) |name| {
+                const G = Glue(@field(funcs_tuple, name));
+                types = messageTypes(messageTypes(types, G.Input), G.Output);
             }
-            msg_ptrs[count] = null;
-        }
+            var ptrs: [types.len + 1]?*const AgMsg = @splat(null);
+            for (types, ptrs[0..types.len]) |T, *ptr| ptr.* = descriptor(T);
+            break :blk ptrs;
+        };
 
         // ---------------------------------------------------------------
         // C ABI exports
         // ---------------------------------------------------------------
         pub export fn __aerogel_export_functions() callconv(.c) ?[*]const AerogelFnDef {
-            ensureFnDefs();
             return &fn_defs;
         }
 
@@ -1082,7 +653,6 @@ pub fn exportLibrary(comptime opts: anytype) type {
         }
 
         pub export fn __aerogel_export_messages() callconv(.c) ?[*]const ?*const AgMsg {
-            ensureMessages();
             return &msg_ptrs;
         }
 

@@ -24,9 +24,9 @@ const builtin_fs_mod = @import("files/builtin_fs.zig");
 const daemon_mod = @import("daemon/daemon.zig");
 const Daemon = daemon_mod.Daemon;
 const DaemonApp = @import("daemon/hosted_app.zig").DaemonApp;
-pub const FileGrants = files_mod.FileGrants;
+const FileGrants = files_mod.FileGrants;
 
-pub const Config = config_mod.Config;
+const Config = config_mod.Config;
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -38,7 +38,6 @@ pub const Options = struct {
     /// Variant name used when loading `config_path`.
     variant: ?[]const u8 = null,
     working_dir: ?[]const u8 = null,
-    browser_prefix: ?[]const u8 = null,
     /// Optional browser wrapper command overriding `AEROGEL_BROWSER_WRAPPER`
     /// (empty string disables an env-configured wrapper).
     browser_wrapper: ?[]const u8 = null,
@@ -59,7 +58,6 @@ pub const App = struct {
     origin: ?[]const u8 = null,
     working_dir: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
-    browser_prefix: ?[]const u8 = null,
     browser_wrapper: ?[]const u8 = null,
     owned_auto_run: ?[]const u8 = null,
     browser_data_dir: ?[]const u8 = null,
@@ -95,9 +93,6 @@ pub const App = struct {
         if (options.working_dir) |wd| {
             self.working_dir = try allocator.dupe(u8, wd);
         }
-        if (options.browser_prefix) |bp| {
-            self.browser_prefix = try allocator.dupe(u8, bp);
-        }
         if (options.browser_wrapper) |bw| {
             self.browser_wrapper = try allocator.dupe(u8, bw);
         }
@@ -108,18 +103,14 @@ pub const App = struct {
 
         // 1. Check for a self-extracting package appended to this executable.
         if (options.allow_embedded_package) {
-            if (PackageReader.openSelf(allocator, io) catch null) |pkg| {
-                self.package = pkg;
-            }
+            self.package = PackageReader.openSelf(allocator, io);
         }
 
         var have_embedded_config = false;
         if (self.package) |*pkg| {
-            if (pkg.getEmbeddedConfigJson() catch null) |json| {
-                defer allocator.free(json);
-                self.config = try Config.fromSlice(allocator, null, json, "embedded:config", null);
+            if (pkg.find("config")) |entry| {
+                self.config = try Config.fromSlice(allocator, null, entry.content, "embedded:config", null);
                 self.config_path = try allocator.dupe(u8, "embedded:config");
-                self.config.filePath = self.config_path;
                 have_embedded_config = true;
             }
         }
@@ -130,7 +121,6 @@ pub const App = struct {
                 const resolved = try path_util.resolveConfigPath(scratch, io, self.working_dir, cfg_path);
                 self.config = try Config.fromFile(allocator, io, resolved, options.variant);
                 self.config_path = try allocator.dupe(u8, resolved);
-                self.config.filePath = self.config_path;
                 if (self.working_dir == null) {
                     const base_dir = std.fs.path.dirname(resolved) orelse ".";
                     self.working_dir = try allocator.dupe(u8, base_dir);
@@ -250,11 +240,10 @@ pub const App = struct {
                 resolved_base_dir = try std.fs.path.join(scratch, &.{ wd, resolved_base_dir });
             }
         }
-        const asset_src: server_mod.AssetSource = blk: {
-            if (!self.config.fileServer) break :blk .{ .disk = resolved_base_dir };
-            if (self.package) |*p| break :blk .{ .package = p };
-            break :blk .{ .disk = resolved_base_dir };
-        };
+        var asset_src: server_mod.AssetSource = .{ .disk = resolved_base_dir };
+        if (self.config.fileServer) {
+            if (self.package) |*p| asset_src = .{ .package = p };
+        }
 
         const services = try app_core.createServices(allocator, io, .{
             .label = label,
@@ -316,9 +305,8 @@ pub const App = struct {
             }
         }
         if (self.package) |*pkg| {
-            if (pkg.getEmbeddedConfigJson() catch null) |json| {
-                defer self.allocator.free(json);
-                return try Config.fromSlice(self.allocator, null, json, "embedded:config", "installer");
+            if (pkg.find("config")) |entry| {
+                return try Config.fromSlice(self.allocator, null, entry.content, "embedded:config", "installer");
             }
         }
         return null;
@@ -465,10 +453,6 @@ pub const App = struct {
         if (self.config_path) |p| {
             self.allocator.free(p);
             self.config_path = null;
-        }
-        if (self.browser_prefix) |bp| {
-            self.allocator.free(bp);
-            self.browser_prefix = null;
         }
         if (self.browser_wrapper) |bw| {
             self.allocator.free(bw);

@@ -37,15 +37,10 @@ pub fn installApp(
             defer allocator.free(manifest_path);
             if (std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .limited(64 * 1024))) |m_content| {
                 defer allocator.free(m_content);
-                if (std.json.parseFromSlice(std.json.Value, allocator, m_content, .{})) |parsed| {
+                const Manifest = struct { name: []const u8 = "" };
+                if (std.json.parseFromSlice(Manifest, allocator, m_content, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        if (parsed.value.object.get("name")) |n_val| {
-                            if (n_val == .string and n_val.string.len > 0) {
-                                break :blk try allocator.dupe(u8, n_val.string);
-                            }
-                        }
-                    }
+                    if (parsed.value.name.len > 0) break :blk try allocator.dupe(u8, parsed.value.name);
                 } else |_| {}
             } else |_| {}
         }
@@ -63,31 +58,18 @@ pub fn installApp(
     const exec_cmd = try path_util.commandLine(allocator, &.{ self_path, "--config", abs_config_path, "--workingDir", abs_working_dir });
     defer allocator.free(exec_cmd);
 
-    // Look for icon in app directory or working directory
+    // Look for icon in app directory, then working directory
     var icon_path_opt: ?[]const u8 = null;
     defer if (icon_path_opt) |ip| allocator.free(ip);
 
     const candidate_icons = [_][]const u8{ "icon.svg", "icon.png", "icon.ico", "favicon.ico", "favicon.png", "favicon.svg" };
 
-    if (cfg.appDirectory) |app_dir| {
+    search: for ([_]?[]const u8{ cfg.appDirectory, "." }) |dir| {
         for (candidate_icons) |icon_name| {
-            if (icon_path_opt != null) break;
-            const full_icon = try std.fs.path.resolve(allocator, &[_][]const u8{ abs_working_dir, app_dir, icon_name });
+            const full_icon = try std.fs.path.resolve(allocator, &.{ abs_working_dir, dir orelse continue, icon_name });
             if (std.Io.Dir.accessAbsolute(io, full_icon, .{})) {
                 icon_path_opt = full_icon;
-                break;
-            } else |_| {
-                allocator.free(full_icon);
-            }
-        }
-    }
-
-    if (icon_path_opt == null) {
-        for (candidate_icons) |icon_name| {
-            const full_icon = try std.fs.path.resolve(allocator, &[_][]const u8{ abs_working_dir, icon_name });
-            if (std.Io.Dir.accessAbsolute(io, full_icon, .{})) {
-                icon_path_opt = full_icon;
-                break;
+                break :search;
             } else |_| {
                 allocator.free(full_icon);
             }

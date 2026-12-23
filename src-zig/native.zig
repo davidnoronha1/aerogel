@@ -9,12 +9,8 @@ fn checkLibcDependency(io: std.Io, path: []const u8) bool {
     var buf: [128 * 1024]u8 = undefined;
     const n = file.readPositionalAll(io, &buf, 0) catch return false;
     const slice = buf[0..n];
-    if (std.mem.find(u8, slice, "libc.so") != null or
-        std.mem.find(u8, slice, "GLIBC_") != null or
-        std.mem.find(u8, slice, "libm.so") != null or
-        std.mem.find(u8, slice, "libpthread.so") != null)
-    {
-        return true;
+    for ([_][]const u8{ "libc.so", "GLIBC_", "libm.so", "libpthread.so" }) |needle| {
+        if (std.mem.find(u8, slice, needle) != null) return true;
     }
     return false;
 }
@@ -36,14 +32,8 @@ pub const AgMsg = extern struct {
     fields: ?[*]const AgField,
 };
 
+/// An export table entry; the sync and async tables share the layout.
 pub const AerogelFnDef = extern struct {
-    funcPtr: ?*const anyopaque,
-    name: ?[*:0]const u8,
-    inputType: ?[*:0]const u8,
-    outputType: ?[*:0]const u8,
-};
-
-pub const AerogelAsyncFnDef = extern struct {
     funcPtr: ?*const anyopaque,
     name: ?[*:0]const u8,
     inputType: ?[*:0]const u8,
@@ -65,7 +55,6 @@ pub const SyncFn = struct {
     inputType: []const u8,
     outputType: []const u8,
     func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void,
-    is_async: bool = false,
 };
 
 pub const AsyncFn = struct {
@@ -73,7 +62,6 @@ pub const AsyncFn = struct {
     inputType: []const u8,
     outputType: []const u8,
     func: *const fn ([*]const u8, u32, u32) callconv(.c) void,
-    is_async: bool = true,
 };
 
 pub const MessageFieldDef = struct {
@@ -124,52 +112,29 @@ pub const NativeCapability = struct {
             .host_api = .{},
         };
 
-        try self.loadFunctions();
+        if (!try self.loadTable(SyncFn, &self.functions, "__aerogel_export_functions")) return error.MissingExport;
         try self.loadMessages();
-        try self.loadAsyncFunctions();
+        _ = try self.loadTable(AsyncFn, &self.async_functions, "__aerogel_export_async_functions");
         return self;
     }
 
-    fn loadFunctions(self: *NativeCapability) !void {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelFnDef, "__aerogel_export_functions") orelse return error.MissingExport;
-        const ptr = sym() orelse return;
+    /// Append the functions listed by the export `symbol`. False if the library has no such export.
+    fn loadTable(self: *NativeCapability, comptime Fn: type, list: *std.array_list.Managed(Fn), symbol: [:0]const u8) !bool {
+        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelFnDef, symbol) orelse return false;
+        const ptr = sym() orelse return true;
         var i: usize = 0;
         while (true) : (i += 1) {
             const def = ptr[i];
             const name_ptr = def.name orelse break;
-            const name = std.mem.span(name_ptr);
-            const inTy = if (def.inputType) |t| std.mem.span(t) else "";
-            const outTy = if (def.outputType) |t| std.mem.span(t) else "";
             const func_ptr = def.funcPtr orelse break;
-            const func: *const fn ([*]const u8, u32, *?*anyopaque, *u32) callconv(.c) void = @ptrCast(@alignCast(func_ptr));
-            try self.functions.append(.{
-                .name = name,
-                .inputType = inTy,
-                .outputType = outTy,
-                .func = func,
+            try list.append(.{
+                .name = std.mem.span(name_ptr),
+                .inputType = if (def.inputType) |t| std.mem.span(t) else "",
+                .outputType = if (def.outputType) |t| std.mem.span(t) else "",
+                .func = @ptrCast(@alignCast(func_ptr)),
             });
         }
-    }
-
-    fn loadAsyncFunctions(self: *NativeCapability) !void {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelAsyncFnDef, "__aerogel_export_async_functions") orelse return;
-        const ptr = sym() orelse return;
-        var i: usize = 0;
-        while (true) : (i += 1) {
-            const def = ptr[i];
-            const name_ptr = def.name orelse break;
-            const name = std.mem.span(name_ptr);
-            const inTy = if (def.inputType) |t| std.mem.span(t) else "";
-            const outTy = if (def.outputType) |t| std.mem.span(t) else "";
-            const func_ptr = def.funcPtr orelse break;
-            const func: *const fn ([*]const u8, u32, u32) callconv(.c) void = @ptrCast(@alignCast(func_ptr));
-            try self.async_functions.append(.{
-                .name = name,
-                .inputType = inTy,
-                .outputType = outTy,
-                .func = func,
-            });
-        }
+        return true;
     }
 
     fn loadMessages(self: *NativeCapability) !void {

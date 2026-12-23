@@ -5,12 +5,32 @@ const builtin_fs_mod = @import("files/builtin_fs.zig");
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
 
+/// `path`, taken from `dir` when it is relative and there is a `dir`.
+pub fn pathIn(arena: std.mem.Allocator, dir: ?[]const u8, path: []const u8) ![]const u8 {
+    const d = dir orelse return path;
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(arena, &.{ d, path });
+}
+
+/// The config file names looked for when none is given, in order.
+pub const default_names = [_][]const u8{ "aerogel.cfg.json", "config.json" };
+
+/// The first of `default_names` present in `dir` (null: the current directory).
+pub fn findDefaultName(io: std.Io, dir: ?[]const u8) ?[]const u8 {
+    for (default_names) |name| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = if (dir) |d| std.fmt.bufPrint(&buf, "{s}/{s}", .{ d, name }) catch name else name;
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| return name else |_| {}
+    }
+    return null;
+}
+
 // ---------------------------------------------------------------------------
 // Permissions and launch settings
 // ---------------------------------------------------------------------------
 
 pub const PermissionsDisk = struct {
-    functions: ?[][]const u8 = null,
+    functions: ?[]const []const u8 = null,
     sandbox: ?SandboxDisk = null,
     strictOrigin: ?bool = null,
     csp: ?[]const u8 = null,
@@ -62,7 +82,7 @@ pub const Disk = struct {
     appDirectory: ?[]const u8 = null,
     launchBrowser: ?bool = null,
     browser: ?[]const u8 = null,
-    loadLibrary: ?[][]const u8 = null,
+    loadLibrary: ?[]const []const u8 = null,
     package: ?[]const u8 = null,
     performInstallOnFirstRun: ?bool = null,
     verifyShortcutsOnRun: ?bool = null,
@@ -71,7 +91,7 @@ pub const Disk = struct {
     daemon: ?bool = null,
     singleInstance: ?bool = null,
     unloadOnClose: ?bool = null,
-    allowedPaths: ?[][]const u8 = null,
+    allowedPaths: ?[]const []const u8 = null,
     /// Opt-in built-in filesystem functions. Absent means off.
     builtinFs: ?builtin_fs_mod.Config = null,
     launch: ?LaunchDisk = null,
@@ -108,7 +128,6 @@ pub const Config = struct {
     launch: LaunchConfig = .{},
     permissions: PermissionsConfig = .{},
 
-    filePath: ?[]const u8 = null,
     variantName: ?[]const u8 = null,
 
     _json: ?std.json.Parsed(Disk) = null,
@@ -197,7 +216,6 @@ pub const Config = struct {
         errdefer parsed.deinit();
 
         var c = Config{
-            .filePath = file_path,
             .variantName = variant,
             ._json = parsed,
         };
@@ -331,15 +349,11 @@ pub const Config = struct {
         var d: Disk = .{};
         inline for (@typeInfo(Disk).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "variants")) continue;
-            if (comptime std.mem.eql(u8, name, "loadLibrary")) {
-                d.loadLibrary = if (self.loadLibrary) |l| @constCast(l) else null;
-            } else if (comptime std.mem.eql(u8, name, "allowedPaths")) {
-                d.allowedPaths = if (self.allowedPaths) |p| @constCast(p) else null;
-            } else if (comptime std.mem.eql(u8, name, "permissions")) {
+            if (comptime std.mem.eql(u8, name, "permissions")) {
                 // PermissionsDisk is omitted in minimal toJson roundtrip unless configured
                 if (self.permissions.functions != null or self.permissions.csp != null or self.permissions.sandbox.enabled) {
                     d.permissions = .{
-                        .functions = if (self.permissions.functions) |f| @constCast(f) else null,
+                        .functions = self.permissions.functions,
                         .strictOrigin = self.permissions.strictOrigin,
                         .csp = self.permissions.csp,
                     };
@@ -352,7 +366,7 @@ pub const Config = struct {
                 @field(d, name) = @field(self, name);
             }
         }
-        return std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(d, .{ .whitespace = .indent_2 })});
+        return std.json.Stringify.valueAlloc(allocator, d, .{ .whitespace = .indent_2 });
     }
 };
 

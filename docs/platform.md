@@ -69,11 +69,11 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | ipc | `InstanceLock` | flock | flock | `Unsupported` (named mutex planned) | flock |
 | ipc | `defaultRuntimeDir` | `$XDG_RUNTIME_DIR/aerogel`, else `/tmp/aerogel-<uid>` | same, plus `$TMPDIR/aerogel-<uid>` (per-user on macOS) | `%LOCALAPPDATA%\aerogel\run` | — |
 | process | `spawnBrowserWithPipes` (CDP on fds 3/4) | fork + dup2 + execve | same | `UnsupportedOs` | — |
-| process | `spawnBackground` / `spawnDetached` | fork + setsid + execve, output to log | same | `UnsupportedOs` (DETACHED_PROCESS planned) | — |
+| process | `spawnBackground` | fork + setsid + execve, output to log | same | `UnsupportedOs` (DETACHED_PROCESS planned) | — |
 | process | `hasExited`, `waitExit`, `terminate`, `forceKill` | waitpid(WNOHANG), SIGTERM, SIGKILL | same | WaitForSingleObject, TerminateProcess (unverified) | — |
 | process | `ExitWaiter` (one thread that blocks until the child exits, then calls back; reaps it) | waitpid(0) on a 1 MiB thread | same | WaitForSingleObject on a thread (unverified) | — |
 | process | `installStopHandler` | sigaction INT/TERM | same | not installed | — |
-| process | `currentPid`, `effectiveUserId`, `getCacheDir`, `getTempDir`, `userDataDir`, `findExecutable` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
+| process | `currentPid`, `effectiveUserId`, `getTempDir`, `userDataDir`, `findExecutable` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
 | browser | `findBrowser` | bin dirs + `$PATH` | `/Applications` on macOS | Program Files / LocalAppData | — |
 | dynlib | `Library.open/lookup/close` | std.DynLib | std.DynLib | LoadLibraryW / GetProcAddress / FreeLibrary shim | std.DynLib |
 | dynlib | `MemoryImage` | memfd + `/proc/self/fd/N` | none, so a temp file is used | none, so a temp file is used | none |
@@ -131,7 +131,7 @@ These install into `zig-out/` and overwrite the native binaries, so add
    - `handle`/`event`: WSAPoll over sockets, a loopback socket pair for
      `WakeSignal`, and the CDP channel over a socket or overlapped pipe.
    - `process.spawnBrowserWithPipes`: CreateProcessW with inherited pipe
-     handles (`--remote-debugging-io-pipes`). `spawnDetached`: DETACHED_PROCESS.
+     handles (`--remote-debugging-io-pipes`). `spawnBackground`: DETACHED_PROCESS.
    - `ipc`: AF_UNIX (Windows 10 1803+) or a named pipe, a client-token or ACL
      peer check, and a named-mutex `InstanceLock`.
    - `fs`: CreateFileW with FILE_FLAG_OPEN_REPARSE_POINT (refusing reparse

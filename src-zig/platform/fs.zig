@@ -124,10 +124,6 @@ pub fn fchmod(fd: Fd, mode: u32) error{ ChmodFailed, Unsupported }!void {
     return impl.fchmod(fd, mode);
 }
 
-pub fn chmod(path: [*:0]const u8, mode: u32) error{ ChmodFailed, Unsupported }!void {
-    return impl.chmod(path, mode);
-}
-
 /// Resolve `path` to a canonical absolute path (symlinks resolved) in `out`.
 pub fn canonicalize(path: [*:0]const u8, out: *PathBuf) error{ FileNotFound, Unsupported }![:0]const u8 {
     return impl.canonicalize(path, out);

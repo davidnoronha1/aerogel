@@ -6,32 +6,8 @@ const config_mod = @import("../config.zig");
 const log_mod = @import("../util/log.zig");
 const pack = @import("pack.zig");
 const typegen = @import("typegen.zig");
-
-pub const AEROGEL_VERSION = "0.0.1";
-
-pub fn printBanner() void {
-    const esc = "\x1b";
-    std.debug.print(
-        \\{s}[38;5;51m    ___    ______ ____   ____   ______ ______ __   {s}[0m
-        \\{s}[38;5;45m   /   |  / ____// __ \ / __ \ / ____// ____// /   {s}[0m
-        \\{s}[38;5;39m  / /| | / __/  / /_/ // / / // / __ / __/  / /    {s}[0m
-        \\{s}[38;5;33m / ___ |/ /___ / _, _// /_/ // /_/ // /___ / /___  {s}[0m
-        \\{s}[38;5;27m/_/  |_/_____//_/ |_| \____/ \____//_____//_____/  {s}[0m
-        \\
-        \\  {s}[1mAerogel Tool{s}[0m v{s} {s}[90m•{s}[0m Built with {s}[38;5;214mZig {s}{s}[0m
-        \\
-    , .{
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        AEROGEL_VERSION,            esc,
-        esc,                        esc,
-        builtin.zig_version_string, esc,
-    });
-}
+const banner = @import("../banner.zig");
+const cli_args = @import("../cli_args.zig");
 
 fn findDefaultAerogelBinary(allocator: std.mem.Allocator, io: std.Io, is_debug: bool) ?[]const u8 {
     const debug_candidates = [_][]const u8{
@@ -107,40 +83,27 @@ fn printUsage() void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    printBanner();
+    banner.print("Aerogel Tool");
     const allocator = init.gpa;
 
     var args_iter = try init.minimal.args.iterateAllocator(allocator);
     defer args_iter.deinit();
-    var args_list = std.array_list.Managed([]const u8).init(allocator);
-    defer args_list.deinit();
-    while (args_iter.next()) |a| try args_list.append(a);
-    const args = args_list.items;
-
-    const app_args = if (args.len > 1) args[1..] else &[_][]const u8{};
-    if (app_args.len == 0) {
+    _ = args_iter.next(); // skip argv[0]
+    const command = args_iter.next() orelse {
         printUsage();
         return;
-    }
+    };
 
     // Check for `types` subcommand
-    if (std.mem.eql(u8, app_args[0], "types")) {
+    if (std.mem.eql(u8, command, "types")) {
         var library_path: ?[]const u8 = null;
         var output_path: ?[]const u8 = null;
         var dump_schema: bool = false;
-        var i: usize = 1;
-        while (i < app_args.len) : (i += 1) {
-            const a = app_args[i];
-            if ((std.mem.eql(u8, a, "--library") or std.mem.eql(u8, a, "-l")) and i + 1 < app_args.len) {
-                library_path = app_args[i + 1];
-                i += 1;
-            } else if (std.mem.startsWith(u8, a, "--library=")) {
-                library_path = a["--library=".len..];
-            } else if ((std.mem.eql(u8, a, "--output") or std.mem.eql(u8, a, "-o")) and i + 1 < app_args.len) {
-                output_path = app_args[i + 1];
-                i += 1;
-            } else if (std.mem.startsWith(u8, a, "--output=")) {
-                output_path = a["--output=".len..];
+        while (args_iter.next()) |a| {
+            if (cli_args.value(&args_iter, a, &.{ "--library", "-l" })) |v| {
+                library_path = v orelse library_path;
+            } else if (cli_args.value(&args_iter, a, &.{ "--output", "-o" })) |v| {
+                output_path = v orelse output_path;
             } else if (std.mem.eql(u8, a, "--dump-schema")) {
                 dump_schema = true;
             } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -176,84 +139,48 @@ pub fn main(init: std.process.Init) !void {
     var ignore_files = std.array_list.Managed([]const u8).init(allocator);
     defer ignore_files.deinit();
 
-    // Determine start index (skip subcommand if given)
-    var start: usize = 0;
-    if (std.mem.eql(u8, app_args[0], "package") or
-        std.mem.eql(u8, app_args[0], "inspect") or
-        std.mem.eql(u8, app_args[0], "unpack"))
-    {
-        start = 1;
-        // Map subcommand to expected behaviour
-        if (std.mem.eql(u8, app_args[0], "inspect") and app_args.len > 1 and !std.mem.startsWith(u8, app_args[1], "-")) {
-            inspect_path = app_args[1];
-            start = 2;
-        } else if (std.mem.eql(u8, app_args[0], "unpack") and app_args.len > 1 and !std.mem.startsWith(u8, app_args[1], "-")) {
-            unpack_path = app_args[1];
-            start = 2;
+    // The first argument is a subcommand or already an option.
+    var pending: ?[]const u8 = command;
+    if (std.mem.eql(u8, command, "package")) {
+        pending = null;
+    } else if (std.mem.eql(u8, command, "inspect") or std.mem.eql(u8, command, "unpack")) {
+        pending = null;
+        if (args_iter.next()) |second| {
+            if (std.mem.startsWith(u8, second, "-")) {
+                pending = second;
+            } else if (std.mem.eql(u8, command, "inspect")) {
+                inspect_path = second;
+            } else {
+                unpack_path = second;
+            }
         }
     }
 
-    var i: usize = start;
-    while (i < app_args.len) : (i += 1) {
-        const a = app_args[i];
-        if ((std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) and i + 1 < app_args.len) {
-            config_path = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--config=")) {
-            config_path = a["--config=".len..];
-        } else if ((std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) and i + 1 < app_args.len) {
-            variant = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--variant=")) {
-            variant = a["--variant=".len..];
-        } else if ((std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-g"))) {
+    while (pending orelse args_iter.next()) |a| {
+        pending = null;
+        if (cli_args.value(&args_iter, a, &.{ "--config", "-c" })) |v| {
+            config_path = v orelse config_path;
+        } else if (cli_args.value(&args_iter, a, &.{ "--variant", "-v" })) |v| {
+            variant = v orelse variant;
+        } else if (std.mem.eql(u8, a, "--debug") or std.mem.eql(u8, a, "-g")) {
             is_debug = true;
             skip_upx = true;
         } else if (std.mem.eql(u8, a, "--no-upx") or std.mem.eql(u8, a, "--skip-upx")) {
             skip_upx = true;
-        } else if ((std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--workingDirectory") or std.mem.eql(u8, a, "-w")) and i + 1 < app_args.len) {
-            working_dir = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--workingDir=")) {
-            working_dir = a["--workingDir=".len..];
-        } else if (std.mem.startsWith(u8, a, "--workingDirectory=")) {
-            working_dir = a["--workingDirectory=".len..];
-        } else if ((std.mem.eql(u8, a, "--buildPackage") or std.mem.eql(u8, a, "--build") or std.mem.eql(u8, a, "-o")) and i + 1 < app_args.len) {
-            build_package = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--buildPackage=")) {
-            build_package = a["--buildPackage=".len..];
-        } else if (std.mem.startsWith(u8, a, "--build=")) {
-            build_package = a["--build=".len..];
-        } else if ((std.mem.eql(u8, a, "--aerogelBinary") or std.mem.eql(u8, a, "--binary") or std.mem.eql(u8, a, "-b")) and i + 1 < app_args.len) {
-            aerogel_binary = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--aerogelBinary=")) {
-            aerogel_binary = a["--aerogelBinary=".len..];
-        } else if (std.mem.startsWith(u8, a, "--binary=")) {
-            aerogel_binary = a["--binary=".len..];
-        } else if ((std.mem.eql(u8, a, "--inspect") or std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "inspect")) and i + 1 < app_args.len) {
-            inspect_path = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--inspect=")) {
-            inspect_path = a["--inspect=".len..];
-        } else if ((std.mem.eql(u8, a, "--unpack") or std.mem.eql(u8, a, "-u") or std.mem.eql(u8, a, "unpack")) and i + 1 < app_args.len) {
-            unpack_path = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--unpack=")) {
-            unpack_path = a["--unpack=".len..];
-        } else if ((std.mem.eql(u8, a, "--outputDir") or std.mem.eql(u8, a, "--outDir")) and i + 1 < app_args.len) {
-            unpack_out_dir = app_args[i + 1];
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--outputDir=")) {
-            unpack_out_dir = a["--outputDir=".len..];
-        } else if ((std.mem.eql(u8, a, "--ignoreFile") or std.mem.eql(u8, a, "--ignore")) and i + 1 < app_args.len) {
-            try ignore_files.append(app_args[i + 1]);
-            i += 1;
-        } else if (std.mem.startsWith(u8, a, "--ignoreFile=")) {
-            try ignore_files.append(a["--ignoreFile=".len..]);
-        } else if (std.mem.startsWith(u8, a, "--ignore=")) {
-            try ignore_files.append(a["--ignore=".len..]);
+        } else if (cli_args.value(&args_iter, a, &.{ "--workingDir", "--workingDirectory", "-w" })) |v| {
+            working_dir = v orelse working_dir;
+        } else if (cli_args.value(&args_iter, a, &.{ "--buildPackage", "--build", "-o" })) |v| {
+            build_package = v orelse build_package;
+        } else if (cli_args.value(&args_iter, a, &.{ "--aerogelBinary", "--binary", "-b" })) |v| {
+            aerogel_binary = v orelse aerogel_binary;
+        } else if (cli_args.value(&args_iter, a, &.{ "--inspect", "-i", "inspect" })) |v| {
+            inspect_path = v orelse inspect_path;
+        } else if (cli_args.value(&args_iter, a, &.{ "--unpack", "-u", "unpack" })) |v| {
+            unpack_path = v orelse unpack_path;
+        } else if (cli_args.value(&args_iter, a, &.{ "--outputDir", "--outDir" })) |v| {
+            unpack_out_dir = v orelse unpack_out_dir;
+        } else if (cli_args.value(&args_iter, a, &.{ "--ignoreFile", "--ignore" })) |v| {
+            if (v) |path| try ignore_files.append(path);
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "help")) {
             printUsage();
             return;
@@ -278,23 +205,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (build_package) |out| {
-        if (config_path == null) {
-            const candidates = [_][]const u8{
-                "aerogel.cfg.json",
-                "config.json",
-            };
-            for (candidates) |cand| {
-                var check_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const target_path = if (working_dir) |wd|
-                    std.fmt.bufPrint(&check_buf, "{s}/{s}", .{ wd, cand }) catch cand
-                else
-                    cand;
-                if (std.Io.Dir.cwd().access(init.io, target_path, .{})) |_| {
-                    config_path = cand;
-                    break;
-                } else |_| {}
-            }
-        }
+        if (config_path == null) config_path = config_mod.findDefaultName(init.io, working_dir);
 
         if (config_path == null) {
             log_mod.logger.err("Packaging requires --config <path> (could not find aerogel.cfg.json)", .{});
@@ -343,17 +254,10 @@ pub fn main(init: std.process.Init) !void {
             return error.MissingConfig;
         }
 
-        const resolved_lib = if (working_dir) |wd|
-            (if (!std.fs.path.isAbsolute(lib.?)) try std.fs.path.join(allocator, &[_][]const u8{ wd, lib.? }) else try allocator.dupe(u8, lib.?))
-        else
-            try allocator.dupe(u8, lib.?);
-        defer allocator.free(resolved_lib);
-
-        const resolved_app_dir = if (working_dir) |wd|
-            (if (!std.fs.path.isAbsolute(app_dir)) try std.fs.path.join(allocator, &[_][]const u8{ wd, app_dir }) else try allocator.dupe(u8, app_dir))
-        else
-            try allocator.dupe(u8, app_dir);
-        defer allocator.free(resolved_app_dir);
+        var path_arena = std.heap.ArenaAllocator.init(allocator);
+        defer path_arena.deinit();
+        const resolved_lib = try config_mod.pathIn(path_arena.allocator(), working_dir, lib.?);
+        const resolved_app_dir = try config_mod.pathIn(path_arena.allocator(), working_dir, app_dir);
 
         try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, skip_upx);
         return;

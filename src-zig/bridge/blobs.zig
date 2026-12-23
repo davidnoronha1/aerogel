@@ -104,7 +104,7 @@ pub const BlobStore = struct {
             &[_]u8{};
 
         if (accept_gzip and blob.len > wire.CompressionThreshold and compress_mod.isCompressibleMime(blob.mime)) {
-            if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
+            if (compress_mod.tryCompressGzip(self.allocator, &.{data})) |gz| {
                 defer self.allocator.free(gz);
                 try res.sendWithHeaderSlice(200, gz, &.{
                     .{ .name = "Content-Type", .value = blob.mime },

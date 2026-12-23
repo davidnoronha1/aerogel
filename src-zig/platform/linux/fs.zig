@@ -14,7 +14,6 @@ pub const openPathForStat = posix.openPathForStat;
 pub const makeDir = posix.makeDir;
 pub const createExclusive = posix.createExclusive;
 pub const fchmod = posix.fchmod;
-pub const chmod = posix.chmod;
 pub const canonicalize = posix.canonicalize;
 pub const isWritable = posix.isWritable;
 pub const pread = posix.pread;

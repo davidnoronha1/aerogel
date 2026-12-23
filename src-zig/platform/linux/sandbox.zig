@@ -5,9 +5,6 @@ const linux = std.os.linux;
 const sandbox = @import("../sandbox.zig");
 const log_mod = @import("../../util/log.zig");
 
-pub const mechanism: []const u8 = "Landlock";
-pub const available = true;
-
 pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 
 pub const LandlockRulesetAttr = extern struct {
@@ -16,10 +13,8 @@ pub const LandlockRulesetAttr = extern struct {
     scoped: u64 = 0,
 };
 
-pub const LandlockRuleType = enum(u32) {
-    path_beneath = 1,
-    net_port = 2,
-};
+/// `LANDLOCK_RULE_PATH_BENEATH`.
+const rule_path_beneath: u32 = 1;
 
 pub const LandlockPathBeneathAttr = extern struct {
     allowed_access: u64,
@@ -40,8 +35,6 @@ pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 // Network Access Rights (Linux 6.7+)
 pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
 pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
-
-pub const PR_SET_NO_NEW_PRIVS: u32 = 38;
 
 pub fn abiVersion() i32 {
     const res = linux.syscall3(.landlock_create_ruleset, 0, 0, LANDLOCK_CREATE_RULESET_VERSION);
@@ -80,7 +73,7 @@ fn addPathRule(ruleset_fd: i32, path: []const u8, access: u64) !void {
         .allowed_access = rights,
         .parent_fd = parent_fd,
     };
-    const res = linux.syscall4(.landlock_add_rule, @as(usize, @bitCast(@as(isize, ruleset_fd))), @backingInt(LandlockRuleType.path_beneath), @intFromPtr(&path_attr), 0);
+    const res = linux.syscall4(.landlock_add_rule, @as(usize, @bitCast(@as(isize, ruleset_fd))), rule_path_beneath, @intFromPtr(&path_attr), 0);
     if (@as(isize, @bitCast(res)) < 0) {
         log_mod.logger.err("landlock_add_rule failed for '{s}' with errno: {d}", .{ path, @as(isize, @bitCast(res)) });
         return error.SandboxRuleFailed;
@@ -92,7 +85,7 @@ pub fn apply(policy: sandbox.Policy) !sandbox.Outcome {
     if (abi_version <= 0) return .unsupported_kernel;
 
     // 1. Prevent privilege escalation (mandatory for Landlock)
-    const p_res = linux.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    const p_res = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
     if (p_res != 0) {
         log_mod.logger.err("Failed to set PR_SET_NO_NEW_PRIVS for sandbox: {d}", .{p_res});
         return error.SandboxInitFailed;

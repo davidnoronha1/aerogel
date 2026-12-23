@@ -3,27 +3,23 @@ const std = @import("std");
 pub const Pattern = struct {
     pattern: []const u8,
     is_negated: bool,
-    only_dir: bool,
     from_root: bool,
 };
 
 pub const IgnoreList = struct {
     allocator: std.mem.Allocator,
     patterns: std.array_list.Managed(Pattern),
-    owned_lines: std.array_list.Managed([]u8),
 
     pub fn init(allocator: std.mem.Allocator) IgnoreList {
         return .{
             .allocator = allocator,
             .patterns = std.array_list.Managed(Pattern).init(allocator),
-            .owned_lines = std.array_list.Managed([]u8).init(allocator),
         };
     }
 
     pub fn deinit(self: *IgnoreList) void {
+        for (self.patterns.items) |p| self.allocator.free(p.pattern);
         self.patterns.deinit();
-        for (self.owned_lines.items) |l| self.allocator.free(l);
-        self.owned_lines.deinit();
     }
 
     pub fn addFile(self: *IgnoreList, io: std.Io, path: []const u8) !void {
@@ -42,8 +38,8 @@ pub const IgnoreList = struct {
             if (is_negated) line = line[1..];
             if (line.len == 0) continue;
 
-            const only_dir = line[line.len - 1] == '/';
-            if (only_dir) line = line[0 .. line.len - 1];
+            // `dir/` matches like `dir`: files under an ignored directory match by segment.
+            if (line[line.len - 1] == '/') line = line[0 .. line.len - 1];
             if (line.len == 0) continue;
 
             const from_root = line[0] == '/';
@@ -51,40 +47,27 @@ pub const IgnoreList = struct {
             if (line.len == 0) continue;
 
             const owned = try self.allocator.dupe(u8, line);
-            try self.owned_lines.append(owned);
+            errdefer self.allocator.free(owned);
 
             try self.patterns.append(.{
                 .pattern = owned,
                 .is_negated = is_negated,
-                .only_dir = only_dir,
                 .from_root = from_root,
             });
         }
     }
 
-    pub fn isIgnored(self: IgnoreList, path: []const u8, is_dir: bool) bool {
+    pub fn isIgnored(self: IgnoreList, path: []const u8) bool {
         var ignored = false;
         const norm_path = std.mem.trimStart(u8, path, "/");
 
         for (self.patterns.items) |pat| {
-            if (pat.only_dir and !is_dir) {
-                // If path is a file inside an ignored dir segment
-                if (!matchesPath(norm_path, pat.pattern, pat.from_root, true)) continue;
-            } else {
-                if (!matchesPath(norm_path, pat.pattern, pat.from_root, is_dir)) continue;
-            }
-
-            if (pat.is_negated) {
-                ignored = false;
-            } else {
-                ignored = true;
-            }
+            if (matchesPath(norm_path, pat.pattern, pat.from_root)) ignored = !pat.is_negated;
         }
         return ignored;
     }
 
-    fn matchesPath(path: []const u8, pat: []const u8, from_root: bool, is_dir: bool) bool {
-        _ = is_dir;
+    fn matchesPath(path: []const u8, pat: []const u8, from_root: bool) bool {
         if (matchGlob(path, pat)) return true;
 
         if (!from_root) {
@@ -154,12 +137,12 @@ test "ignore list matching" {
         \\!keep.o
     );
 
-    try testing.expect(ignore.isIgnored("foo.o", false));
-    try testing.expect(!ignore.isIgnored("keep.o", false));
-    try testing.expect(ignore.isIgnored("node_modules/pkg/index.js", false));
-    try testing.expect(ignore.isIgnored("sub/node_modules/pkg/index.js", false));
-    try testing.expect(ignore.isIgnored("build/output.bin", false));
-    try testing.expect(ignore.isIgnored("secret.txt", false));
-    try testing.expect(!ignore.isIgnored("sub/secret.txt", false));
-    try testing.expect(!ignore.isIgnored("src/main.js", false));
+    try testing.expect(ignore.isIgnored("foo.o"));
+    try testing.expect(!ignore.isIgnored("keep.o"));
+    try testing.expect(ignore.isIgnored("node_modules/pkg/index.js"));
+    try testing.expect(ignore.isIgnored("sub/node_modules/pkg/index.js"));
+    try testing.expect(ignore.isIgnored("build/output.bin"));
+    try testing.expect(ignore.isIgnored("secret.txt"));
+    try testing.expect(!ignore.isIgnored("sub/secret.txt"));
+    try testing.expect(!ignore.isIgnored("src/main.js"));
 }

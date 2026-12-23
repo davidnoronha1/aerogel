@@ -5,33 +5,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const BrowserEngine = enum { auto, chrome };
-
-pub const BrowserInfo = struct {
-    path: []const u8,
-    engine: BrowserEngine,
-};
-
-pub fn findBrowser(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    pref: BrowserEngine,
-    environ: *const std.process.Environ.Map,
-) !?BrowserInfo {
-    switch (pref) {
-        .auto, .chrome => if (try findChrome(allocator, io, environ)) |p| return .{ .path = p, .engine = .chrome } else return null,
-    }
+/// Path of an installed Chromium-family browser, or null. Allocated from
+/// `allocator` except on macOS (static).
+pub fn findBrowser(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !?[]const u8 {
+    if (builtin.os.tag == .windows) return findChromeWindows(allocator, io, environ);
+    if (builtin.os.tag == .macos) return findChromeMac(io);
+    return findChromeLinux(allocator, io, environ);
 }
 
 fn exists(io: std.Io, path: []const u8) bool {
     std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
     return true;
-}
-
-fn findChrome(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !?[]const u8 {
-    if (builtin.os.tag == .windows) return findChromeWindows(allocator, io, environ);
-    if (builtin.os.tag == .macos) return findChromeMac(allocator, io);
-    return findChromeLinux(allocator, io, environ);
 }
 
 fn findChromeWindows(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !?[]const u8 {
@@ -57,8 +41,7 @@ fn findChromeWindows(allocator: std.mem.Allocator, io: std.Io, environ: *const s
     return null;
 }
 
-fn findChromeMac(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
-    _ = allocator;
+fn findChromeMac(io: std.Io) ?[]const u8 {
     const paths = [_][]const u8{
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",

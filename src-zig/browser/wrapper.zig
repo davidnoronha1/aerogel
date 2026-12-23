@@ -256,20 +256,6 @@ pub fn argvEqual(a: ?[]const []const u8, b: ?[]const []const u8) bool {
     return true;
 }
 
-/// Build `[wrapper_argv..., browser_argv...]` (or just a copy of `browser_argv`
-/// when `wrapper_argv` is null or empty). Elements are borrowed.
-pub fn prependArgv(
-    allocator: std.mem.Allocator,
-    wrapper_argv: ?[]const []const u8,
-    browser_argv: []const []const u8,
-) ![]const []const u8 {
-    const w = wrapper_argv orelse &.{};
-    const out = try allocator.alloc([]const u8, w.len + browser_argv.len);
-    for (w, 0..) |arg, i| out[i] = arg;
-    for (browser_argv, 0..) |arg, i| out[w.len + i] = arg;
-    return out;
-}
-
 /// Format an argv slice for logs and error messages (`"(none)"` when unset).
 pub fn formatArgv(allocator: std.mem.Allocator, argv: ?[]const []const u8) ![]u8 {
     const s = argv orelse return allocator.dupe(u8, "(none)");
@@ -443,7 +429,7 @@ test "wrapper: resolveExecutable finds executable paths and rejects missing or n
     try std.testing.expectError(error.BrowserWrapperNotExecutable, resolveExecutable(alloc, io, &env, bin_abs));
 }
 
-test "wrapper: argvEqual, prependArgv, and formatArgv" {
+test "wrapper: argvEqual and formatArgv" {
     const alloc = std.testing.allocator;
 
     const a = [_][]const u8{ "/bin/wrap", "--flag" };
@@ -456,15 +442,6 @@ test "wrapper: argvEqual, prependArgv, and formatArgv" {
     try std.testing.expect(argvEqual(&a, &b));
     try std.testing.expect(!argvEqual(&a, &c));
     try std.testing.expect(!argvEqual(&a, null));
-
-    const browser = [_][]const u8{ "/usr/bin/chromium", "--remote-debugging-pipe" };
-    const combined = try prependArgv(alloc, &a, &browser);
-    defer alloc.free(combined);
-    try std.testing.expectEqual(@as(usize, 4), combined.len);
-    try std.testing.expectEqualStrings("/bin/wrap", combined[0]);
-    try std.testing.expectEqualStrings("--flag", combined[1]);
-    try std.testing.expectEqualStrings("/usr/bin/chromium", combined[2]);
-    try std.testing.expectEqualStrings("--remote-debugging-pipe", combined[3]);
 
     const none_str = try formatArgv(alloc, null);
     defer alloc.free(none_str);

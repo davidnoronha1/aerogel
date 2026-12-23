@@ -137,18 +137,19 @@ pub fn generateTypes(
         try w.writeAll("}\n\n");
     }
 
+    const functions = try native.allFunctions(allocator);
+    defer allocator.free(functions);
+
     // AerogelFunctions type map
     try w.writeAll("export type AerogelFunctions = {\n");
-    inline for (.{ native.functions.items, native.async_functions.items }) |fns| {
-        for (fns) |f| {
-            const camel = try caseFromSnake(allocator, f.name, false);
-            defer allocator.free(camel);
-            try w.print("  {s}: {{ input: {s}; output: {s} }};\n", .{
-                camel,
-                resolveTsType(&pascal_names, f.inputType),
-                resolveTsType(&pascal_names, f.outputType),
-            });
-        }
+    for (functions) |f| {
+        const camel = try caseFromSnake(allocator, f.name, false);
+        defer allocator.free(camel);
+        try w.print("  {s}: {{ input: {s}; output: {s} }};\n", .{
+            camel,
+            resolveTsType(&pascal_names, f.inputType),
+            resolveTsType(&pascal_names, f.outputType),
+        });
     }
     try w.writeAll("};\n\n");
 
@@ -215,31 +216,29 @@ pub fn generateTypes(
         \\  }
         \\
     );
-    inline for (.{ native.functions.items, native.async_functions.items }) |fns| {
-        for (fns) |f| {
-            const camel = try caseFromSnake(allocator, f.name, false);
-            defer allocator.free(camel);
-            const has_input = !isVoidType(f.inputType);
-            const has_output = !isVoidType(f.outputType);
-            const in_ts = resolveTsType(&pascal_names, f.inputType);
-            const out_ts = resolveTsType(&pascal_names, f.outputType);
-            if (has_input) {
-                try w.print("  async {s}(input: {s}): Promise<{s}> {{\n", .{ camel, in_ts, out_ts });
-                if (has_output) {
-                    try w.print("    return this.bridge.call(\"{s}\", input) as Promise<{s}>;\n", .{ f.name, out_ts });
-                } else {
-                    try w.print("    await this.bridge.call(\"{s}\", input);\n", .{f.name});
-                }
+    for (functions) |f| {
+        const camel = try caseFromSnake(allocator, f.name, false);
+        defer allocator.free(camel);
+        const has_input = !isVoidType(f.inputType);
+        const has_output = !isVoidType(f.outputType);
+        const in_ts = resolveTsType(&pascal_names, f.inputType);
+        const out_ts = resolveTsType(&pascal_names, f.outputType);
+        if (has_input) {
+            try w.print("  async {s}(input: {s}): Promise<{s}> {{\n", .{ camel, in_ts, out_ts });
+            if (has_output) {
+                try w.print("    return this.bridge.call(\"{s}\", input) as Promise<{s}>;\n", .{ f.name, out_ts });
             } else {
-                try w.print("  async {s}(): Promise<{s}> {{\n", .{ camel, out_ts });
-                if (has_output) {
-                    try w.print("    return this.bridge.call(\"{s}\") as Promise<{s}>;\n", .{ f.name, out_ts });
-                } else {
-                    try w.print("    await this.bridge.call(\"{s}\");\n", .{f.name});
-                }
+                try w.print("    await this.bridge.call(\"{s}\", input);\n", .{f.name});
             }
-            try w.writeAll("  }\n");
+        } else {
+            try w.print("  async {s}(): Promise<{s}> {{\n", .{ camel, out_ts });
+            if (has_output) {
+                try w.print("    return this.bridge.call(\"{s}\") as Promise<{s}>;\n", .{ f.name, out_ts });
+            } else {
+                try w.print("    await this.bridge.call(\"{s}\");\n", .{f.name});
+            }
         }
+        try w.writeAll("  }\n");
     }
     try w.writeAll(
         \\}
@@ -251,9 +250,7 @@ pub fn generateTypes(
     const ts_bytes = try ts_out.toOwnedSlice();
     defer allocator.free(ts_bytes);
 
-    var out_file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
-    defer out_file.close(io);
-    try out_file.writeStreamingAll(io, ts_bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = ts_bytes });
 
     log_mod.logger.info("Generated TypeScript types: {s} ({d} bytes)", .{ output_path, ts_bytes.len });
 }

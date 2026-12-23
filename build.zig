@@ -1,5 +1,38 @@
 const std = @import("std");
 
+/// A module of the host program (`src-zig/main.zig`), which embeds the page runtime.
+fn hostModule(b: *std.Build, options: std.Build.Module.CreateOptions) *std.Build.Module {
+    var opts = options;
+    opts.root_source_file = b.path("src-zig/main.zig");
+    const mod = b.createModule(opts);
+    mod.addAnonymousImport("aerogel_js", .{
+        .root_source_file = b.path("runtime/aerogel.js"),
+    });
+    return mod;
+}
+
+/// Adds step `name`, which builds `mod` as a shared library and copies it to
+/// `dir/native/`, under the file name the app's config expects.
+fn nativeLibStep(
+    b: *std.Build,
+    name: []const u8,
+    description: []const u8,
+    dir: []const u8,
+    mod: *std.Build.Module,
+) *std.Build.Step {
+    const lib = b.addLibrary(.{ .name = name, .root_module = mod, .linkage = .dynamic });
+    const t = mod.resolved_target.?.result;
+    const copy = b.addUpdateSourceFiles();
+    copy.addCopyFileToSource(
+        lib.getEmittedBin(),
+        b.fmt("{s}/native/{s}native{s}", .{ dir, t.libPrefix(), t.dynamicLibSuffix() }),
+    );
+    copy.step.dependOn(&lib.step);
+    const step = b.step(name, description);
+    step.dependOn(&copy.step);
+    return step;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -19,31 +52,23 @@ pub fn build(b: *std.Build) void {
     // 1. Production ReleaseSmall runtime (with libc) — stripped for smallest footprint
     const exe_prod = b.addExecutable(.{
         .name = "aerogel-prod",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src-zig/main.zig"),
+        .root_module = hostModule(b, .{
             .target = target,
             .optimize = .ReleaseSmall,
             .strip = true,
             .link_libc = true,
         }),
     });
-    exe_prod.root_module.addAnonymousImport("aerogel_js", .{
-        .root_source_file = b.path("runtime/aerogel.js"),
-    });
     b.installArtifact(exe_prod);
 
     // 2. Debug runtime (with libc) — with full symbols
     const exe_debug = b.addExecutable(.{
         .name = "aerogel-debug",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src-zig/main.zig"),
+        .root_module = hostModule(b, .{
             .target = target,
             .optimize = .Debug,
             .link_libc = true,
         }),
-    });
-    exe_debug.root_module.addAnonymousImport("aerogel_js", .{
-        .root_source_file = b.path("runtime/aerogel.js"),
     });
     b.installArtifact(exe_debug);
 
@@ -52,16 +77,12 @@ pub fn build(b: *std.Build) void {
     const aerogel_opt = b.option(std.builtin.OptimizeMode, "aerogel-optimize", "Optimize mode for the plain aerogel binary") orelse .small;
     const exe_libc = b.addExecutable(.{
         .name = "aerogel",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src-zig/main.zig"),
+        .root_module = hostModule(b, .{
             .target = target,
             .optimize = aerogel_opt,
             .strip = (aerogel_opt != .debug),
             .link_libc = true,
         }),
-    });
-    exe_libc.root_module.addAnonymousImport("aerogel_js", .{
-        .root_source_file = b.path("runtime/aerogel.js"),
     });
     b.installArtifact(exe_libc);
 
@@ -75,15 +96,11 @@ pub fn build(b: *std.Build) void {
     const build_nolibc = b.option(bool, "nolibc", "Build aerogel-nolibc binary") orelse false;
     const exe_nolibc = b.addExecutable(.{
         .name = "aerogel-nolibc",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src-zig/main.zig"),
+        .root_module = hostModule(b, .{
             .target = target,
             .optimize = optimize,
             .link_libc = false,
         }),
-    });
-    exe_nolibc.root_module.addAnonymousImport("aerogel_js", .{
-        .root_source_file = b.path("runtime/aerogel.js"),
     });
     const install_nolibc = b.addInstallArtifact(exe_nolibc, .{});
     const nolibc_step = b.step("nolibc", "Build aerogel-nolibc binary");
@@ -128,44 +145,20 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     bridge_demo_mod.addImport("aerogel", bridge_demo_aerogel_mod);
-    const bridge_demo_lib = b.addLibrary(.{
-        .name = "bridge-demo-native",
-        .root_module = bridge_demo_mod,
-        .linkage = .dynamic,
-    });
-    const bridge_demo_dest = if (target_os == .windows)
-        "demos/bridge_demo/native/native.dll"
-    else if (target_os == .macos)
-        "demos/bridge_demo/native/libnative.dylib"
-    else
-        "demos/bridge_demo/native/libnative.so";
-    const copy_bridge_demo = b.addUpdateSourceFiles();
-    copy_bridge_demo.addCopyFileToSource(bridge_demo_lib.getEmittedBin(), bridge_demo_dest);
-    copy_bridge_demo.step.dependOn(&bridge_demo_lib.step);
-    const bridge_demo_step = b.step("bridge-demo-native", "Build bridge_demo native shared library (pure Zig)");
-    bridge_demo_step.dependOn(&copy_bridge_demo.step);
+    const bridge_demo_step = nativeLibStep(
+        b,
+        "bridge-demo-native",
+        "Build bridge_demo native shared library (pure Zig)",
+        "demos/bridge_demo",
+        bridge_demo_mod,
+    );
 
     // --- 6. diskspace native library ---
-    var diskspace_c_files: std.ArrayList([]const u8) = .empty;
-    defer diskspace_c_files.deinit(b.allocator);
-    diskspace_c_files.appendSlice(b.allocator, &.{
-        "exports.c",
-        "scan.c",
-        "os_hooks.c",
-        "platform_thread.c",
-    }) catch @panic("OOM");
-    if (target_os == .windows) {
-        diskspace_c_files.append(b.allocator, "fs_scan_windows.c") catch @panic("OOM");
-        diskspace_c_files.append(b.allocator, "os_hooks_windows.c") catch @panic("OOM");
-    } else {
-        diskspace_c_files.append(b.allocator, "fs_scan_posix.c") catch @panic("OOM");
-        if (target_os == .macos) {
-            diskspace_c_files.append(b.allocator, "os_hooks_macos.c") catch @panic("OOM");
-        } else {
-            diskspace_c_files.append(b.allocator, "os_hooks_linux.c") catch @panic("OOM");
-        }
-    }
-
+    const diskspace_os_files: []const []const u8 = switch (target_os) {
+        .windows => &.{ "fs_scan_windows.c", "os_hooks_windows.c" },
+        .macos => &.{ "fs_scan_posix.c", "os_hooks_macos.c" },
+        else => &.{ "fs_scan_posix.c", "os_hooks_linux.c" },
+    };
     const diskspace_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -176,25 +169,19 @@ pub fn build(b: *std.Build) void {
     diskspace_mod.addIncludePath(b.path("runtime"));
     diskspace_mod.addCSourceFiles(.{
         .root = b.path("diskspace/native/src"),
-        .files = diskspace_c_files.items,
+        .files = std.mem.concat(b.allocator, []const u8, &.{
+            &.{ "exports.c", "scan.c", "archive_reader.c", "os_hooks.c", "platform_thread.c" },
+            diskspace_os_files,
+        }) catch @panic("OOM"),
         .flags = &.{ "-Wall", "-Wextra", "-std=c11" },
     });
-    const diskspace_lib = b.addLibrary(.{
-        .name = "diskspace-native",
-        .root_module = diskspace_mod,
-        .linkage = .dynamic,
-    });
-    const diskspace_dest = if (target_os == .windows)
-        "diskspace/native/native.dll"
-    else if (target_os == .macos)
-        "diskspace/native/libnative.dylib"
-    else
-        "diskspace/native/libnative.so";
-    const copy_diskspace = b.addUpdateSourceFiles();
-    copy_diskspace.addCopyFileToSource(diskspace_lib.getEmittedBin(), diskspace_dest);
-    copy_diskspace.step.dependOn(&diskspace_lib.step);
-    const diskspace_step = b.step("diskspace-native", "Build diskspace native shared library");
-    diskspace_step.dependOn(&copy_diskspace.step);
+    const diskspace_step = nativeLibStep(
+        b,
+        "diskspace-native",
+        "Build diskspace native shared library",
+        "diskspace",
+        diskspace_mod,
+    );
 
     // --- 7. gsnode native library ---
     const gsnode_mod = b.createModule(.{
@@ -216,38 +203,25 @@ pub fn build(b: *std.Build) void {
     gsnode_mod.linkSystemLibrary("gstreamer-1.0", .{});
     gsnode_mod.linkSystemLibrary("glib-2.0", .{});
     gsnode_mod.linkSystemLibrary("gobject-2.0", .{});
-    const gsnode_lib = b.addLibrary(.{
-        .name = "gsnode-native",
-        .root_module = gsnode_mod,
-        .linkage = .dynamic,
-    });
-    const gsnode_dest = if (target_os == .windows)
-        "gsnode/native/native.dll"
-    else if (target_os == .macos)
-        "gsnode/native/libnative.dylib"
-    else
-        "gsnode/native/libnative.so";
-    const copy_gsnode = b.addUpdateSourceFiles();
-    copy_gsnode.addCopyFileToSource(gsnode_lib.getEmittedBin(), gsnode_dest);
-    copy_gsnode.step.dependOn(&gsnode_lib.step);
-    const gsnode_step = b.step("gsnode-native", "Build gsnode native shared library");
-    gsnode_step.dependOn(&copy_gsnode.step);
+    const gsnode_step = nativeLibStep(
+        b,
+        "gsnode-native",
+        "Build gsnode native shared library",
+        "gsnode",
+        gsnode_mod,
+    );
 
     // All native libs step
     const all_native_step = b.step("all-native", "Build all microapp native libraries");
-    all_native_step.dependOn(&copy_diskspace.step);
-    all_native_step.dependOn(&copy_gsnode.step);
-    all_native_step.dependOn(&copy_bridge_demo.step);
+    all_native_step.dependOn(diskspace_step);
+    all_native_step.dependOn(gsnode_step);
+    all_native_step.dependOn(bridge_demo_step);
 
     // Tests (runs with libc)
-    const test_mod = b.createModule(.{
-        .root_source_file = b.path("src-zig/main.zig"),
+    const test_mod = hostModule(b, .{
         .target = target,
         .optimize = .Debug,
         .link_libc = true,
-    });
-    test_mod.addAnonymousImport("aerogel_js", .{
-        .root_source_file = b.path("runtime/aerogel.js"),
     });
     const exe_tests = b.addTest(.{
         .root_module = test_mod,

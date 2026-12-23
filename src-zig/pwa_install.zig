@@ -35,12 +35,14 @@ const page_ready_js =
     \\})()
 ;
 
+pub const default_browser = "/usr/bin/chromium";
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, opts: Options) !void {
     const profile = opts.profile orelse return usage("--profile is required");
     if (opts.port == 0) return usage("--port is required (a fixed port: the app's identity is its origin)");
     const origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{opts.port});
-    const manifest_id = try pwa.resolveManifestId(allocator, origin, "/");
-    const browser = opts.browser orelse "/usr/bin/chromium";
+    const manifest_id = try pwa.manifestIdFor(allocator, origin);
+    const browser = opts.browser orelse default_browser;
 
     const url = try std.fmt.allocPrint(allocator, "{s}/", .{origin});
     const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{profile});
@@ -62,10 +64,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
     }
 
     const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{"about:blank"};
-    var spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
+    const spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
     defer {
-        spawned.kill();
-        _ = spawned.wait() catch {};
+        platform.process.terminate(spawned.pid);
+        platform.process.waitExit(spawned.pid);
     }
     var session = cdp.CdpSession.initPipe(allocator, spawned.read_fd, spawned.write_fd);
     defer session.close();
@@ -85,10 +87,10 @@ fn installApp(
     profile: []const u8,
 ) !void {
     const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{url};
-    var spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
+    const spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
     defer {
-        spawned.kill();
-        _ = spawned.wait() catch {};
+        platform.process.terminate(spawned.pid);
+        platform.process.waitExit(spawned.pid);
     }
     var session = cdp.CdpSession.initPipe(allocator, spawned.read_fd, spawned.write_fd);
     defer session.close();

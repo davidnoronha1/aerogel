@@ -24,10 +24,6 @@ fn toHandle(pid: Pid) windows.HANDLE {
     return @ptrFromInt(pid);
 }
 
-pub fn pidFromChild(id: std.process.Child.Id) Pid {
-    return @intFromPtr(id);
-}
-
 pub fn currentPid() u32 {
     return windows.GetCurrentProcessId();
 }
@@ -65,14 +61,6 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
 }
 
 pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !Pid {
-    _ = allocator;
-    _ = exe_path;
-    _ = argv;
-    _ = log_path;
-    return error.UnsupportedOs;
-}
-
-pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
     _ = allocator;
     _ = exe_path;
     _ = argv;

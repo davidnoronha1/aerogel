@@ -1,5 +1,4 @@
-//! Daemon runtime paths (control socket, lock file, log) plus thin aliases
-//! over the platform IPC layer. All OS-specific code is in `platform/`.
+//! Daemon runtime paths (control socket, lock file, log).
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
@@ -56,17 +55,6 @@ pub fn resolveRuntimePaths(
         .log = log_path,
     };
 }
-
-/// Ensure the runtime directory exists, is ours, is not a symlink, and is `0700`.
-pub const ensurePrivateDir = platform.fs.ensurePrivateDir;
-/// Bind and listen on the control endpoint (fails if a daemon answers there).
-pub const listenControl = platform.ipc.listen;
-/// Connect to the control endpoint.
-pub const connectControl = platform.ipc.connect;
-/// True only if the peer runs as our effective user.
-pub const verifyPeer = platform.ipc.peerIsSameUser;
-/// Remove the control endpoint file, ignoring errors.
-pub const unlinkQuiet = platform.ipc.removeEndpoint;
 
 test "socket_util: resolveRuntimePaths uses XDG_RUNTIME_DIR" {
     const alloc = std.testing.allocator;

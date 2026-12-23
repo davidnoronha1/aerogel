@@ -71,14 +71,6 @@ pub const EventLoop = struct {
         br.outbox.notify_fn = notify;
     }
 
-    pub fn listenHandle(self: *const EventLoop) platform.Handle {
-        return self.engine.listenHandle();
-    }
-
-    pub fn wakeHandle(self: *const EventLoop) platform.Handle {
-        return self.wake.pollHandle();
-    }
-
     pub fn onWsUpgrade(
         ctx: ?*anyopaque,
         br: *BridgeServer,
@@ -177,8 +169,8 @@ pub const EventLoop = struct {
             self.sweep();
 
             fds.clearRetainingCapacity();
-            fds.append(self.allocator, platform.event.pollFd(self.listenHandle(), POLL.IN)) catch return;
-            fds.append(self.allocator, platform.event.pollFd(self.wakeHandle(), POLL.IN)) catch return;
+            fds.append(self.allocator, platform.event.pollFd(self.engine.listenHandle(), POLL.IN)) catch return;
+            fds.append(self.allocator, platform.event.pollFd(self.wake.pollHandle(), POLL.IN)) catch return;
             self.appendPollFds(&fds) catch return;
 
             const n = platform.event.poll(fds.items, 20) catch |err| {

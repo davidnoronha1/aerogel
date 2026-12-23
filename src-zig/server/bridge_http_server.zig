@@ -7,7 +7,6 @@ const package_mod = @import("../packager/package.zig");
 const PackageReader = package_mod.PackageReader;
 const mime = @import("../util/mime.zig");
 const socket_mod = @import("../net/socket.zig");
-const Socket = socket_mod.Socket;
 const Listener = socket_mod.Listener;
 const log_mod = @import("../util/log.zig");
 const compress_mod = @import("../util/compress.zig");
@@ -72,7 +71,7 @@ const Shim = struct {
         const ws_url = try std.fmt.allocPrint(allocator, "ws{s}{s}", .{ origin["http".len..], bridge_mod.WsPath });
         defer allocator.free(ws_url);
         const js = try js_api.buildJSApiSourceWithLaunch(allocator, ws_url, origin, null, null);
-        return .{ .js = js, .gz = compress_mod.tryCompressGzip(allocator, js) };
+        return .{ .js = js, .gz = compress_mod.tryCompressGzip(allocator, &.{js}) };
     }
 
     fn deinit(self: Shim, allocator: std.mem.Allocator) void {
@@ -156,13 +155,7 @@ pub const GzipJob = struct {
         const data = std.Io.Dir.cwd().readFileAlloc(io, self.path, self.allocator, .limited(gzip_cache_max_entry_bytes + 1)) catch return;
         defer self.allocator.free(data);
         if (data.len != self.size) return;
-        if (self.injection) |tag| {
-            const split = splitForShim(data);
-            const slices = [_][]const u8{ split.prefix, tag, split.suffix };
-            self.gz = compress_mod.tryCompressGzipSlices(self.allocator, &slices);
-        } else {
-            self.gz = compress_mod.tryCompressGzip(self.allocator, data);
-        }
+        self.gz = gzipInjected(self.allocator, data, self.injection);
     }
 
     fn isFor(self: *const GzipJob, path: []const u8, mtime_ns: i96, size: u64) bool {
@@ -182,7 +175,7 @@ pub const Response = struct {
     server: *BridgeHttpServer,
     arena: std.mem.Allocator,
     http: *std.http.Server.Request,
-    sock: Socket,
+    fd: platform.Handle,
     sent: bool = false,
     socket_released: bool = false,
     deferred: Deferred = .none,
@@ -225,11 +218,7 @@ pub const Response = struct {
     }
 
     pub fn jsonStatus(self: *Response, status: u16, value: anytype) !void {
-        var stack_buf: [1024]u8 = undefined;
-        const body = std.fmt.bufPrint(&stack_buf, "{f}", .{std.json.fmt(value, .{})}) catch |err| switch (err) {
-            error.NoSpaceLeft => try std.fmt.allocPrint(self.arena, "{f}", .{std.json.fmt(value, .{})}),
-        };
-        try self.send(status, "application/json", body);
+        try self.send(status, "application/json", try std.json.Stringify.valueAlloc(self.arena, value, .{}));
     }
 
     pub fn notFound(self: *Response, body: []const u8) !void {
@@ -293,6 +282,14 @@ fn splitForShim(html: []const u8) ShimSplit {
         .prefix = html[0..insert_pos],
         .suffix = html[insert_pos..],
     };
+}
+
+/// `html` gzipped with `tag` (if any) inserted after `<head>`; null as for
+/// `tryCompressGzip`. Caller frees.
+fn gzipInjected(allocator: std.mem.Allocator, html: []const u8, tag: ?[]const u8) ?[]u8 {
+    const t = tag orelse return compress_mod.tryCompressGzip(allocator, &.{html});
+    const split = splitForShim(html);
+    return compress_mod.tryCompressGzip(allocator, &.{ split.prefix, t, split.suffix });
 }
 
 // ---------------------------------------------------------------------------
@@ -375,10 +372,7 @@ pub const BridgeHttpServer = struct {
 
         if (options.allowed_paths) |paths| {
             for (paths) |p| {
-                const abs_p = if (options.working_dir != null and !std.fs.path.isAbsolute(p))
-                    try std.fs.path.resolve(allocator, &.{ cwd_path, options.working_dir.?, p })
-                else
-                    try std.fs.path.resolve(allocator, &.{ cwd_path, p });
+                const abs_p = try std.fs.path.resolve(allocator, &.{ cwd_path, options.working_dir orelse ".", p });
                 errdefer allocator.free(abs_p);
                 try allowed_roots.append(abs_p);
             }
@@ -434,7 +428,7 @@ pub const BridgeHttpServer = struct {
     }
 
     pub fn deinit(self: *BridgeHttpServer) void {
-        self.closeListener();
+        if (self.listener) |*l| l.close(self.io);
         if (self.shim) |s| s.deinit(self.allocator);
         if (self.html_injection) |h| self.allocator.free(h);
         if (self.cached_arena) |*a| {
@@ -454,13 +448,6 @@ pub const BridgeHttpServer = struct {
         self.allowed_roots.deinit();
         self.middlewares.deinit();
         self.allocator.destroy(self);
-    }
-
-    fn closeListener(self: *BridgeHttpServer) void {
-        if (self.listener) |*l| {
-            l.close(self.io);
-            self.listener = null;
-        }
     }
 
     pub fn start(self: *BridgeHttpServer) !void {
@@ -530,9 +517,8 @@ pub const BridgeHttpServer = struct {
         if (!stored) arena.deinit();
     }
 
+    /// The caller holds `gzip_cache_lock`, or is the only user left.
     fn clearGzipCache(self: *BridgeHttpServer) void {
-        self.gzip_cache_lock.lockUncancelable(self.io);
-        defer self.gzip_cache_lock.unlock(self.io);
         var it = self.gzip_cache.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
@@ -559,16 +545,8 @@ pub const BridgeHttpServer = struct {
             self.allocator.free(old.key);
             self.allocator.free(old.value.gz);
         }
-        if (self.gzip_cache_bytes + gz.len > gzip_cache_max_bytes) {
-            // Simple bounded eviction: clear the cache if adding this entry would exceed cap.
-            var it = self.gzip_cache.iterator();
-            while (it.next()) |kv| {
-                self.allocator.free(kv.key_ptr.*);
-                self.allocator.free(kv.value_ptr.gz);
-            }
-            self.gzip_cache.clearRetainingCapacity();
-            self.gzip_cache_bytes = 0;
-        }
+        // Simple bounded eviction: clear the cache if adding this entry would exceed cap.
+        if (self.gzip_cache_bytes + gz.len > gzip_cache_max_bytes) self.clearGzipCache();
         const key = self.allocator.dupe(u8, abs_path) catch return;
         const val = self.allocator.dupe(u8, gz) catch {
             self.allocator.free(key);
@@ -648,7 +626,7 @@ pub const BridgeHttpServer = struct {
         res.socket_released = true;
 
         const leftover = std_ws.input.buffered();
-        handoff.callback(handoff.ctx, bridge, res.sock.stream.socket.handle, leftover);
+        handoff.callback(handoff.ctx, bridge, res.fd, leftover);
     }
 
     fn pageOriginAllowed(self: *const BridgeHttpServer, origin: ?[]const u8, strict: bool) bool {
@@ -660,12 +638,6 @@ pub const BridgeHttpServer = struct {
     // ---------------------------------------------------------------------
     // Default middleware: static file server
     // ---------------------------------------------------------------------
-
-    /// File-server middleware: serves static assets from the configured source.
-    fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
-        const self: *BridgeHttpServer = @ptrCast(@alignCast(ctx.?));
-        return self.handleStatic(req, res, next);
-    }
 
     /// Serve `path` gzipped: from the cache or a finished job, else by leaving a
     /// job for the server. `.plain` means send the file uncompressed.
@@ -715,7 +687,9 @@ pub const BridgeHttpServer = struct {
         return true;
     }
 
-    fn handleStatic(self: *BridgeHttpServer, req: *Request, res: *Response, next: *const Next) anyerror!void {
+    /// File-server middleware: serves static assets from the configured source.
+    fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
+        const self: *BridgeHttpServer = @ptrCast(@alignCast(ctx.?));
         const is_get = std.mem.eql(u8, req.method, "GET");
         const is_head = std.mem.eql(u8, req.method, "HEAD");
         if (!is_get and !is_head) {
@@ -865,16 +839,7 @@ pub const BridgeHttpServer = struct {
         if (n != st.size) return false;
 
         if (compress) {
-            if (self.html_injection) |tag| {
-                const split = splitForShim(html_data);
-                const slices = [_][]const u8{ split.prefix, tag, split.suffix };
-                if (compress_mod.tryCompressGzipSlices(self.allocator, &slices)) |gz| {
-                    defer self.allocator.free(gz);
-                    self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
-                    try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
-                    return true;
-                }
-            } else if (compress_mod.tryCompressGzip(self.allocator, html_data)) |gz| {
+            if (gzipInjected(self.allocator, html_data, self.html_injection)) |gz| {
                 defer self.allocator.free(gz);
                 self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
                 try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
@@ -897,8 +862,7 @@ pub const BridgeHttpServer = struct {
         log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, total_len });
 
         if (accept_gzip and !is_head and total_len > 256) {
-            const slices = [_][]const u8{ split.prefix, tag, split.suffix };
-            if (compress_mod.tryCompressGzipSlices(self.allocator, &slices)) |gz| {
+            if (gzipInjected(self.allocator, html, tag)) |gz| {
                 defer self.allocator.free(gz);
                 try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
                 return;
@@ -964,11 +928,10 @@ pub const BridgeHttpServer = struct {
     }
 
     fn sendBuffer(self: *BridgeHttpServer, res: *Response, content_type: []const u8, data: []const u8, accept_gzip: bool, is_head: bool) !void {
-        if (res.sent) return error.ResponseAlreadySent;
         const is_compressible = compress_mod.isCompressibleMime(content_type) and data.len > 256;
 
         if (is_compressible and accept_gzip and !is_head) {
-            if (compress_mod.tryCompressGzip(self.allocator, data)) |gz| {
+            if (compress_mod.tryCompressGzip(self.allocator, &.{data})) |gz| {
                 defer self.allocator.free(gz);
                 try self.sendWithSecurityHeaders(res, content_type, gz, "gzip");
                 return;

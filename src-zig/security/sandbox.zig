@@ -46,10 +46,7 @@ fn appendResolved(
     working_dir: ?[]const u8,
     p: []const u8,
 ) !void {
-    const abs_p = if (working_dir != null and !std.fs.path.isAbsolute(p))
-        std.fs.path.resolve(allocator, &[_][]const u8{ working_dir.?, p })
-    else
-        std.fs.path.resolve(allocator, &[_][]const u8{p});
+    const abs_p = std.fs.path.resolve(allocator, &.{ working_dir orelse ".", p });
     if (abs_p) |resolved| {
         try list.append(resolved);
     } else |_| {}
@@ -60,24 +57,13 @@ fn appendResolved(
 /// returns successfully: it never claims a sandbox that is not active.
 pub fn applySandbox(
     allocator: std.mem.Allocator,
-    io: std.Io,
     config: SandboxConfig,
     base_allowed_paths: ?[]const []const u8,
     working_dir: ?[]const u8,
     extra_read: []const []const u8,
     extra_write: []const []const u8,
 ) !void {
-    _ = io;
     if (!config.enabled) return;
-
-    if (!platform.sandbox.available) {
-        log_mod.logger.warn("[SECURITY WARNING] Syscall & Landlock sandboxing is only supported on Linux (feature requested in config but inactive on {s})", .{platform.os_name});
-        return;
-    }
-    if (platform.sandbox.abiVersion() <= 0) {
-        log_mod.logger.warn("[SECURITY WARNING] Linux kernel does not support Landlock LSM (kernel < 5.13 or CONFIG_SECURITY_LANDLOCK disabled; syscall sandboxing inactive)", .{});
-        return;
-    }
 
     var read_paths = std.array_list.Managed([]const u8).init(allocator);
     defer {

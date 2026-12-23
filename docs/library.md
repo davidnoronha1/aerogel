@@ -107,7 +107,7 @@ fn api(_: ?*anyopaque, req: *aerogel.Request, res: *aerogel.Response, next: *con
 ```
 
 `App.init` owns and frees its loaded config/package resources, bridge, server,
-and duplicated option paths (`working_dir`, `browser_prefix`). Passing a
+and duplicated option paths (`working_dir`). Passing a
 heap-backed config such as one returned by `Config.fromFile` via
 `options.config` transfers that value's ownership to the `App`; do not call
 `deinit` on your copy separately. Any other strings placed directly inside an
@@ -144,7 +144,6 @@ Useful `options` fields:
 | `config_path` | Path to `aerogel.cfg.json` |
 | `variant` | Config variant name |
 | `working_dir` | Working directory for assets/config resolution |
-| `browser_prefix` | Custom browser executable/prefix |
 | `auto_run_override` | Overrides `config.autoRun` (`""` clears it) |
 | `allow_embedded_package` | Detect an attached self-extracting package (default `true`) |
 | `default_installer` | Wire built-in installer/uninstaller bridge hooks (default `true`) |

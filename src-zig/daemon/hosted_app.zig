@@ -28,6 +28,13 @@ pub const TargetEntry = struct {
     /// Owner scope for launcher-granted file capabilities of this window.
     /// `0` when the window was opened without file arguments.
     grant_scope: u64 = 0,
+
+    pub fn deinit(self: *const TargetEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.target_id);
+        allocator.free(self.session_id);
+        if (self.instance_key) |k| allocator.free(k);
+        if (self.window_identity) |w| allocator.free(w);
+    }
 };
 
 pub const DaemonApp = struct {
@@ -58,7 +65,7 @@ pub const DaemonApp = struct {
     unloading: bool = false,
 
     pub fn workerMain(self: *DaemonApp) void {
-        app_core.sandboxThread(self.allocator, self.io, self.slug, &self.config, self.working_dir, self.builtin_fs);
+        app_core.sandboxThread(self.allocator, self.slug, &self.config, self.working_dir, self.builtin_fs);
         app_core.serveCalls(self.bridge);
     }
 
@@ -76,12 +83,7 @@ pub const DaemonApp = struct {
             self.worker_thread = null;
         }
 
-        for (self.targets.items) |t| {
-            self.allocator.free(t.target_id);
-            self.allocator.free(t.session_id);
-            if (t.instance_key) |k| self.allocator.free(k);
-            if (t.window_identity) |w| self.allocator.free(w);
-        }
+        for (self.targets.items) |t| t.deinit(self.allocator);
         self.targets.deinit(self.allocator);
 
         self.sub_server.deinit();

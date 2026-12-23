@@ -6,10 +6,6 @@ const process = @import("../process.zig");
 
 pub const Pid = c.pid_t;
 
-pub fn pidFromChild(id: std.process.Child.Id) Pid {
-    return id;
-}
-
 pub fn currentPid() u32 {
     return @intCast(c.getpid());
 }
@@ -162,12 +158,6 @@ pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv:
         c.exit(127);
     }
     return pid;
-}
-
-pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
-    _ = try spawnBackground(allocator, exe_path, argv, log_path);
-    // The parent does not wait: launchers usually exit at once and init
-    // adopts the child.
 }
 
 var stop_flag: ?*std.atomic.Value(bool) = null;

@@ -575,16 +575,10 @@ pub fn getMimeType(ext: []const u8) []const u8 {
     var e = ext;
     if (e.len > 0 and e[0] == '.') e = e[1..];
     if (e.len == 0) return "application/octet-stream";
-    // map keys are lowercase; do case-insensitive lookup via lowercasing into stack buf
+    // Map keys are lowercase, and all far shorter than the buffer.
     var buf: [64]u8 = undefined;
     if (e.len <= buf.len) {
-        const lower = std.ascii.lowerString(buf[0..e.len], e);
-        if (mime_map.get(lower)) |v| return v;
-    } else {
-        // fallback: linear scan case-insensitive (rare long ext)
-        for (mime_map.keys(), mime_map.values()) |k, v| {
-            if (std.ascii.eqlIgnoreCase(k, e)) return v;
-        }
+        if (mime_map.get(std.ascii.lowerString(buf[0..e.len], e))) |v| return v;
     }
     return "application/octet-stream";
 }

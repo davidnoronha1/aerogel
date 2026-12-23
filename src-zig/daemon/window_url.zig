@@ -4,6 +4,7 @@
 //! are accepted, and the daemon's own HTTP port is always refused.
 
 const std = @import("std");
+const origin = @import("origin.zig");
 
 pub const WindowUrlError = error{
     InvalidUrl,
@@ -14,11 +15,8 @@ pub const WindowUrlError = error{
     ForbiddenDaemonPort,
 };
 
-fn componentToRaw(comp: std.Uri.Component, buf: []u8) ![]const u8 {
-    return comp.toRaw(buf);
-}
-
-pub fn isAllowedLoopbackHost(host: []const u8) bool {
+/// `host` must be lowercase.
+fn isAllowedLoopbackHost(host: []const u8) bool {
     if (std.mem.eql(u8, host, "localhost")) return true;
     if (std.mem.eql(u8, host, "127.0.0.1")) return true;
     const suffix = ".localhost";
@@ -27,11 +25,7 @@ pub fn isAllowedLoopbackHost(host: []const u8) bool {
     if (prefix.len == 0 or prefix.len > 240) return false;
     var it = std.mem.splitScalar(u8, prefix, '.');
     while (it.next()) |label| {
-        if (label.len == 0 or label.len > 63) return false;
-        if (label[0] == '-' or label[label.len - 1] == '-') return false;
-        for (label) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
-        }
+        if (!origin.isCleanDnsLabel(label)) return false;
     }
     return true;
 }
@@ -49,11 +43,10 @@ pub fn validateWindowUrl(url: []const u8, daemon_port: u16) WindowUrlError!void 
 
     const host_comp = uri.host orelse return error.InvalidHost;
     var host_buf: [256]u8 = undefined;
-    const host_raw = componentToRaw(host_comp, &host_buf) catch return error.InvalidHost;
+    const host_raw = host_comp.toRaw(&host_buf) catch return error.InvalidHost;
     if (host_raw.len == 0) return error.InvalidHost;
     var lower_buf: [256]u8 = undefined;
-    for (host_raw, 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
-    const host = lower_buf[0..host_raw.len];
+    const host = std.ascii.lowerString(&lower_buf, host_raw);
 
     if (!isAllowedLoopbackHost(host)) return error.ForbiddenHost;
 
@@ -74,8 +67,8 @@ pub fn windowUrlMatches(wanted: []const u8, actual: []const u8) bool {
     const a_host_comp = a.host orelse return false;
     var wh_buf: [256]u8 = undefined;
     var ah_buf: [256]u8 = undefined;
-    const wh = componentToRaw(w_host_comp, &wh_buf) catch return false;
-    const ah = componentToRaw(a_host_comp, &ah_buf) catch return false;
+    const wh = w_host_comp.toRaw(&wh_buf) catch return false;
+    const ah = a_host_comp.toRaw(&ah_buf) catch return false;
     if (!std.ascii.eqlIgnoreCase(wh, ah)) return false;
 
     const wp: u16 = w.port orelse 80;
@@ -84,16 +77,16 @@ pub fn windowUrlMatches(wanted: []const u8, actual: []const u8) bool {
 
     var wp_buf: [2048]u8 = undefined;
     var ap_buf: [2048]u8 = undefined;
-    const w_path_raw = componentToRaw(w.path, &wp_buf) catch return false;
-    const a_path_raw = componentToRaw(a.path, &ap_buf) catch return false;
+    const w_path_raw = w.path.toRaw(&wp_buf) catch return false;
+    const a_path_raw = a.path.toRaw(&ap_buf) catch return false;
     const w_path = if (w_path_raw.len == 0) "/" else w_path_raw;
     const a_path = if (a_path_raw.len == 0) "/" else a_path_raw;
     if (!std.mem.eql(u8, w_path, a_path)) return false;
 
     var wq_buf: [2048]u8 = undefined;
     var aq_buf: [2048]u8 = undefined;
-    const w_q: ?[]const u8 = if (w.query) |q| (componentToRaw(q, &wq_buf) catch return false) else null;
-    const a_q: ?[]const u8 = if (a.query) |q| (componentToRaw(q, &aq_buf) catch return false) else null;
+    const w_q: ?[]const u8 = if (w.query) |q| (q.toRaw(&wq_buf) catch return false) else null;
+    const a_q: ?[]const u8 = if (a.query) |q| (q.toRaw(&aq_buf) catch return false) else null;
     if (w_q == null and a_q == null) return true;
     if (w_q == null or a_q == null) return false;
     return std.mem.eql(u8, w_q.?, a_q.?);

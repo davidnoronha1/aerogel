@@ -14,11 +14,6 @@ const impl = switch (builtin.os.tag) {
     else => @import("none/sandbox.zig"),
 };
 
-/// Name of the mechanism, for logs ("Landlock" or "none").
-pub const mechanism: []const u8 = impl.mechanism;
-/// Whether this OS has a sandbox backend at all (comptime).
-pub const available: bool = impl.available;
-
 /// What the sandbox should allow. Paths must be absolute.
 pub const Policy = struct {
     allow_subprocess: bool = false,

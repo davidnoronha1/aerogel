@@ -6,8 +6,8 @@ const path_util = @import("util/path.zig");
 const log_mod = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
 const pwa_install = @import("pwa_install.zig");
-
-pub const AEROGEL_VERSION = "0.0.1";
+const banner = @import("banner.zig");
+const cli_args = @import("cli_args.zig");
 
 /// Disable Zig's default per-thread 256 KB signal-stack TLS buffer. It is
 /// allocated for every thread in the process (and in each loaded native .so)
@@ -17,30 +17,6 @@ pub const std_options: std.Options = .{ .signal_stack_size = null };
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-
-pub fn printBanner() void {
-    const esc = "\x1b";
-    std.debug.print(
-        \\{s}[38;5;51m    ___    ______ ____   ____   ______ ______ __   {s}[0m
-        \\{s}[38;5;45m   /   |  / ____// __ \ / __ \ / ____// ____// /   {s}[0m
-        \\{s}[38;5;39m  / /| | / __/  / /_/ // / / // / __ / __/  / /    {s}[0m
-        \\{s}[38;5;33m / ___ |/ /___ / _, _// /_/ // /_/ // /___ / /___  {s}[0m
-        \\{s}[38;5;27m/_/  |_/_____//_/ |_| \____/ \____//_____//_____/  {s}[0m
-        \\
-        \\  {s}[1mAerogel{s}[0m v{s} {s}[90m•{s}[0m Built with {s}[38;5;214mZig {s}{s}[0m
-        \\
-    , .{
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        esc,                        esc,
-        AEROGEL_VERSION,            esc,
-        esc,                        esc,
-        builtin.zig_version_string, esc,
-    });
-}
 
 pub fn main(init: std.process.Init) !void {
     time_mod.setIo(init.io);
@@ -75,12 +51,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    printBanner();
+    banner.print("Aerogel");
 
     var config_path: ?[]const u8 = null;
     var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
-    var browser_prefix: ?[]const u8 = null;
     var browser_wrapper: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
@@ -92,46 +67,22 @@ pub fn main(init: std.process.Init) !void {
     while (pending_arg orelse args_iter.next()) |a| {
         pending_arg = null;
         saw_arg = true;
-        if (std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) {
-            if (args_iter.next()) |v| config_path = v;
-        } else if (std.mem.startsWith(u8, a, "--config=")) {
-            config_path = a["--config=".len..];
-        } else if (std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) {
-            if (args_iter.next()) |v| variant = v;
-        } else if (std.mem.startsWith(u8, a, "--variant=")) {
-            variant = a["--variant=".len..];
-        } else if (std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--workingDirectory")) {
-            if (args_iter.next()) |v| working_dir = v;
-        } else if (std.mem.startsWith(u8, a, "--workingDir=")) {
-            working_dir = a["--workingDir=".len..];
-        } else if (std.mem.startsWith(u8, a, "--workingDirectory=")) {
-            working_dir = a["--workingDirectory=".len..];
-        } else if (std.mem.eql(u8, a, "--browserPrefix")) {
-            if (args_iter.next()) |v| browser_prefix = v;
-        } else if (std.mem.startsWith(u8, a, "--browserPrefix=")) {
-            browser_prefix = a["--browserPrefix=".len..];
-        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
-            browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
-        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
-            browser_wrapper = a["--browser-wrapper=".len..];
-        } else if (std.mem.eql(u8, a, "--buildPackage")) {
-            if (args_iter.next()) |v| build_package = v;
-        } else if (std.mem.startsWith(u8, a, "--buildPackage=")) {
-            build_package = a["--buildPackage=".len..];
-        } else if (std.mem.eql(u8, a, "--aerogelBinary")) {
-            if (args_iter.next()) |v| aerogel_binary = v;
-        } else if (std.mem.startsWith(u8, a, "--aerogelBinary=")) {
-            aerogel_binary = a["--aerogelBinary=".len..];
-        } else if (std.mem.eql(u8, a, "--ignoreFile") or std.mem.eql(u8, a, "--ignore")) {
-            if (args_iter.next()) |v| try ignore_files.append(arena, v);
-        } else if (std.mem.startsWith(u8, a, "--ignoreFile=")) {
-            try ignore_files.append(arena, a["--ignoreFile=".len..]);
-        } else if (std.mem.startsWith(u8, a, "--ignore=")) {
-            try ignore_files.append(arena, a["--ignore=".len..]);
-        } else if (std.mem.eql(u8, a, "--autoRun")) {
-            if (args_iter.next()) |v| auto_run_override = v;
-        } else if (std.mem.startsWith(u8, a, "--autoRun=")) {
-            auto_run_override = a["--autoRun=".len..];
+        if (cli_args.value(&args_iter, a, &.{ "--config", "-c" })) |v| {
+            config_path = v orelse config_path;
+        } else if (cli_args.value(&args_iter, a, &.{ "--variant", "-v" })) |v| {
+            variant = v orelse variant;
+        } else if (cli_args.value(&args_iter, a, &.{ "--workingDir", "--workingDirectory" })) |v| {
+            working_dir = v orelse working_dir;
+        } else if (cli_args.value(&args_iter, a, &.{"--browser-wrapper"})) |v| {
+            browser_wrapper = v orelse return error.MissingBrowserWrapperArgument;
+        } else if (cli_args.value(&args_iter, a, &.{"--buildPackage"})) |v| {
+            build_package = v orelse build_package;
+        } else if (cli_args.value(&args_iter, a, &.{"--aerogelBinary"})) |v| {
+            aerogel_binary = v orelse aerogel_binary;
+        } else if (cli_args.value(&args_iter, a, &.{ "--ignoreFile", "--ignore" })) |v| {
+            if (v) |path| try ignore_files.append(arena, path);
+        } else if (cli_args.value(&args_iter, a, &.{"--autoRun"})) |v| {
+            auto_run_override = v orelse auto_run_override;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             printUsage();
             return;
@@ -155,22 +106,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (config_path == null) {
-        const candidates = [_][]const u8{
-            "aerogel.cfg.json",
-            "config.json",
-        };
-        for (candidates) |cand| {
-            const target_path = if (working_dir) |wd|
-                try std.fs.path.join(arena, &.{ wd, cand })
-            else
-                cand;
-            if (std.Io.Dir.cwd().access(init.io, target_path, .{})) |_| {
-                config_path = cand;
-                break;
-            } else |_| {}
-        }
-    }
+    if (config_path == null) config_path = config_mod.findDefaultName(init.io, working_dir);
 
     if (build_package) |out| {
         const cp = config_path orelse {
@@ -207,15 +143,8 @@ pub fn main(init: std.process.Init) !void {
             return error.MissingConfig;
         }
 
-        const resolved_lib = if (working_dir != null and !std.fs.path.isAbsolute(lib.?))
-            try std.fs.path.join(arena, &.{ working_dir.?, lib.? })
-        else
-            lib.?;
-
-        const resolved_app_dir = if (working_dir != null and !std.fs.path.isAbsolute(app_dir))
-            try std.fs.path.join(arena, &.{ working_dir.?, app_dir })
-        else
-            app_dir;
+        const resolved_lib = try config_mod.pathIn(arena, working_dir, lib.?);
+        const resolved_app_dir = try config_mod.pathIn(arena, working_dir, app_dir);
 
         try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
@@ -226,7 +155,6 @@ pub fn main(init: std.process.Init) !void {
         .config_path = config_path,
         .variant = variant,
         .working_dir = working_dir,
-        .browser_prefix = browser_prefix,
         .browser_wrapper = browser_wrapper,
         .auto_run_override = auto_run_override,
     }) catch |err| {
@@ -255,38 +183,22 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
     var close_target: ?[]const u8 = null;
 
     while (args_iter.next()) |a| {
-        if (std.mem.eql(u8, a, "--socket")) {
-            opts.socket_path = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--socket=")) {
-            opts.socket_path = a["--socket=".len..];
-        } else if (std.mem.eql(u8, a, "--port")) {
-            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
-        } else if (std.mem.startsWith(u8, a, "--port=")) {
-            opts.port = try std.fmt.parseInt(u16, a["--port=".len..], 10);
-        } else if (std.mem.eql(u8, a, "--idle-timeout")) {
-            if (args_iter.next()) |v| opts.idle_timeout_ms = try std.fmt.parseInt(u64, v, 10);
-        } else if (std.mem.startsWith(u8, a, "--idle-timeout=")) {
-            opts.idle_timeout_ms = try std.fmt.parseInt(u64, a["--idle-timeout=".len..], 10);
-        } else if (std.mem.eql(u8, a, "--profile-dir")) {
-            opts.profile_dir = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--profile-dir=")) {
-            opts.profile_dir = a["--profile-dir=".len..];
-        } else if (std.mem.eql(u8, a, "--browser")) {
-            opts.browser_path = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--browser=")) {
-            opts.browser_path = a["--browser=".len..];
-        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
-            opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
-        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
-            opts.browser_wrapper = a["--browser-wrapper=".len..];
-        } else if (std.mem.eql(u8, a, "--browser-args")) {
-            opts.browser_args = args_iter.next() orelse return error.MissingBrowserArgsArgument;
-        } else if (std.mem.startsWith(u8, a, "--browser-args=")) {
-            opts.browser_args = a["--browser-args=".len..];
-        } else if (std.mem.eql(u8, a, "--target")) {
-            close_target = args_iter.next() orelse return error.MissingTargetArgument;
-        } else if (std.mem.startsWith(u8, a, "--target=")) {
-            close_target = a["--target=".len..];
+        if (cli_args.value(args_iter, a, &.{"--socket"})) |v| {
+            opts.socket_path = v;
+        } else if (cli_args.value(args_iter, a, &.{"--port"})) |v| {
+            if (v) |port| opts.port = try std.fmt.parseInt(u16, port, 10);
+        } else if (cli_args.value(args_iter, a, &.{"--idle-timeout"})) |v| {
+            if (v) |ms| opts.idle_timeout_ms = try std.fmt.parseInt(u64, ms, 10);
+        } else if (cli_args.value(args_iter, a, &.{"--profile-dir"})) |v| {
+            opts.profile_dir = v;
+        } else if (cli_args.value(args_iter, a, &.{"--browser"})) |v| {
+            opts.browser_path = v;
+        } else if (cli_args.value(args_iter, a, &.{"--browser-wrapper"})) |v| {
+            opts.browser_wrapper = v orelse return error.MissingBrowserWrapperArgument;
+        } else if (cli_args.value(args_iter, a, &.{"--browser-args"})) |v| {
+            opts.browser_args = v orelse return error.MissingBrowserArgsArgument;
+        } else if (cli_args.value(args_iter, a, &.{"--target"})) |v| {
+            close_target = v orelse return error.MissingTargetArgument;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             printUsage();
             return;
@@ -405,51 +317,26 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         }
         if (std.mem.eql(u8, a, "--")) {
             after_dash_dash = true;
-        } else if (std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) {
-            opts.config_path = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--config=")) {
-            opts.config_path = a["--config=".len..];
-        } else if (std.mem.eql(u8, a, "--variant") or std.mem.eql(u8, a, "-v")) {
-            opts.variant = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--variant=")) {
-            opts.variant = a["--variant=".len..];
-        } else if (std.mem.eql(u8, a, "--workingDir") or std.mem.eql(u8, a, "--appDir")) {
-            opts.app_dir = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--workingDir=")) {
-            opts.app_dir = a["--workingDir=".len..];
-        } else if (std.mem.startsWith(u8, a, "--appDir=")) {
-            opts.app_dir = a["--appDir=".len..];
-        } else if (std.mem.eql(u8, a, "--socket")) {
-            opts.socket_path = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--socket=")) {
-            opts.socket_path = a["--socket=".len..];
-        } else if (std.mem.eql(u8, a, "--instance-key")) {
-            opts.instance_key = args_iter.next();
-        } else if (std.mem.startsWith(u8, a, "--instance-key=")) {
-            opts.instance_key = a["--instance-key=".len..];
-        } else if (std.mem.eql(u8, a, "--idle-timeout")) {
-            if (args_iter.next()) |v| opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, v, 10);
-        } else if (std.mem.startsWith(u8, a, "--idle-timeout=")) {
-            opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, a["--idle-timeout=".len..], 10);
-        } else if (std.mem.eql(u8, a, "--file") or std.mem.eql(u8, a, "--file-rw")) {
-            const access: client_mod.LaunchFileAccess = if (std.mem.eql(u8, a, "--file-rw"))
-                .read_write
-            else
-                .read;
-            const path = args_iter.next() orelse return error.MissingFileArgument;
-            try file_requests.append(arena, .{ .path = path, .access = access });
-        } else if (std.mem.startsWith(u8, a, "--file=")) {
-            try file_requests.append(arena, .{ .path = a["--file=".len..], .access = .read });
-        } else if (std.mem.startsWith(u8, a, "--file-rw=")) {
-            try file_requests.append(arena, .{ .path = a["--file-rw=".len..], .access = .read_write });
-        } else if (std.mem.eql(u8, a, "--browser-wrapper")) {
-            opts.browser_wrapper = args_iter.next() orelse return error.MissingBrowserWrapperArgument;
-        } else if (std.mem.startsWith(u8, a, "--browser-wrapper=")) {
-            opts.browser_wrapper = a["--browser-wrapper=".len..];
-        } else if (std.mem.eql(u8, a, "--browser-args")) {
-            opts.browser_args = args_iter.next() orelse return error.MissingBrowserArgsArgument;
-        } else if (std.mem.startsWith(u8, a, "--browser-args=")) {
-            opts.browser_args = a["--browser-args=".len..];
+        } else if (cli_args.value(args_iter, a, &.{ "--config", "-c" })) |v| {
+            opts.config_path = v;
+        } else if (cli_args.value(args_iter, a, &.{ "--variant", "-v" })) |v| {
+            opts.variant = v;
+        } else if (cli_args.value(args_iter, a, &.{ "--workingDir", "--appDir" })) |v| {
+            opts.app_dir = v;
+        } else if (cli_args.value(args_iter, a, &.{"--socket"})) |v| {
+            opts.socket_path = v;
+        } else if (cli_args.value(args_iter, a, &.{"--instance-key"})) |v| {
+            opts.instance_key = v;
+        } else if (cli_args.value(args_iter, a, &.{"--idle-timeout"})) |v| {
+            if (v) |ms| opts.daemon_idle_timeout_ms = try std.fmt.parseInt(u64, ms, 10);
+        } else if (cli_args.value(args_iter, a, &.{"--file"})) |v| {
+            try file_requests.append(arena, .{ .path = v orelse return error.MissingFileArgument, .access = .read });
+        } else if (cli_args.value(args_iter, a, &.{"--file-rw"})) |v| {
+            try file_requests.append(arena, .{ .path = v orelse return error.MissingFileArgument, .access = .read_write });
+        } else if (cli_args.value(args_iter, a, &.{"--browser-wrapper"})) |v| {
+            opts.browser_wrapper = v orelse return error.MissingBrowserWrapperArgument;
+        } else if (cli_args.value(args_iter, a, &.{"--browser-args"})) |v| {
+            opts.browser_args = v orelse return error.MissingBrowserArgsArgument;
         } else if (std.mem.eql(u8, a, "--no-daemon")) {
             opts.no_daemon = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -465,15 +352,6 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
     var res = try client_mod.launch(init, opts);
     defer res.deinit(init.gpa);
 
-    const OutFile = struct {
-        path: []const u8,
-        requested: client_mod.LaunchFileAccess,
-        granted: client_mod.LaunchFileAccess,
-    };
-    const out_files = try arena.alloc(OutFile, res.files.len);
-    for (res.files, 0..) |f, i| {
-        out_files[i] = .{ .path = f.path, .requested = f.requested, .granted = f.granted };
-    }
     const Out = struct {
         mode: []const u8,
         appId: []const u8,
@@ -482,7 +360,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         targetId: []const u8,
         reused: bool,
         windowIdentity: ?[]const u8 = null,
-        files: []const OutFile,
+        files: []const client_mod.LaunchFileResult,
     };
     const line = try protocol.encodeLine(arena, Out{
         .mode = @tagName(res.mode),
@@ -492,7 +370,7 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         .targetId = res.target_id,
         .reused = res.reused,
         .windowIdentity = res.window_identity,
-        .files = out_files,
+        .files = res.files,
     });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
 }
@@ -506,7 +384,7 @@ fn printUsage() void {
         \\aerogel (zig) — microapp host
         \\
         \\Usage:
-        \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browserPrefix <str>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
+        \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
         \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
         \\
@@ -514,7 +392,6 @@ fn printUsage() void {
         \\  --config, -c <path>    config file (json)
         \\  --variant, -v <name>   config variant to use (e.g. package, macos, windows)
         \\  --workingDir <dir>     working directory
-        \\  --browserPrefix <str>  custom browser launch prefix
         \\  --browser-wrapper <cmd> run the browser through this argv wrapper (overrides AEROGEL_BROWSER_WRAPPER)
         \\  --browser-args <str>   extra browser arguments appended after aerogel's own (overrides AEROGEL_BROWSER_ARGS)
         \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
@@ -527,6 +404,7 @@ fn printUsage() void {
 }
 
 test {
+    _ = cli_args;
     _ = @import("config.zig");
     _ = @import("util/mime.zig");
     _ = @import("util/ignore.zig");

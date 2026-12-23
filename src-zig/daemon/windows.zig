@@ -6,6 +6,7 @@ const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
 const window_url = @import("window_url.zig");
+const cdp = @import("../protocol/cdp.zig");
 const daemon_mod = @import("daemon.zig");
 const Daemon = daemon_mod.Daemon;
 
@@ -46,22 +47,6 @@ pub const ExternalWindow = struct {
     fd: platform.Handle,
 };
 
-pub fn writeBestEffort(fd: platform.Handle, bytes: []const u8) bool {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = platform.handle.write(fd, bytes[off..]) catch return false;
-        if (n == 0) return false;
-        off += n;
-    }
-    return true;
-}
-
-pub fn sendClosedAndClose(fd: platform.Handle) void {
-    if (!platform.handle.isValid(fd)) return;
-    _ = writeBestEffort(fd, "{\"event\":\"closed\"}\n");
-    platform.handle.close(fd);
-}
-
 pub fn findExternalWindowIndex(self: *const Daemon, target_id: []const u8) ?usize {
     for (self.external_windows.items, 0..) |ew, i| {
         if (std.mem.eql(u8, ew.target_id, target_id)) return i;
@@ -74,9 +59,8 @@ pub fn closeExternalWindowByIndex(self: *Daemon, idx: usize, notify_client: bool
     const ew = self.external_windows.swapRemove(idx);
     defer self.allocator.free(ew.target_id);
     self.idle_timer.onWindowClosed(now);
-    if (notify_client) {
-        sendClosedAndClose(ew.fd);
-    } else if (platform.handle.isValid(ew.fd)) {
+    if (platform.handle.isValid(ew.fd)) {
+        if (notify_client) platform.handle.writeAll(ew.fd, "{\"event\":\"closed\"}\n") catch {};
         platform.handle.close(ew.fd);
     }
     log_mod.logger.info("[daemon] External window closed targetId={s} ({d} total)", .{
@@ -159,7 +143,6 @@ pub fn processExternalWindowPolls(
     start: usize,
     count: usize,
 ) void {
-    const cdp = @import("../protocol/cdp.zig");
     var to_close: std.ArrayList(usize) = .empty;
     defer to_close.deinit(self.allocator);
 
@@ -179,11 +162,7 @@ pub fn processExternalWindowPolls(
         const idx = to_close.items[j];
         if (idx >= self.external_windows.items.len) continue;
         const tid = self.external_windows.items[idx].target_id;
-        if (self.cdp.isAlive()) {
-            _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
-                .targetId = tid,
-            }) catch {};
-        }
+        self.cdp.closeTarget(tid) catch {};
         self.closeExternalWindowByIndex(idx, false);
     }
 }
@@ -214,12 +193,7 @@ pub fn onTargetInfo(
     defer pw.deinit();
 
     if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) {
-        const cdp = @import("../protocol/cdp.zig");
-        if (self.cdp.isAlive()) {
-            _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
-                .targetId = target_id,
-            }) catch {};
-        }
+        self.cdp.closeTarget(target_id) catch {};
         return;
     }
 
@@ -237,16 +211,11 @@ pub fn onTargetInfo(
     };
     defer self.allocator.free(reply);
 
-    if (!writeBestEffort(pw.client_fd, reply)) {
-        const cdp = @import("../protocol/cdp.zig");
-        if (self.cdp.isAlive()) {
-            _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
-                .targetId = owned_tid,
-            }) catch {};
-        }
+    platform.handle.writeAll(pw.client_fd, reply) catch {
+        self.cdp.closeTarget(owned_tid) catch {};
         self.allocator.free(owned_tid);
         return;
-    }
+    };
 
     const fd = pw.client_fd;
     pw.client_fd = platform.invalid_handle;
@@ -254,12 +223,7 @@ pub fn onTargetInfo(
         .target_id = owned_tid,
         .fd = fd,
     }) catch {
-        const cdp = @import("../protocol/cdp.zig");
-        if (self.cdp.isAlive()) {
-            _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
-                .targetId = owned_tid,
-            }) catch {};
-        }
+        self.cdp.closeTarget(owned_tid) catch {};
         platform.handle.close(fd);
         self.allocator.free(owned_tid);
         return;
@@ -272,7 +236,6 @@ pub fn onTargetInfo(
 
 pub fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const u8) void {
     if (pw.stage != .get_targets) return;
-    const cdp = @import("../protocol/cdp.zig");
     const Parsed = struct {
         result: ?cdp.GetTargetsResult = null,
         @"error": ?cdp.CdpErrorDetail = null,

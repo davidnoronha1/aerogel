@@ -120,12 +120,6 @@ pub const LaunchResult = struct {
 // Launch files
 // ---------------------------------------------------------------------------
 
-const ResolvedLaunchFile = struct {
-    path: []u8,
-    requested: LaunchFileAccess,
-    granted: LaunchFileAccess,
-};
-
 /// Resolve explicit file requests against the launcher's cwd/credentials,
 /// deduplicating by canonical path (keeping the strongest requested access).
 /// Missing/unreadable/non-regular explicit files fail the launch; a `read_write`
@@ -134,8 +128,8 @@ fn resolveLaunchFiles(
     allocator: std.mem.Allocator,
     requests: []const LaunchFileRequest,
     cwd: []const u8,
-) ![]ResolvedLaunchFile {
-    var out: std.ArrayList(ResolvedLaunchFile) = .empty;
+) ![]LaunchFileResult {
+    var out: std.ArrayList(LaunchFileResult) = .empty;
     errdefer {
         for (out.items) |f| allocator.free(f.path);
         out.deinit(allocator);
@@ -184,7 +178,7 @@ fn resolveLaunchFiles(
 
 fn copyFileResults(
     allocator: std.mem.Allocator,
-    resolved: []const ResolvedLaunchFile,
+    resolved: []const LaunchFileResult,
 ) ![]LaunchFileResult {
     if (resolved.len == 0) return &.{};
     const results = try allocator.alloc(LaunchFileResult, resolved.len);
@@ -205,6 +199,12 @@ fn copyFileResults(
     return results;
 }
 
+fn wireFiles(arena: std.mem.Allocator, resolved: []const LaunchFileResult) ![]protocol.LaunchFile {
+    const entries = try arena.alloc(protocol.LaunchFile, resolved.len);
+    for (resolved, entries) |f, *e| e.* = .{ .path = f.path, .read = true, .write = f.granted == .read_write };
+    return entries;
+}
+
 // ---------------------------------------------------------------------------
 // Control socket commands
 // ---------------------------------------------------------------------------
@@ -220,18 +220,40 @@ fn configDisablesDaemon(allocator: std.mem.Allocator, io: std.Io, config_path: ?
     return false;
 }
 
-fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8) !std.json.Parsed(protocol.ClientResponse) {
-    const fd = try socket_util.connectControl(socket_path);
-    defer platform.handle.close(fd);
-    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
-    try protocol.writeAllFd(fd, req_line);
-    const line_opt = try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES);
+/// Connect to the daemon, refusing one run by another user.
+fn connectDaemon(socket_path: []const u8) !platform.Handle {
+    const fd = try platform.ipc.connect(socket_path);
+    errdefer platform.handle.close(fd);
+    if (!platform.ipc.peerIsSameUser(fd)) return error.DaemonPeerUidMismatch;
+    return fd;
+}
+
+fn parseReply(allocator: std.mem.Allocator, line_opt: ?[]u8) !std.json.Parsed(protocol.ClientResponse) {
     const line = line_opt orelse return error.ConnectionClosed;
     defer allocator.free(line);
-    return try std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
+    return std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
+}
+
+fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8) !std.json.Parsed(protocol.ClientResponse) {
+    const fd = try connectDaemon(socket_path);
+    defer platform.handle.close(fd);
+    try platform.handle.writeAll(fd, req_line);
+    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, null));
+}
+
+/// Send one request line to the daemon at the default or overridden socket.
+fn request(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+    req_line: []const u8,
+) !std.json.Parsed(protocol.ClientResponse) {
+    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
+    defer paths.deinit(allocator);
+    return sendRawRequest(allocator, paths.socket, req_line);
 }
 
 pub fn ping(
@@ -239,9 +261,7 @@ pub fn ping(
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
 ) !std.json.Parsed(protocol.ClientResponse) {
-    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
-    defer paths.deinit(allocator);
-    return sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n");
+    return request(allocator, environ, socket_override, ping_line);
 }
 
 pub fn list(
@@ -249,9 +269,7 @@ pub fn list(
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
 ) !std.json.Parsed(protocol.ClientResponse) {
-    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
-    defer paths.deinit(allocator);
-    return sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"list\"}\n");
+    return request(allocator, environ, socket_override, "{\"v\":1,\"cmd\":\"list\"}\n");
 }
 
 pub fn close(
@@ -260,16 +278,9 @@ pub fn close(
     socket_override: ?[]const u8,
     target_id: []const u8,
 ) !std.json.Parsed(protocol.ClientResponse) {
-    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
-    defer paths.deinit(allocator);
-    const Req = struct {
-        v: u32 = protocol.PROTOCOL_VERSION,
-        cmd: []const u8 = "close",
-        targetId: []const u8,
-    };
-    const line = try protocol.encodeLine(allocator, Req{ .targetId = target_id });
+    const line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "close", .targetId = target_id });
     defer allocator.free(line);
-    return sendRawRequest(allocator, paths.socket, line);
+    return request(allocator, environ, socket_override, line);
 }
 
 pub fn shutdown(
@@ -277,10 +288,10 @@ pub fn shutdown(
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
 ) !std.json.Parsed(protocol.ClientResponse) {
-    var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
-    defer paths.deinit(allocator);
-    return sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"shutdown\"}\n");
+    return request(allocator, environ, socket_override, "{\"v\":1,\"cmd\":\"shutdown\"}\n");
 }
+
+const ping_line = "{\"v\":1,\"cmd\":\"ping\"}\n";
 
 // ---------------------------------------------------------------------------
 // Starting the daemon
@@ -326,16 +337,58 @@ pub fn checkDaemonWrapper(
     return error.DaemonBrowserWrapperMismatch;
 }
 
+/// The wrapper and browser arguments this launcher asks for, from its options
+/// or the environment. Both are parsed here so a bad value fails early.
+const Requested = struct {
+    explicit_wrapper: bool,
+    raw_wrapper: ?[]const u8,
+    wrapper_argv: ?[][]const u8,
+    explicit_args: bool,
+    raw_args: ?[]const u8,
+
+    fn init(process: std.process.Init, wrapper: ?[]const u8, args: ?[]const u8) !Requested {
+        const allocator = process.gpa;
+        const raw_wrapper = wrapper_mod.selectRaw(wrapper, process.environ_map, .wrapper);
+        const wrapper_argv = if (raw_wrapper != null)
+            try wrapper_mod.parseFromEnv(allocator, process.io, process.environ_map, wrapper, .wrapper)
+        else
+            null;
+        errdefer if (wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
+
+        const raw_args = wrapper_mod.selectRaw(args, process.environ_map, .args);
+        if (raw_args != null) {
+            const parsed = try wrapper_mod.parseFromEnv(allocator, process.io, process.environ_map, args, .args);
+            if (parsed) |pa| wrapper_mod.freeArgv(allocator, pa);
+        }
+        return .{
+            .explicit_wrapper = wrapper != null,
+            .raw_wrapper = raw_wrapper,
+            .wrapper_argv = wrapper_argv,
+            .explicit_args = args != null,
+            .raw_args = raw_args,
+        };
+    }
+
+    fn deinit(self: Requested, allocator: std.mem.Allocator) void {
+        if (self.wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
+    }
+};
+
+/// Whether a daemon answers on `socket_path`. One with a different wrapper is an error.
+fn daemonAnswers(allocator: std.mem.Allocator, socket_path: []const u8, requested: Requested) !bool {
+    const resp = sendRawRequest(allocator, socket_path, ping_line) catch return false;
+    defer resp.deinit();
+    try checkDaemonWrapper(allocator, requested.explicit_wrapper, requested.wrapper_argv, resp.value.browserWrapper);
+    return true;
+}
+
 fn spawnDaemonDetached(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
-    requested_explicit: bool,
-    requested_raw_wrapper: ?[]const u8,
-    requested_args_explicit: bool,
-    requested_raw_args: ?[]const u8,
+    requested: Requested,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -375,11 +428,11 @@ fn spawnDaemonDetached(
         try argv.append(a, "--idle-timeout");
         try argv.append(a, try std.fmt.allocPrint(a, "{d}", .{ms}));
     }
-    if (requested_explicit or requested_raw_wrapper != null) {
-        try argv.append(a, try std.fmt.allocPrint(a, "--browser-wrapper={s}", .{requested_raw_wrapper orelse ""}));
+    if (requested.explicit_wrapper or requested.raw_wrapper != null) {
+        try argv.append(a, try std.fmt.allocPrint(a, "--browser-wrapper={s}", .{requested.raw_wrapper orelse ""}));
     }
-    if (requested_args_explicit or requested_raw_args != null) {
-        try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested_raw_args orelse ""}));
+    if (requested.explicit_args or requested.raw_args != null) {
+        try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested.raw_args orelse ""}));
     }
 
     const resolved_bin = resolveExecutablePath(a, io, environ, daemon_bin) orelse
@@ -390,7 +443,7 @@ fn spawnDaemonDetached(
         return error.DaemonBinaryNotFound;
 
     // Detached: new session, stdin from the null device, output to the log.
-    try platform.process.spawnDetached(a, resolved_bin, argv.items, paths.log);
+    _ = try platform.process.spawnBackground(a, resolved_bin, argv.items, paths.log);
 }
 
 fn ensureDaemonRunning(
@@ -399,42 +452,23 @@ fn ensureDaemonRunning(
     environ: *const std.process.Environ.Map,
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
-    requested_explicit: bool,
-    requested_raw_wrapper: ?[]const u8,
-    requested_wrapper_argv: ?[]const []const u8,
-    requested_args_explicit: bool,
-    requested_raw_args: ?[]const u8,
+    requested: Requested,
 ) !void {
     // Fast path: daemon already accepting pings.
-    if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-        var r = resp;
-        defer r.deinit();
-        try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
-        return;
-    } else |_| {}
+    if (try daemonAnswers(allocator, paths.socket, requested)) return;
 
-    try socket_util.ensurePrivateDir(allocator, io, paths.dir);
+    try platform.fs.ensurePrivateDir(allocator, io, paths.dir);
     var lock = try platform.ipc.InstanceLock.acquire(allocator, paths.lock);
     defer lock.release();
 
     // Re-check under lock in case another launcher spawned the daemon while we waited.
-    if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-        var r = resp;
-        defer r.deinit();
-        try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
-        return;
-    } else |_| {}
+    if (try daemonAnswers(allocator, paths.socket, requested)) return;
 
-    try spawnDaemonDetached(allocator, io, environ, paths, options, requested_explicit, requested_raw_wrapper, requested_args_explicit, requested_raw_args);
+    try spawnDaemonDetached(allocator, io, environ, paths, options, requested);
 
     const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(options.wait_timeout_ms));
     while (time_mod.milliTimestamp() < deadline) {
-        if (sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"ping\"}\n")) |resp| {
-            var r = resp;
-            defer r.deinit();
-            try checkDaemonWrapper(allocator, requested_explicit, requested_wrapper_argv, r.value.browserWrapper);
-            return;
-        } else |_| {}
+        if (try daemonAnswers(allocator, paths.socket, requested)) return;
         time_mod.sleepMs(15);
     }
     return error.DaemonStartTimeout;
@@ -458,8 +492,7 @@ fn attachStandaloneFiles(
     else
         try std.process.currentPathAlloc(init.io, arena);
     const resolved = try resolveLaunchFiles(arena, options.files, cwd);
-    const entries = try arena.alloc(protocol.LaunchFile, resolved.len);
-    for (resolved, 0..) |f, i| entries[i] = .{ .path = f.path, .read = true, .write = f.granted == .read_write };
+    const entries = try wireFiles(arena, resolved);
 
     const registry = app.files orelse return error.FileGrantsUnavailable;
     const granted = launch_args.grantFiles(arena, app.config.appId orelse "app", registry, entries, 0);
@@ -543,21 +576,8 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     else
         try std.process.currentPathAlloc(io, scratch);
 
-    const abs_cfg: ?[]const u8 = if (options.config_path) |cp|
-        (if (std.fs.path.isAbsolute(cp))
-            try scratch.dupe(u8, cp)
-        else
-            try std.fs.path.resolve(scratch, &.{ abs_cwd, cp }))
-    else
-        null;
-
-    const abs_dir: ?[]const u8 = if (options.app_dir) |d|
-        (if (std.fs.path.isAbsolute(d))
-            try scratch.dupe(u8, d)
-        else
-            try std.fs.path.resolve(scratch, &.{ abs_cwd, d }))
-    else
-        null;
+    const abs_cfg: ?[]const u8 = if (options.config_path) |cp| try protocol.absolutePath(scratch, abs_cwd, cp) else null;
+    const abs_dir: ?[]const u8 = if (options.app_dir) |d| try protocol.absolutePath(scratch, abs_cwd, d) else null;
 
     const disabled = options.no_daemon or env_no_daemon or configDisablesDaemon(allocator, io, abs_cfg);
     if (disabled) {
@@ -565,36 +585,13 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         return runStandaloneFallback(init, options);
     }
 
-    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map, .wrapper);
-    const wrapper_explicit = options.browser_wrapper != null;
-    const requested_wrapper = if (raw_wrapper != null)
-        try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_wrapper, .wrapper)
-    else
-        null;
-    defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
-
-    const raw_args = wrapper_mod.selectRaw(options.browser_args, init.environ_map, .args);
-    const args_explicit = options.browser_args != null;
-    if (raw_args != null) {
-        const parsed_args = try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_args, .args);
-        if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
-    }
+    const requested = try Requested.init(init, options.browser_wrapper, options.browser_args);
+    defer requested.deinit(allocator);
 
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
 
-    ensureDaemonRunning(
-        allocator,
-        io,
-        init.environ_map,
-        &paths,
-        options,
-        wrapper_explicit,
-        raw_wrapper,
-        if (requested_wrapper) |w| w else null,
-        args_explicit,
-        raw_args,
-    ) catch |err| {
+    ensureDaemonRunning(allocator, io, init.environ_map, &paths, options, requested) catch |err| {
         if (err == error.DaemonBrowserWrapperMismatch) return err;
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Aerogel daemon unavailable ({any}); falling back to standalone", .{err});
@@ -607,14 +604,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     // Resolve only explicitly requested files in the launcher (own
     // cwd/credentials). `argv` is passed through unchanged and never scanned.
     const resolved_files = try resolveLaunchFiles(scratch, options.files, abs_cwd);
-    const launch_files = try scratch.alloc(protocol.LaunchFile, resolved_files.len);
-    for (resolved_files, 0..) |f, i| {
-        launch_files[i] = .{
-            .path = f.path,
-            .read = true,
-            .write = f.granted == .read_write,
-        };
-    }
+    const launch_files = try wireFiles(scratch, resolved_files);
 
     const req_line = try protocol.encodeLaunchRequest(
         allocator,
@@ -629,15 +619,15 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     );
     defer allocator.free(req_line);
 
-    const fd = socket_util.connectControl(paths.socket) catch |err| {
+    const fd = platform.ipc.connect(paths.socket) catch |err| {
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Could not connect to aerogel daemon ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
     };
     defer platform.handle.close(fd);
-    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
+    if (!platform.ipc.peerIsSameUser(fd)) return error.DaemonPeerUidMismatch;
 
-    protocol.writeAllFd(fd, req_line) catch |err| {
+    platform.handle.writeAll(fd, req_line) catch |err| {
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Failed sending launch request to daemon ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
@@ -645,14 +635,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
 
     // From here on, the daemon has accepted the launch request. NEVER fall back
     // to standalone (doing so would open a duplicate browser/window).
-    const line_opt = try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES);
-    const line = line_opt orelse return error.ConnectionClosed;
-    defer allocator.free(line);
-
-    const resp = try std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
+    const resp = try parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, null));
     defer resp.deinit();
 
     if (!resp.value.ok) {
@@ -721,46 +704,6 @@ pub const WindowExitReason = enum {
     disconnected,
 };
 
-fn readLinePoll(
-    allocator: std.mem.Allocator,
-    fd: platform.Handle,
-    max_bytes: usize,
-    stop_flag: ?*const std.atomic.Value(bool),
-) !?[]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    const POLL = platform.event.POLL;
-    var chunk: [1]u8 = undefined;
-    while (buf.items.len < max_bytes) {
-        if (stop_flag) |sf| {
-            if (sf.load(.acquire)) {
-                buf.deinit(allocator);
-                return error.Stopped;
-            }
-        }
-        var pfd = [_]platform.event.PollFd{platform.event.pollFd(fd, POLL.IN)};
-        const prc = platform.event.poll(&pfd, 100) catch |err| {
-            if (err == error.Interrupted) continue;
-            return error.ReadFailed;
-        };
-        if (prc == 0) continue;
-
-        const n = platform.handle.read(fd, &chunk) catch return error.ReadFailed;
-        if (n == 0) {
-            if (buf.items.len == 0) {
-                buf.deinit(allocator);
-                return null;
-            }
-            break;
-        }
-        if (chunk[0] == '\n') break;
-        try buf.append(allocator, chunk[0]);
-    }
-    if (buf.items.len >= max_bytes) return error.MessageTooLarge;
-    return try buf.toOwnedSlice(allocator);
-}
-
 /// Open a plain app window on the shared daemon for `options.url` (autostarting
 /// the daemon if needed, with `--browser-wrapper` / `--browser-args` and the
 /// wrapper mismatch check) and block until the daemon reports `{"event":"closed"}`,
@@ -770,20 +713,8 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
     const io = init.io;
     time_mod.setIo(io);
 
-    const raw_wrapper = wrapper_mod.selectRaw(options.browser_wrapper, init.environ_map, .wrapper);
-    const wrapper_explicit = options.browser_wrapper != null;
-    const requested_wrapper = if (raw_wrapper != null)
-        try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_wrapper, .wrapper)
-    else
-        null;
-    defer if (requested_wrapper) |w| wrapper_mod.freeArgv(allocator, w);
-
-    const raw_args = wrapper_mod.selectRaw(options.browser_args, init.environ_map, .args);
-    const args_explicit = options.browser_args != null;
-    if (raw_args != null) {
-        const parsed_args = try wrapper_mod.parseFromEnv(allocator, io, init.environ_map, options.browser_args, .args);
-        if (parsed_args) |pa| wrapper_mod.freeArgv(allocator, pa);
-    }
+    const requested = try Requested.init(init, options.browser_wrapper, options.browser_args);
+    defer requested.deinit(allocator);
 
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
@@ -802,32 +733,21 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
             .wait_timeout_ms = options.wait_timeout_ms,
             .fallback_standalone = false,
         },
-        wrapper_explicit,
-        raw_wrapper,
-        if (requested_wrapper) |w| w else null,
-        args_explicit,
-        raw_args,
+        requested,
     );
 
-    const req_line = try protocol.encodeWindowRequest(allocator, options.url);
+    const req_line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "window", .url = options.url });
     defer allocator.free(req_line);
 
-    const fd = try socket_util.connectControl(paths.socket);
+    const fd = try connectDaemon(paths.socket);
     defer platform.handle.close(fd);
-    if (!socket_util.verifyPeer(fd)) return error.DaemonPeerUidMismatch;
+    try platform.handle.writeAll(fd, req_line);
 
-    try protocol.writeAllFd(fd, req_line);
-
-    const open_line = (readLinePoll(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
+    const open_line = protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
         if (err == error.Stopped) return .stopped;
         return err;
-    }) orelse return error.ConnectionClosed;
-    defer allocator.free(open_line);
-
-    const resp = try std.json.parseFromSlice(protocol.ClientResponse, allocator, open_line, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
+    };
+    const resp = try parseReply(allocator, open_line);
     defer resp.deinit();
 
     if (!resp.value.ok) {
@@ -841,7 +761,7 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
     // Keep the control connection open until the daemon sends {"event":"closed"},
     // disconnects, or stop_flag is set (closing fd tells the daemon to close the window).
     while (true) {
-        const line = (readLinePoll(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
+        const line = (protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
             if (err == error.Stopped) return .stopped;
             return .disconnected;
         }) orelse return .disconnected;

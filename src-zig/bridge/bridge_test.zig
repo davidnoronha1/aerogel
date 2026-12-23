@@ -4,11 +4,11 @@
 const std = @import("std");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const host_api = @import("host_api.zig");
-const bridge_mod = @import("bridge.zig");
-
-const BridgeServer = bridge_mod.BridgeServer;
-const FileGrants = bridge_mod.FileGrants;
-const PermissionsConfig = bridge_mod.PermissionsConfig;
+const manifest_mod = @import("manifest.zig");
+const caller = @import("caller.zig");
+const BridgeServer = @import("bridge.zig").BridgeServer;
+const FileGrants = @import("../files/grants.zig").FileGrants;
+const PermissionsConfig = @import("../config.zig").PermissionsConfig;
 
 test "bridge: manifest filtering based on permissions" {
     const alloc = std.testing.allocator;
@@ -24,7 +24,7 @@ test "bridge: manifest filtering based on permissions" {
     try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));
     try std.testing.expect(!bridge.permissions.isFunctionAllowed("blocked_fn"));
 
-    const manifest_json = try bridge.buildManifest();
+    const manifest_json = try manifest_mod.build(bridge);
     defer alloc.free(manifest_json);
     try std.testing.expect(manifest_json.len > 0);
 }
@@ -34,7 +34,7 @@ test "bridge: the manifest says whether page messages have a listener" {
     const br = try BridgeServer.init(alloc, std.testing.io, null, null);
     defer br.deinit();
 
-    const silent = try br.buildManifest();
+    const silent = try manifest_mod.build(br);
     defer alloc.free(silent);
     try std.testing.expect(std.mem.indexOf(u8, silent, "\"listens\":{\"native\":false,\"installer\":false}") != null);
 
@@ -44,7 +44,7 @@ test "bridge: the manifest says whether page messages have a listener" {
         }
     };
     br.setInstallHandler(br, Hook.run);
-    const hooked = try br.buildManifest();
+    const hooked = try manifest_mod.build(br);
     defer alloc.free(hooked);
     try std.testing.expect(std.mem.indexOf(u8, hooked, "\"native\":false,\"installer\":true") != null);
 }
@@ -109,11 +109,11 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
 
     // The manifest lists exactly the permitted built-ins, with ids after natives.
     bridge.permissions.functions = &only_stat;
-    const list = try bridge.functionList(alloc);
+    const list = try caller.listFunctions(alloc, bridge.native, bridge.builtin);
     defer alloc.free(list);
     try std.testing.expectEqual(@as(usize, builtin_fs_mod.function_names.len), list.len);
     try std.testing.expectEqualStrings("fs_roots", list[0].name);
-    const manifest = try bridge.buildManifest();
+    const manifest = try manifest_mod.build(bridge);
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_stat\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_open\"") == null);

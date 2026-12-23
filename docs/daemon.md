@@ -38,7 +38,7 @@ One long-lived `aerogel daemon` process owns:
    - Native calls are serialized **per app**, not globally across apps.
    - `BridgeServer.installHostApi()` passes `ctx = self` inside `AerogelHostApi` so `publish_blob`, `send_message`, `async_result`, `grant_file`, and `revoke_file` always route directly to the owning app's bridge — even from native pthreads.
    - Each app also owns its own `FileGrants` registry (`src-zig/files/grants.zig`), wired into the app's `BridgeServer` (serving `/_aerogel/file/<token>` from the app's sub-server) and the native `grant_file`/`revoke_file` callbacks. Registries are isolated per app and freed after the bridge/sub-server on unload.
-5. **Control Unix socket**: `$XDG_RUNTIME_DIR/aerogel/daemon.sock` (fallback `/tmp/aerogel-<uid>/daemon.sock`; `platform.ipc.defaultRuntimeDir`). `platform.fs.ensurePrivateDir` opens the dir with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies real directory + `euid` ownership via `statx(AT_EMPTY_PATH)` (`fstat` on other POSIX systems), and enforces mode `0700` via `fchmod` (failing on error). `daemon.sock` is bound with mode `0600` (`platform.ipc.listen`), `daemon.log` and `daemon.lock` are opened with `O_NOFOLLOW`, and both daemon and client verify the peer is the same user (`platform.ipc.peerIsSameUser`: `SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD). `src-zig/daemon/socket_util.zig` keeps only the runtime-path logic and thin aliases over these.
+5. **Control Unix socket**: `$XDG_RUNTIME_DIR/aerogel/daemon.sock` (fallback `/tmp/aerogel-<uid>/daemon.sock`; `platform.ipc.defaultRuntimeDir`). `platform.fs.ensurePrivateDir` opens the dir with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies real directory + `euid` ownership via `statx(AT_EMPTY_PATH)` (`fstat` on other POSIX systems), and enforces mode `0700` via `fchmod` (failing on error). `daemon.sock` is bound with mode `0600` (`platform.ipc.listen`), `daemon.log` and `daemon.lock` are opened with `O_NOFOLLOW`, and both daemon and client verify the peer is the same user (`platform.ipc.peerIsSameUser`: `SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD). `src-zig/daemon/socket_util.zig` keeps only the runtime-path logic.
 
 ---
 
@@ -145,7 +145,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/aerogel/daemon.lock` (`platform.ipc.InstanceLock`, `flock`), re-checks the socket (avoiding races when two launchers start simultaneously), spawns `aerogel daemon` detached (`platform.process.spawnDetached`: `setsid`, stdout/stderr redirected to `daemon.log`), waits for `ping`, and sends `launch`.
+When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/aerogel/daemon.lock` (`platform.ipc.InstanceLock`, `flock`), re-checks the socket (avoiding races when two launchers start simultaneously), spawns `aerogel daemon` detached (`platform.process.spawnBackground`: `setsid`, stdout/stderr redirected to `daemon.log`), waits for `ping`, and sends `launch`.
 
 **Fallback to standalone** happens **only** if:
 - `AEROGEL_NO_DAEMON=1` (or `true`) is set,

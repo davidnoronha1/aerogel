@@ -50,42 +50,12 @@ pub const ChangeAppUserSettingsParams = struct {
     linkCapturing: ?bool = null,
 };
 
-// ============================================================
-// Helpers — manifestId derivation
-// ============================================================
-//
-// Spec: https://developer.chrome.com/docs/capabilities/pwa-manifest-id
-// manifestId is an absolute URL.  If the manifest has an `id` field,
-// resolve it against the manifest/origin; otherwise fall back to
-// `start_url`.  Chromium's "Computed App Id" in DevTools > Application
-// > Manifest shows the canonical value.
-//
-// For aerogel the origin is always `http://localhost:{port}` and the
-// manifest is served from `origin/manifest.json`, so resolution is
-// simple: absolute URLs pass through, relative ids are joined to origin.
-
-/// Resolve a single raw id/start_url to absolute manifestId.
-pub fn resolveManifestId(
-    allocator: std.mem.Allocator,
-    origin: []const u8,
-    raw: []const u8,
-) ![]u8 {
-    // Already absolute (has scheme)
-    if (std.mem.indexOf(u8, raw, "://") != null) {
-        // Rewrite legacy http://localhost:8080 placeholder that
-        // bridge_http_server.zig already rewrites it for the served manifest.
-        if (std.mem.startsWith(u8, raw, "http://localhost:8080")) {
-            return std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, raw["http://localhost:8080".len..] });
-        }
-        return try allocator.dupe(u8, raw);
-    }
-    // Relative: join to origin
-    const trimmed_origin = std.mem.trimEnd(u8, origin, "/");
-    if (raw.len == 0) return try allocator.dupe(u8, trimmed_origin);
-    if (raw[0] == '/') {
-        return try std.fmt.allocPrint(allocator, "{s}{s}", .{ trimmed_origin, raw });
-    }
-    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed_origin, raw });
+/// The manifestId (an absolute URL) of the app served at `origin`, whose
+/// manifest has `start_url: "/"`. Chromium shows it as "Computed App Id" in
+/// DevTools > Application > Manifest. See
+/// https://developer.chrome.com/docs/capabilities/pwa-manifest-id
+pub fn manifestIdFor(allocator: std.mem.Allocator, origin: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/", .{std.mem.trimEnd(u8, origin, "/")});
 }
 
 // ============================================================
@@ -159,18 +129,15 @@ pub fn formatWindowIdentity(allocator: std.mem.Allocator, app_id: []const u8) ![
     return std.fmt.allocPrint(allocator, "chrome-{s}-Default", .{app_id});
 }
 
+/// Names of the app directories Chromium has in this profile right now.
+///
 /// Chromium's app id can be computed (`appIdFromManifestId`), but that hash is a Chromium
 /// internal, so installs also learn the id: the app directory Chromium creates under "Manifest
 /// Resources" is the new one. Learned ids are recorded per manifest id in `aerogel-web-apps.tsv`
 /// inside the profile, as a fallback in case the hash ever changes.
-fn manifestResourcesPath(allocator: std.mem.Allocator, profile_dir: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/Default/Web Applications/Manifest Resources", .{profile_dir});
-}
-
-/// Names of the app directories Chromium has in this profile right now.
 pub fn listAppDirs(allocator: std.mem.Allocator, io: std.Io, profile_dir: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    const path = try manifestResourcesPath(allocator, profile_dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/Default/Web Applications/Manifest Resources", .{profile_dir});
     var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return out.items;
     defer dir.close(io);
     var it = dir.iterate();
@@ -227,10 +194,7 @@ pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir:
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
         if (!std.mem.eql(u8, line[0..tab], manifest_id)) continue;
         const app_id = line[tab + 1 ..];
-        const res = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ try manifestResourcesPath(allocator, profile_dir), app_id });
-        var dir = std.Io.Dir.openDirAbsolute(io, res, .{}) catch return null;
-        dir.close(io);
-        return app_id;
+        return if (isAppInstalled(io, profile_dir, app_id)) app_id else null;
     }
     return null;
 }
@@ -288,46 +252,11 @@ test "pwa: isAppInstalled checks Manifest Resources for exact app id" {
     try std.testing.expectEqualStrings(expected, win_id);
 }
 
-test "pwa: manifestId from explicit absolute id" {
+test "pwa: manifestIdFor is the origin's root" {
     const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:5183", "http://localhost:5183/?homescreen=1");
+    const id = try manifestIdFor(alloc, "http://localhost:5183/");
     defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:5183/?homescreen=1", id);
-}
-
-test "pwa: manifestId absolute localhost:8080 rewritten to origin" {
-    const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:9000", "http://localhost:8080/app");
-    defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:9000/app", id);
-}
-
-test "pwa: manifestId relative with leading slash" {
-    const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:5183", "/myapp");
-    defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:5183/myapp", id);
-}
-
-test "pwa: manifestId relative without leading slash" {
-    const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:5183", "myapp");
-    defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:5183/myapp", id);
-}
-
-test "pwa: manifestId fallback start_url relative" {
-    const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:8080", "/");
-    defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:8080/", id);
-}
-
-test "pwa: resolveManifestId empty raw returns origin" {
-    const alloc = std.testing.allocator;
-    const id = try resolveManifestId(alloc, "http://localhost:5183", "");
-    defer alloc.free(id);
-    try std.testing.expectEqualStrings("http://localhost:5183", id);
+    try std.testing.expectEqualStrings("http://localhost:5183/", id);
 }
 
 test "pwa: InstallParams serialization omits optional null" {
@@ -437,10 +366,10 @@ test "pwa: live browser PWA domain over pipe" {
         "about:blank",
     };
 
-    var spawned = try platform.process.spawnBrowserWithPipes(alloc, &argv);
+    const spawned = try platform.process.spawnBrowserWithPipes(alloc, &argv);
     defer {
-        spawned.kill();
-        _ = spawned.wait() catch {};
+        platform.process.terminate(spawned.pid);
+        platform.process.waitExit(spawned.pid);
     }
 
     var sess = cdp.CdpSession.initPipe(alloc, spawned.read_fd, spawned.write_fd);

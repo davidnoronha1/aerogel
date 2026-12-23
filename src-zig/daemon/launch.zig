@@ -9,6 +9,8 @@ const files_mod = @import("../files/grants.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
+const cdp = @import("../protocol/cdp.zig");
+const pwa = @import("../protocol/pwa.zig");
 const daemon_mod = @import("daemon.zig");
 const Daemon = daemon_mod.Daemon;
 const apps_mod = @import("hosted_app.zig");
@@ -85,15 +87,8 @@ pub const PendingLaunch = struct {
         return self;
     }
 
-    pub fn closeClient(self: *PendingLaunch) void {
-        if (platform.handle.isValid(self.client_fd)) {
-            platform.handle.close(self.client_fd);
-            self.client_fd = platform.invalid_handle;
-        }
-    }
-
     pub fn deinit(self: *PendingLaunch) void {
-        self.closeClient();
+        if (platform.handle.isValid(self.client_fd)) platform.handle.close(self.client_fd);
         self.allocator.free(self.app_slug);
         self.allocator.free(self.app_id);
         self.allocator.free(self.origin);
@@ -244,7 +239,6 @@ pub fn onTargetAttached(
 }
 
 pub fn sendPageSetupAndAddScript(self: *Daemon, pl: *PendingLaunch) void {
-    const cdp = @import("../protocol/cdp.zig");
     _ = self.cdp.sendAsync("Page.enable", pl.session_id, null) catch {};
     _ = self.cdp.sendAsync("Runtime.enable", pl.session_id, null) catch {};
     pl.stage = .add_script;
@@ -254,7 +248,23 @@ pub fn sendPageSetupAndAddScript(self: *Daemon, pl: *PendingLaunch) void {
         self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
         return;
     };
+    requeue(self, pl);
+}
+
+/// Wait for the reply to the command `pl` has just sent.
+fn requeue(self: *Daemon, pl: *PendingLaunch) void {
     self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+}
+
+/// Go on with a plain window, without the installed web app.
+fn fallBackToTarget(self: *Daemon, pl: *PendingLaunch) void {
+    self.sendCreateTarget(pl) catch |err| return self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+    requeue(self, pl);
+}
+
+fn attachAndRequeue(self: *Daemon, pl: *PendingLaunch, target_id: []const u8) void {
+    self.sendAttachTarget(pl, target_id) catch |err| return self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+    requeue(self, pl);
 }
 
 pub fn sendCreateTarget(self: *Daemon, pl: *PendingLaunch) !void {
@@ -273,36 +283,26 @@ pub fn sendAttachTarget(self: *Daemon, pl: *PendingLaunch, tid_raw: []const u8) 
     pl.target_id = try self.allocator.dupe(u8, tid_raw);
     pl.stage = .attach_target;
     pl.pending_cdp_id = try self.cdp.sendAsyncTyped(
-        @import("../protocol/cdp.zig").AttachToTargetParams,
+        cdp.AttachToTargetParams,
         "Target.attachToTarget",
         null,
         .{ .targetId = pl.target_id.?, .flatten = true },
     );
 }
 
-pub fn extractStringField(result_val: ?std.json.Value, key: []const u8) ?[]const u8 {
-    const res = result_val orelse return null;
-    if (res != .object) return null;
-    const v = res.object.get(key) orelse return null;
-    if (v != .string) return null;
-    return v.string;
-}
-
 pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const u8) void {
-    const cdp = @import("../protocol/cdp.zig");
-    const pwa = @import("../protocol/pwa.zig");
-
-    const GenericResp = struct {
-        result: ?std.json.Value = null,
+    const Reply = struct {
+        result: struct { targetId: []const u8 = "", sessionId: []const u8 = "" } = .{},
         @"error": ?cdp.CdpErrorDetail = null,
     };
-    const parsed = std.json.parseFromSlice(GenericResp, self.allocator, raw_json, .{
+    const parsed = std.json.parseFromSlice(Reply, self.allocator, raw_json, .{
         .ignore_unknown_fields = true,
     }) catch {
         self.failPendingLaunch(pl, "window_open_failed", "InvalidCdpResponse");
         return;
     };
     defer parsed.deinit();
+    const result = parsed.value.result;
 
     const has_err = (parsed.value.@"error" != null);
     if (has_err) {
@@ -312,19 +312,11 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
 
     switch (pl.stage) {
         .pwa_launch_try => {
-            const tid = if (!has_err) extractStringField(parsed.value.result, "targetId") else null;
-            if (tid) |t| {
-                if (t.len > 0) {
-                    pl.used_pwa = true;
-                    self.sendAttachTarget(pl, t) catch |err| {
-                        self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                        return;
-                    };
-                    self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                    return;
-                }
+            if (!has_err and result.targetId.len > 0) {
+                pl.used_pwa = true;
+                return attachAndRequeue(self, pl, result.targetId);
             }
-            const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch {
+            const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch {
                 self.failPendingLaunch(pl, "oom", "OutOfMemory");
                 return;
             };
@@ -338,51 +330,32 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
             pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.InstallParams, "PWA.install", null, .{
                 .manifestId = manifest_id,
                 .installUrlOrBundleUrl = install_url,
-            }) catch {
-                self.sendCreateTarget(pl) catch |err| {
-                    self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                    return;
-                };
-                self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                return;
-            };
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            }) catch return fallBackToTarget(self, pl);
+            requeue(self, pl);
         },
         .pwa_install => {
-            if (!has_err) {
-                const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch {
-                    self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                    return;
-                };
-                defer self.allocator.free(manifest_id);
-                pl.stage = .pwa_set_display_mode;
-                pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.ChangeAppUserSettingsParams, "PWA.changeAppUserSettings", null, .{
-                    .manifestId = manifest_id,
-                    .displayMode = .standalone,
-                }) catch {
-                    pl.standalone_display_mode = false;
-                    self.sendCreateTarget(pl) catch |err| {
-                        self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                        return;
-                    };
-                    self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                    return;
-                };
-                self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                return;
-            }
-            self.sendCreateTarget(pl) catch |err| {
-                self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
+            if (has_err) return fallBackToTarget(self, pl);
+            const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch {
+                self.failPendingLaunch(pl, "oom", "OutOfMemory");
                 return;
             };
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            defer self.allocator.free(manifest_id);
+            pl.stage = .pwa_set_display_mode;
+            pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.ChangeAppUserSettingsParams, "PWA.changeAppUserSettings", null, .{
+                .manifestId = manifest_id,
+                .displayMode = .standalone,
+            }) catch {
+                pl.standalone_display_mode = false;
+                return fallBackToTarget(self, pl);
+            };
+            requeue(self, pl);
         },
         .pwa_set_display_mode => {
             pl.standalone_display_mode = !has_err;
             if (has_err) {
                 log_mod.logger.warn("[daemon:{s}] PWA.changeAppUserSettings(standalone) failed; window identity will not be reported", .{pl.app_slug});
             }
-            const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch {
+            const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch {
                 self.failPendingLaunch(pl, "oom", "OutOfMemory");
                 return;
             };
@@ -391,63 +364,33 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
             pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
                 .manifestId = manifest_id,
                 .url = pl.app_url,
-            }) catch {
-                self.sendCreateTarget(pl) catch |err| {
-                    self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                    return;
-                };
-                self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                return;
-            };
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            }) catch return fallBackToTarget(self, pl);
+            requeue(self, pl);
         },
         .pwa_launch_retry => {
-            const tid = if (!has_err) extractStringField(parsed.value.result, "targetId") else null;
-            if (tid) |t| {
-                if (t.len > 0) {
-                    pl.used_pwa = true;
-                    self.sendAttachTarget(pl, t) catch |err| {
-                        self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                        return;
-                    };
-                    self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                    return;
-                }
+            if (!has_err and result.targetId.len > 0) {
+                pl.used_pwa = true;
+                return attachAndRequeue(self, pl, result.targetId);
             }
-            self.sendCreateTarget(pl) catch |err| {
-                self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                return;
-            };
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            fallBackToTarget(self, pl);
         },
         .create_target => {
             if (has_err) {
                 self.failPendingLaunch(pl, "window_open_failed", parsed.value.@"error".?.message orelse "CdpFailed");
                 return;
             }
-            const tid = extractStringField(parsed.value.result, "targetId") orelse {
-                self.failPendingLaunch(pl, "window_open_failed", "TargetNotFound");
-                return;
-            };
-            if (tid.len == 0) {
+            if (result.targetId.len == 0) {
                 self.failPendingLaunch(pl, "window_open_failed", "TargetNotFound");
                 return;
             }
-            self.sendAttachTarget(pl, tid) catch |err| {
-                self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
-                return;
-            };
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            attachAndRequeue(self, pl, result.targetId);
         },
         .attach_target => {
             if (has_err) {
                 self.failPendingLaunch(pl, "window_open_failed", parsed.value.@"error".?.message orelse "AttachFailed");
                 return;
             }
-            const sid_raw = extractStringField(parsed.value.result, "sessionId") orelse {
-                self.failPendingLaunch(pl, "window_open_failed", "SessionNotFound");
-                return;
-            };
+            const sid_raw = result.sessionId;
             if (sid_raw.len == 0) {
                 self.failPendingLaunch(pl, "window_open_failed", "SessionNotFound");
                 return;
@@ -479,7 +422,7 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
                     self.failPendingLaunch(pl, "window_open_failed", @errorName(err));
                     return;
                 };
-                self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+                requeue(self, pl);
                 return;
             }
             pl.session_id = self.allocator.dupe(u8, sid_raw) catch {
@@ -499,7 +442,7 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
                 self.sendPageSetupAndAddScript(pl);
                 return;
             }
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            requeue(self, pl);
         },
         .add_script => {
             if (has_err) {
@@ -521,7 +464,7 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
                     return;
                 };
             }
-            self.pending_launches.append(self.allocator, pl) catch self.failPendingLaunch(pl, "oom", "OutOfMemory");
+            requeue(self, pl);
         },
         .navigate => {
             if (has_err) {
@@ -539,8 +482,7 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
 
 pub fn computeWindowIdentity(self: *Daemon, pl: *const PendingLaunch) ?[]u8 {
     if (!pl.used_pwa or !pl.standalone_display_mode) return null;
-    const pwa = @import("../protocol/pwa.zig");
-    const manifest_id = pwa.resolveManifestId(self.allocator, pl.origin, "/") catch return null;
+    const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch return null;
     defer self.allocator.free(manifest_id);
     const app_id = pwa.appIdFromManifestId(manifest_id);
     if (!pwa.isAppInstalled(self.io, self.profile_dir, &app_id)) return null;
@@ -838,30 +780,20 @@ fn startPendingLaunch(
         if (ik.len > 0) pl.instance_key = self.allocator.dupe(u8, ik) catch null;
     }
     pl.grant_scope = grant_scope;
-    if (app.config.pwa) pl.stage = .pwa_launch_try;
 
-    const CreateParams = struct { url: []const u8, newWindow: bool = true };
-    const send_res = blk: {
+    send: {
         if (app.config.pwa) {
-            const pwa = @import("../protocol/pwa.zig");
-            if (pwa.resolveManifestId(a, app.origin, "/")) |manifest_id| {
-                break :blk self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
+            if (pwa.manifestIdFor(a, app.origin)) |manifest_id| {
+                pl.stage = .pwa_launch_try;
+                pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
                     .manifestId = manifest_id,
                     .url = app_url,
-                });
-            } else |_| {
-                pl.stage = .create_target;
-            }
+                }) catch |err| return .{ .code = "window_open_failed", .msg = @errorName(err) };
+                break :send;
+            } else |_| {}
         }
-        break :blk self.cdp.sendAsyncTyped(CreateParams, "Target.createTarget", null, .{
-            .url = "about:blank",
-            .newWindow = true,
-        });
-    };
-
-    pl.pending_cdp_id = send_res catch |err| {
-        return .{ .code = "window_open_failed", .msg = @errorName(err) };
-    };
+        self.sendCreateTarget(pl) catch |err| return .{ .code = "window_open_failed", .msg = @errorName(err) };
+    }
     self.pending_launches.append(self.allocator, pl) catch {
         return .{ .code = "oom", .msg = "OutOfMemory" };
     };

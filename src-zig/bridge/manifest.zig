@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const BridgeServer = @import("bridge.zig").BridgeServer;
+const caller = @import("caller.zig");
 
 pub const FunctionManifest = struct {
     id: u16,
@@ -49,7 +50,7 @@ pub fn build(self: *BridgeServer) ![]u8 {
     var fn_manifests = std.array_list.Managed(FunctionManifest).init(arena_alloc);
     var msg_manifests = std.array_list.Managed(MessageManifest).init(arena_alloc);
 
-    const fns_list = try self.functionList(arena_alloc);
+    const fns_list = try caller.listFunctions(arena_alloc, self.native, self.builtin);
     for (fns_list) |f| {
         if (!self.functionAllowed(f.name)) continue;
         try fn_manifests.append(.{
@@ -88,6 +89,5 @@ pub fn build(self: *BridgeServer) ![]u8 {
         .messages = msg_manifests.items,
     };
 
-    const json_str = try std.fmt.allocPrint(arena_alloc, "{f}", .{std.json.fmt(manifest, .{})});
-    return try self.allocator.dupe(u8, json_str);
+    return std.json.Stringify.valueAlloc(self.allocator, manifest, .{});
 }

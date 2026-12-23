@@ -354,9 +354,6 @@ static inline uint32_t ag_scalar_align(uint8_t t) {
     }
 }
 
-static bool ag_validate_at(const ag_msg *m, const uint8_t *buf, uint32_t len,
-                           uint32_t off, int depth);
-
 static inline bool ag_validate_span(uint32_t len, uint32_t off, uint64_t size) {
     if (size == 0) return true;   // empty spans carry offset 0
     if (off == 0) return false;   // offset 0 is the root struct, never tail data

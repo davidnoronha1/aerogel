@@ -8,30 +8,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const impl = switch (builtin.os.tag) {
-    .windows => @import("windows/dynlib.zig"),
-    else => struct {
-        pub const Library = DlLibrary;
-    },
-};
-
-/// std.DynLib wrapper (dlopen with libc; Zig's ELF loader without).
-const DlLibrary = struct {
-    inner: std.DynLib,
-
-    pub fn open(path: []const u8) !DlLibrary {
-        return .{ .inner = try std.DynLib.open(path) };
-    }
-
-    pub fn close(self: *DlLibrary) void {
-        self.inner.close();
-    }
-
-    pub fn lookup(self: *DlLibrary, comptime T: type, name: [:0]const u8) ?T {
-        return self.inner.lookup(T, name);
-    }
-};
-
 const mem_impl = switch (builtin.os.tag) {
     .linux => @import("linux/dynlib.zig"),
     else => struct {
@@ -48,8 +24,11 @@ const mem_impl = switch (builtin.os.tag) {
     },
 };
 
-/// A loaded shared library.
-pub const Library = impl.Library;
+/// A loaded shared library: `std.DynLib`, except on Windows, which it lacks.
+pub const Library = switch (builtin.os.tag) {
+    .windows => @import("windows/dynlib.zig").Library,
+    else => std.DynLib,
+};
 
 /// A shared-library image held in anonymous memory, loadable by `path`
 /// without writing it to disk. Only some OSes support this.

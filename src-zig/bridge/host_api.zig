@@ -71,10 +71,3 @@ pub fn install(self: *BridgeServer) void {
         log_mod.logger.warn("Bridge: 0 native functions found in library", .{});
     }
 }
-
-/// Detach the library from `self`.
-pub fn uninstall(self: *BridgeServer) void {
-    if (self.native) |nat| {
-        nat.installHostApi(.{});
-    }
-}

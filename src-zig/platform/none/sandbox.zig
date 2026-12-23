@@ -3,9 +3,6 @@
 
 const sandbox = @import("../sandbox.zig");
 
-pub const mechanism: []const u8 = "none";
-pub const available = false;
-
 pub fn abiVersion() i32 {
     return -1;
 }

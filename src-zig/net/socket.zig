@@ -3,14 +3,6 @@ const platform = @import("../platform/platform.zig");
 const Io = std.Io;
 const net = std.Io.net;
 
-pub const Socket = struct {
-    stream: net.Stream,
-
-    pub fn close(self: Socket, io: Io) void {
-        self.stream.close(io);
-    }
-};
-
 pub const Listener = struct {
     server: net.Server,
     port: u16,
@@ -61,13 +53,6 @@ pub const Listener = struct {
             },
             else => return err,
         }
-    }
-
-    pub fn accept(self: *Listener, io: Io) !Socket {
-        const stream = try self.server.accept(io);
-        return Socket{
-            .stream = stream,
-        };
     }
 
     pub fn close(self: *Listener, io: Io) void {

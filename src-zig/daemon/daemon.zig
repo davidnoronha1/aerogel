@@ -22,6 +22,7 @@ const log_mod = @import("../util/log.zig");
 const socket_mod = @import("../net/socket.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
+const config_mod = @import("../config.zig");
 const origin_mod = @import("origin.zig");
 const idle_mod = @import("idle.zig");
 const socket_util = @import("socket_util.zig");
@@ -67,7 +68,7 @@ pub fn dispatchByHost(
     req: *server_mod.Request,
     res: *server_mod.Response,
 ) anyerror!void {
-    const slug = origin_mod.routeHostToSlug(req.header("Host"), port, true) orelse {
+    const slug = origin_mod.routeHostToSlug(req.header("Host"), port) orelse {
         try res.send(404, "text/plain; charset=utf-8", "Unknown Aerogel app host");
         return;
     };
@@ -133,21 +134,17 @@ pub const Daemon = struct {
     pub const sendPageSetupAndAddScript = launch_mod.sendPageSetupAndAddScript;
     pub const sendCreateTarget = launch_mod.sendCreateTarget;
     pub const sendAttachTarget = launch_mod.sendAttachTarget;
-    pub const extractStringField = launch_mod.extractStringField;
     pub const advancePendingLaunch = launch_mod.advancePendingLaunch;
     pub const computeWindowIdentity = launch_mod.computeWindowIdentity;
     pub const finishPendingLaunch = launch_mod.finishPendingLaunch;
     pub const launchAttachedApp = launch_mod.launchAttachedApp;
     pub const handleLaunch = launch_mod.handleLaunch;
-    pub const writeBestEffort = windows_mod.writeBestEffort;
-    pub const sendClosedAndClose = windows_mod.sendClosedAndClose;
     pub const findExternalWindowIndex = windows_mod.findExternalWindowIndex;
     pub const closeExternalWindowByIndex = windows_mod.closeExternalWindowByIndex;
     pub const closeAllExternalWindows = windows_mod.closeAllExternalWindows;
     pub const failPendingWindow = windows_mod.failPendingWindow;
     pub const failAllPendingWindows = windows_mod.failAllPendingWindows;
     pub const sweepPendingWindows = windows_mod.sweepPendingWindows;
-    pub const isClientDisconnected = windows_mod.isClientDisconnected;
     pub const processPendingWindowPolls = windows_mod.processPendingWindowPolls;
     pub const processExternalWindowPolls = windows_mod.processExternalWindowPolls;
     pub const onTargetInfo = windows_mod.onTargetInfo;
@@ -164,13 +161,13 @@ pub const Daemon = struct {
         var control_fd: platform.Handle = platform.invalid_handle;
         errdefer if (platform.handle.isValid(control_fd)) {
             platform.handle.close(control_fd);
-            if (paths) |*p| socket_util.unlinkQuiet(allocator, p.socket);
+            if (paths) |*p| platform.ipc.removeEndpoint(allocator, p.socket);
         };
 
         if (options.control_socket) {
             paths = try socket_util.resolveRuntimePaths(allocator, process_init.environ_map, options.socket_path);
-            try socket_util.ensurePrivateDir(allocator, io, paths.?.dir);
-            control_fd = try socket_util.listenControl(allocator, paths.?.socket);
+            try platform.fs.ensurePrivateDir(allocator, io, paths.?.dir);
+            control_fd = try platform.ipc.listen(allocator, paths.?.socket);
             platform.handle.setNonBlocking(control_fd);
         }
 
@@ -292,8 +289,8 @@ pub const Daemon = struct {
             pollfds.clearRetainingCapacity();
             // Fixed slots: 0=control (optional), 1=http, 2=wake, optional cdp_read_fd.
             try pollfds.append(self.allocator, pollFd(self.control_fd, if (platform.handle.isValid(self.control_fd)) POLL.IN else 0));
-            try pollfds.append(self.allocator, pollFd(self.loop.listenHandle(), POLL.IN));
-            try pollfds.append(self.allocator, pollFd(self.loop.wakeHandle(), POLL.IN));
+            try pollfds.append(self.allocator, pollFd(self.loop.engine.listenHandle(), POLL.IN));
+            try pollfds.append(self.allocator, pollFd(self.loop.wake.pollHandle(), POLL.IN));
 
             const cdp_idx: ?usize = if (self.cdp.readFd()) |cfd| blk: {
                 const idx = pollfds.items.len;
@@ -380,7 +377,7 @@ pub const Daemon = struct {
         _ = next;
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
         if (self.single_app) |app| {
-            if (origin_mod.routeHostToSlug(req.header("Host"), self.http_port, true) == null) {
+            if (origin_mod.routeHostToSlug(req.header("Host"), self.http_port) == null) {
                 return app.sub_server.dispatch(req, res);
             }
         }
@@ -440,10 +437,7 @@ pub const Daemon = struct {
             for (app.targets.items, 0..) |t, i| {
                 if (std.mem.eql(u8, t.target_id, target_id)) {
                     revokeWindowGrants(app, &t);
-                    self.allocator.free(t.target_id);
-                    self.allocator.free(t.session_id);
-                    if (t.instance_key) |k| self.allocator.free(k);
-                    if (t.window_identity) |w| self.allocator.free(w);
+                    t.deinit(self.allocator);
                     _ = app.targets.swapRemove(i);
                     break;
                 }
@@ -457,16 +451,20 @@ pub const Daemon = struct {
         }
     }
 
-    pub fn onBrowserDisconnected(ctx: *anyopaque) void {
-        const self: *Daemon = @ptrCast(@alignCast(ctx));
-        const now = time_mod.milliTimestamp();
-
-        var tit = self.target_to_slug.iterator();
-        while (tit.next()) |kv| {
+    fn clearTargetSlugs(self: *Daemon) void {
+        var it = self.target_to_slug.iterator();
+        while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
             self.allocator.free(kv.value_ptr.*);
         }
         self.target_to_slug.clearRetainingCapacity();
+    }
+
+    pub fn onBrowserDisconnected(ctx: *anyopaque) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx));
+        const now = time_mod.milliTimestamp();
+
+        self.clearTargetSlugs();
 
         var to_unload: std.ArrayList(*DaemonApp) = .empty;
         defer to_unload.deinit(self.allocator);
@@ -476,10 +474,7 @@ pub const Daemon = struct {
             const app = app_ptr.*;
             for (app.targets.items) |*t| {
                 revokeWindowGrants(app, t);
-                self.allocator.free(t.target_id);
-                self.allocator.free(t.session_id);
-                if (t.instance_key) |k| self.allocator.free(k);
-                if (t.window_identity) |w| self.allocator.free(w);
+                t.deinit(self.allocator);
             }
             app.targets.clearRetainingCapacity();
             if (app.config.unloadOnClose) {
@@ -518,13 +513,13 @@ pub const Daemon = struct {
             platform.handle.close(fd);
         };
 
-        if (!socket_util.verifyPeer(fd)) {
+        if (!platform.ipc.peerIsSameUser(fd)) {
             log_mod.logger.warn("[daemon] Rejected control connection from unauthorized peer UID", .{});
             self.writeError(fd, "unauthorized", "peer uid mismatch");
             return;
         }
 
-        const line_opt = protocol.readLineFd(self.allocator, fd, protocol.MAX_MESSAGE_BYTES) catch |err| {
+        const line_opt = protocol.readLineFd(self.allocator, fd, protocol.MAX_MESSAGE_BYTES, null) catch |err| {
             self.writeError(fd, "read_error", @errorName(err));
             return;
         };
@@ -557,7 +552,7 @@ pub const Daemon = struct {
     pub fn writeJson(self: *Daemon, fd: platform.Handle, payload: anytype) void {
         const out = protocol.encodeLine(self.allocator, payload) catch return;
         defer self.allocator.free(out);
-        protocol.writeAllFd(fd, out) catch {};
+        platform.handle.writeAll(fd, out) catch {};
     }
 
     pub fn writeError(self: *Daemon, fd: platform.Handle, code: []const u8, msg: []const u8) void {
@@ -577,8 +572,8 @@ pub const Daemon = struct {
             .windows = self.idle_timer.active_windows,
             .idleExitMs = self.options.idle_timeout_ms,
             .uptimeMs = @max(0, now - self.started_at_ms),
-            .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
-            .browserArgs = if (self.browser_args_argv) |a| a else null,
+            .browserWrapper = self.browser_wrapper_argv,
+            .browserArgs = self.browser_args_argv,
         });
     }
 
@@ -591,10 +586,7 @@ pub const Daemon = struct {
             self.writeError(fd, "not_found", "Unknown targetId");
             return;
         }
-        const cdp = @import("../protocol/cdp.zig");
-        _ = self.cdp.sendAsyncTyped(cdp.CloseTargetParams, "Target.closeTarget", null, .{
-            .targetId = tid,
-        }) catch |err| {
+        self.cdp.closeTarget(tid) catch |err| {
             self.writeError(fd, "close_failed", @errorName(err));
             return;
         };
@@ -626,8 +618,8 @@ pub const Daemon = struct {
         }
         self.writeJson(fd, protocol.ListResponse{
             .apps = summaries.items,
-            .browserWrapper = if (self.browser_wrapper_argv) |w| w else null,
-            .browserArgs = if (self.browser_args_argv) |ba| ba else null,
+            .browserWrapper = self.browser_wrapper_argv,
+            .browserArgs = self.browser_args_argv,
         });
     }
 
@@ -638,30 +630,19 @@ pub const Daemon = struct {
             self.environ_map,
             self.profile_dir,
             self.options.browser_path,
-            if (self.browser_wrapper_argv) |w| w else null,
-            if (self.browser_args_argv) |a| a else null,
+            self.browser_wrapper_argv,
+            self.browser_args_argv,
         );
     }
 
     pub fn resolveConfigPathFromRequest(self: *Daemon, req: *const protocol.Request, a: std.mem.Allocator) ![]const u8 {
         if (req.configPath) |cp| {
-            if (cp.len > 0) {
-                if (std.fs.path.isAbsolute(cp)) return try a.dupe(u8, cp);
-                if (req.cwd) |cwd| return try std.fs.path.resolve(a, &.{ cwd, cp });
-                return try std.fs.path.resolve(a, &.{cp});
-            }
+            if (cp.len > 0) return protocol.absolutePath(a, req.cwd, cp);
         }
         const dir = req.appDir orelse return error.MissingLaunchTarget;
-        const abs_dir = if (std.fs.path.isAbsolute(dir))
-            try a.dupe(u8, dir)
-        else if (req.cwd) |cwd|
-            try std.fs.path.resolve(a, &.{ cwd, dir })
-        else
-            try std.fs.path.resolve(a, &.{dir});
-
-        const candidates = [_][]const u8{ "aerogel.cfg.json", "config.json" };
-        for (candidates) |cand| {
-            const p = try std.fs.path.join(a, &.{ abs_dir, cand });
+        const abs_dir = try protocol.absolutePath(a, req.cwd, dir);
+        for (config_mod.default_names) |name| {
+            const p = try std.fs.path.join(a, &.{ abs_dir, name });
             if (std.Io.Dir.cwd().access(self.io, p, .{})) |_| return p else |_| {}
         }
         return error.ConfigNotFound;
@@ -673,7 +654,7 @@ pub const Daemon = struct {
             platform.handle.close(self.control_fd);
             self.control_fd = platform.invalid_handle;
         }
-        if (self.paths) |*p| socket_util.unlinkQuiet(allocator, p.socket);
+        if (self.paths) |*p| platform.ipc.removeEndpoint(allocator, p.socket);
 
         self.failAllPendingLaunches("daemon_shutdown", "Daemon shutting down");
         self.pending_launches.deinit(allocator);
@@ -696,12 +677,7 @@ pub const Daemon = struct {
         }
         self.apps_by_slug.clearRetainingCapacity();
         self.apps_by_config.clearRetainingCapacity();
-        var tit = self.target_to_slug.iterator();
-        while (tit.next()) |kv| {
-            allocator.free(kv.key_ptr.*);
-            allocator.free(kv.value_ptr.*);
-        }
-        self.target_to_slug.clearRetainingCapacity();
+        self.clearTargetSlugs();
 
         for (apps_to_free.items) |app| app.deinit();
         apps_to_free.deinit(allocator);

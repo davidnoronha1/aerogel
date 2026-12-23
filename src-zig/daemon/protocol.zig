@@ -264,14 +264,6 @@ pub fn encodeLaunchRequest(
     return encodeLine(allocator, req);
 }
 
-pub fn encodeWindowRequest(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
-    return encodeLine(allocator, Request{
-        .v = PROTOCOL_VERSION,
-        .cmd = "window",
-        .url = url,
-    });
-}
-
 /// Environment variable names forwarded by default from launchers to the daemon.
 pub const DEFAULT_ENV_ALLOWLIST = [_][]const u8{
     "LANG",
@@ -320,33 +312,46 @@ pub fn collectEnvSubset(
     return entries.toOwnedSlice(allocator);
 }
 
-/// Read a single `\n`-terminated line from a handle up to `max_bytes`.
-pub fn readLineFd(allocator: std.mem.Allocator, fd: platform.Handle, max_bytes: usize) !?[]u8 {
+/// Read a single `\n`-terminated line from a handle up to `max_bytes`; null at
+/// end of stream. With a `stop_flag`, polls so that setting it ends the wait
+/// with `error.Stopped`.
+pub fn readLineFd(
+    allocator: std.mem.Allocator,
+    fd: platform.Handle,
+    max_bytes: usize,
+    stop_flag: ?*const std.atomic.Value(bool),
+) !?[]u8 {
     var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
+    defer buf.deinit(allocator);
 
     var chunk: [1]u8 = undefined;
     while (buf.items.len < max_bytes) {
+        if (stop_flag) |sf| {
+            if (sf.load(.acquire)) return error.Stopped;
+            var pfd = [_]platform.event.PollFd{platform.event.pollFd(fd, platform.event.POLL.IN)};
+            const ready = platform.event.poll(&pfd, 100) catch |err| {
+                if (err == error.Interrupted) continue;
+                return error.ReadFailed;
+            };
+            if (ready == 0) continue;
+        }
         const n = platform.handle.read(fd, &chunk) catch return error.ReadFailed;
         if (n == 0) {
-            if (buf.items.len == 0) {
-                buf.deinit(allocator);
-                return null;
-            }
+            if (buf.items.len == 0) return null;
             break;
         }
         if (chunk[0] == '\n') break;
         try buf.append(allocator, chunk[0]);
     }
-    if (buf.items.len >= max_bytes) {
-        return error.MessageTooLarge;
-    }
+    if (buf.items.len >= max_bytes) return error.MessageTooLarge;
     return try buf.toOwnedSlice(allocator);
 }
 
-/// Write all bytes to a handle (retrying on EINTR).
-pub fn writeAllFd(fd: platform.Handle, bytes: []const u8) !void {
-    platform.handle.writeAll(fd, bytes) catch return error.WriteFailed;
+/// `path` made absolute against `cwd` (the current directory if null). An
+/// absolute path is copied as it is.
+pub fn absolutePath(allocator: std.mem.Allocator, cwd: ?[]const u8, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
+    return std.fs.path.resolve(allocator, &.{ cwd orelse ".", path });
 }
 
 test "protocol: parse ping/list/shutdown" {
@@ -427,7 +432,7 @@ test "protocol: rejects bad version, unknown command, missing launch target, emp
         try std.testing.expectEqualStrings("PAGE-1", r.value().targetId.?);
     }
     {
-        const line = try encodeWindowRequest(alloc, "http://localhost:12345/page.html");
+        const line = try encodeLine(alloc, Request{ .cmd = "window", .url = "http://localhost:12345/page.html" });
         defer alloc.free(line);
         var r = try parseRequest(alloc, line);
         defer r.deinit();

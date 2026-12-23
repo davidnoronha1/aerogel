@@ -225,7 +225,7 @@ test "fs: ensurePrivateDir rejects symlinks and enforces 0700" {
 
     try fs.ensurePrivateDir(alloc, io, real_dir);
     // Re-running on an existing owned dir succeeds; a loose mode is fixed.
-    try fs.chmod(real_dir.ptr, 0o755);
+    try std.Io.Dir.cwd().setFilePermissions(io, real_dir, .fromMode(0o755), .{});
     try fs.ensurePrivateDir(alloc, io, real_dir);
     try std.testing.expectEqual(@as(u32, 0o700), (try fs.stat(real_dir.ptr)).mode & 0o777);
 

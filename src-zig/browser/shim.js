@@ -32,6 +32,8 @@
 
   // Libraries written in C name a missing type "void"; Zig ones leave it empty.
   const isVoid = (type) => !type || type === "void";
+  const toBytes = (data) =>
+    !data ? new Uint8Array(0) : data instanceof Uint8Array ? data : new Uint8Array(data);
 
   function _nextToken() {
     _tok = (_tok + 1) >>> 0 || 1;
@@ -147,6 +149,17 @@
   const readyPromise = _connect();
   readyPromise.catch((e) => console.error(e.message));
 
+  const installer = Object.freeze({
+    async install() {
+      await bridgeApi.send("_aerogel/installer/install");
+      return { success: true };
+    },
+    async uninstall() {
+      await bridgeApi.send("_aerogel/installer/uninstall");
+      return { success: true };
+    }
+  });
+
   const bridgeApi = {
     ready: readyPromise,
     get launchArgs() { return _launchArgs; },
@@ -158,9 +171,7 @@
       await readyPromise;
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);
-      const body = params
-        ? (params instanceof Uint8Array ? params : new Uint8Array(params))
-        : new Uint8Array(0);
+      const body = toBytes(params);
       const frame = new Uint8Array(8 + body.length);
       const v = new DataView(frame.buffer);
       const token = _nextToken();
@@ -188,7 +199,7 @@
       // Nothing is sent unless the host said something receives it.
       const listens = _manifest.listens;
       if (!listens.native && !(listens.installer && topic.startsWith("_aerogel/installer/"))) return;
-      const body = data ? (data instanceof Uint8Array ? data : new Uint8Array(data)) : new Uint8Array(0);
+      const body = toBytes(data);
       const topicBytes = new TextEncoder().encode(topic);
       const frame = new Uint8Array(8 + 2 + topicBytes.length + body.length);
       const v = new DataView(frame.buffer);
@@ -210,26 +221,8 @@
     fileUrl(token) {
       return AEROGEL.fileUrl(_origin, token);
     },
-    installer: Object.freeze({
-      async install() {
-        await bridgeApi.send("_aerogel/installer/install", new Uint8Array(0));
-        return { success: true };
-      },
-      async uninstall() {
-        await bridgeApi.send("_aerogel/installer/uninstall", new Uint8Array(0));
-        return { success: true };
-      }
-    }),
-    pwa: Object.freeze({
-      async install() {
-        await bridgeApi.send("_aerogel/installer/install", new Uint8Array(0));
-        return { success: true };
-      },
-      async uninstall() {
-        await bridgeApi.send("_aerogel/installer/uninstall", new Uint8Array(0));
-        return { success: true };
-      }
-    })
+    installer,
+    pwa: installer
   };
 
   Object.freeze(bridgeApi);

@@ -3,7 +3,6 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSmall });
-    const target_os = target.result.os.tag;
 
     const aerogel_mod = b.createModule(.{
         .root_source_file = b.path("../../../runtime/aerogel.zig"),
@@ -23,12 +22,7 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
     });
 
-    const lib_dest = if (target_os == .windows)
-        "native.dll"
-    else if (target_os == .macos)
-        "libnative.dylib"
-    else
-        "libnative.so";
+    const lib_dest = b.fmt("{s}native{s}", .{ target.result.libPrefix(), target.result.dynamicLibSuffix() });
 
     const copy_to_native = b.addUpdateSourceFiles();
     copy_to_native.addCopyFileToSource(lib.getEmittedBin(), lib_dest);

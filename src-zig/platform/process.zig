@@ -24,11 +24,6 @@ const is_macos = builtin.os.tag.isDarwin();
 pub const Pid = impl.Pid;
 pub const no_pid: Pid = 0;
 
-/// Convert a `std.process.Child.id` to a `Pid`.
-pub fn pidFromChild(id: std.process.Child.Id) Pid {
-    return impl.pidFromChild(id);
-}
-
 /// Current process id, for logs and the daemon's `ping` reply.
 pub fn currentPid() u32 {
     return impl.currentPid();
@@ -73,14 +68,6 @@ pub const SpawnedBrowser = struct {
     pid: Pid,
     read_fd: handle.Handle,
     write_fd: handle.Handle,
-
-    pub fn wait(self: *SpawnedBrowser) !void {
-        waitExit(self.pid);
-    }
-
-    pub fn kill(self: *SpawnedBrowser) void {
-        terminate(self.pid);
-    }
 };
 
 /// Spawn a Chromium-family browser with `--remote-debugging-pipe`: the child
@@ -92,15 +79,9 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
 /// Start `exe_path` with `argv` (argv[0] included) detached from this process
 /// (new session, stdin from the null device, stdout/stderr appended to
 /// `log_path`). Does not wait; returns the child pid so long-lived callers can
-/// reap it with `hasExited`.
+/// reap it with `hasExited` (a launcher that exits at once leaves it to init).
 pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !Pid {
     return impl.spawnBackground(allocator, exe_path, argv, log_path);
-}
-
-/// Start `exe_path` with `argv` (argv[0] included) fully detached from this process (new session, stdin from
-/// the null device, stdout/stderr appended to `log_path`). Does not wait.
-pub fn spawnDetached(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !void {
-    return impl.spawnDetached(allocator, exe_path, argv, log_path);
 }
 
 /// Set `flag` when the user asks the process to stop (SIGINT/SIGTERM).
@@ -146,47 +127,9 @@ pub fn findExecutable(
     return null;
 }
 
-/// Return the platform cache directory (e.g. $XDG_CACHE_DIR, $XDG_CACHE_HOME, ~/.cache, %LOCALAPPDATA%, ~/Library/Caches).
-/// Files here will be reused across app launches or between multiple apps.
-pub fn getCacheDir(
-    allocator: std.mem.Allocator,
-    environ: *const std.process.Environ.Map,
-) ![]const u8 {
-    if (environ.get("XDG_CACHE_DIR")) |v| {
-        return try allocator.dupe(u8, v);
-    }
-    if (environ.get("XDG_CACHE_HOME")) |v| {
-        return try allocator.dupe(u8, v);
-    }
-    if (is_windows) {
-        if (environ.get("LOCALAPPDATA")) |appdata| {
-            return try allocator.dupe(u8, appdata);
-        }
-        if (environ.get("APPDATA")) |appdata| {
-            return try allocator.dupe(u8, appdata);
-        }
-        if (environ.get("USERPROFILE")) |home| {
-            return try std.fs.path.join(allocator, &[_][]const u8{ home, "AppData", "Local" });
-        }
-        const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse "C:\\Temp";
-        return try allocator.dupe(u8, tmp);
-    }
-    if (is_macos) {
-        const home = environ.get("HOME") orelse "/tmp";
-        return try std.fs.path.join(allocator, &[_][]const u8{ home, "Library", "Caches" });
-    }
-    const home = environ.get("HOME") orelse "/tmp";
-    return try std.fs.path.join(allocator, &[_][]const u8{ home, ".cache" });
-}
-
 /// Return the platform session temp directory (e.g. $TMPDIR, $XDG_RUNTIME_DIR, /tmp).
 /// Files here are valid for this app session and this app session only.
-pub fn getTempDir(environ: *const std.process.Environ.Map) []const u8 {
-    return tempDirOpt(environ);
-}
-
-/// Like `getTempDir`, but accepts a missing environment.
-pub fn tempDirOpt(environ: ?*const std.process.Environ.Map) []const u8 {
+pub fn getTempDir(environ: ?*const std.process.Environ.Map) []const u8 {
     if (environ) |env| {
         if (is_windows) {
             if (env.get("TEMP")) |v| return v;
@@ -231,17 +174,12 @@ pub fn userDataDir(
     return std.fs.path.join(allocator, parts.items);
 }
 
-test "process: getCacheDir and getTempDir" {
+test "process: getTempDir" {
     const alloc = std.testing.allocator;
     var env_map = std.process.Environ.Map.init(alloc);
     defer env_map.deinit();
 
-    try env_map.put("XDG_CACHE_DIR", "/custom/cache");
     try env_map.put("TMPDIR", "/custom/tmp");
-
-    const cache_dir = try getCacheDir(alloc, &env_map);
-    defer alloc.free(cache_dir);
-    try std.testing.expectEqualStrings("/custom/cache", cache_dir);
 
     const tmp_dir = getTempDir(&env_map);
     try std.testing.expectEqualStrings("/custom/tmp", tmp_dir);
