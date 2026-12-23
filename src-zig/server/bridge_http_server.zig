@@ -951,6 +951,14 @@ pub const BridgeHttpServer = struct {
         try body.end();
     }
 
+    /// `html` with the configured markup injected, for hosts that serve their
+    /// own pages. Caller owns the result.
+    pub fn injectShim(self: *BridgeHttpServer, html: []const u8) ![]u8 {
+        const tag = self.html_injection orelse return self.allocator.dupe(u8, html);
+        const split = splitForShim(html);
+        return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
+    }
+
     fn buildContentHeaders(self: *BridgeHttpServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
         var n: usize = 0;
         headers[n] = .{ .name = "Content-Type", .value = content_type };
