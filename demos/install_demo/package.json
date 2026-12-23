@@ -1,0 +1,11 @@
+{
+  "name": "install-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build app.tsx --production --outdir=js_dist --target=browser"
+  },
+  "dependencies": {
+    "preact": "^11.3.0"
+  }
+}
