@@ -38,25 +38,6 @@ pub const random = @import("random.zig");
 pub const Handle = handle.Handle;
 pub const invalid_handle = handle.invalid;
 
-// ---------------------------------------------------------------------------
-// Re-exports kept for the API that used to live in `util/platform.zig`.
-// ---------------------------------------------------------------------------
-pub const BrowserEngine = browser.BrowserEngine;
-pub const BrowserInfo = browser.BrowserInfo;
-pub const findBrowser = browser.findBrowser;
-
-pub const SpawnedBrowser = process.SpawnedBrowser;
-pub const spawnBrowserWithPipes = process.spawnBrowserWithPipes;
-pub const getCacheDir = process.getCacheDir;
-pub const getTempDir = process.getTempDir;
-
-pub const ShortcutOptions = shortcuts.ShortcutOptions;
-pub const getShortcutFolder = shortcuts.getShortcutFolder;
-pub const getShortcutPath = shortcuts.getShortcutPath;
-pub const shortcutExists = shortcuts.shortcutExists;
-pub const deleteShortcut = shortcuts.deleteShortcut;
-pub const createShortcut = shortcuts.createShortcut;
-
 test {
     _ = handle;
     _ = event;

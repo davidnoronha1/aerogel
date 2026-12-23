@@ -21,6 +21,10 @@ const arena_retain_limit: usize = 32 * 1024;
 const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
 const gzip_cache_max_entry_bytes: usize = 2 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------
+// Server inputs
+// ---------------------------------------------------------------------------
+
 const GzipCacheEntry = struct {
     mtime_ns: i96,
     orig_size: u64,
@@ -79,6 +83,10 @@ const Shim = struct {
 
 /// Answers the request, or calls `next.run()` to pass it on.
 pub const MiddlewareHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void;
+
+// ---------------------------------------------------------------------------
+// Request, response and middleware
+// ---------------------------------------------------------------------------
 
 pub const Request = struct {
     server: *BridgeHttpServer,
@@ -245,6 +253,10 @@ pub const Middleware = struct {
     handler: MiddlewareHandlerFn,
 };
 
+// ---------------------------------------------------------------------------
+// Path and HTML helpers
+// ---------------------------------------------------------------------------
+
 fn statusFromU16(status: u16) std.http.Status {
     if (status > std.math.maxInt(u10)) return .internal_server_error;
     return @fromBackingInt(@intCast(@as(u10, @intCast(status))));
@@ -282,6 +294,10 @@ fn splitForShim(html: []const u8) ShimSplit {
         .suffix = html[insert_pos..],
     };
 }
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
 
 pub const BridgeHttpServer = struct {
     allocator: std.mem.Allocator,
@@ -998,6 +1014,10 @@ pub const BridgeHttpServer = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 test {
     _ = @import("bridge_http_server_test.zig");

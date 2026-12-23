@@ -5,6 +5,10 @@ const builtin_fs_mod = @import("files/builtin_fs.zig");
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
 
+// ---------------------------------------------------------------------------
+// Permissions and launch settings
+// ---------------------------------------------------------------------------
+
 pub const PermissionsDisk = struct {
     functions: ?[][]const u8 = null,
     sandbox: ?SandboxDisk = null,
@@ -44,6 +48,10 @@ pub const PermissionsConfig = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// On-disk form
+// ---------------------------------------------------------------------------
+
 /// What we accept from disk. All fields optional with defaults so missing
 /// keys don't error. Used for root config and variants.
 pub const Disk = struct {
@@ -70,6 +78,10 @@ pub const Disk = struct {
     permissions: ?PermissionsDisk = null,
     variants: ?std.json.ArrayHashMap(Disk) = null,
 };
+
+// ---------------------------------------------------------------------------
+// Resolved configuration
+// ---------------------------------------------------------------------------
 
 pub const Config = struct {
     appId: ?[]const u8 = null,

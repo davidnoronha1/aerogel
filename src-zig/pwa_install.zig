@@ -62,7 +62,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
     }
 
     const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{"about:blank"};
-    var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
+    var spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
     defer {
         spawned.kill();
         _ = spawned.wait() catch {};
@@ -85,7 +85,7 @@ fn installApp(
     profile: []const u8,
 ) !void {
     const argv = [_][]const u8{ browser, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{url};
-    var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
+    var spawned = try platform.process.spawnBrowserWithPipes(allocator, &argv);
     defer {
         spawned.kill();
         _ = spawned.wait() catch {};

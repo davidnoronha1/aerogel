@@ -93,7 +93,7 @@ pub const CdpHost = struct {
 
         const browser_path = blk: {
             if (browser_path_override) |bp| break :blk try a.dupe(u8, bp);
-            const found = try platform.findBrowser(a, self.io, .chrome, environ);
+            const found = try platform.browser.findBrowser(a, self.io, .chrome, environ);
             if (found) |f| break :blk f.path;
             return error.BrowserNotFound;
         };
@@ -127,7 +127,7 @@ pub const CdpHost = struct {
         } else {
             log_mod.logger.info("Daemon spawning Chromium: {s} --user-data-dir={s}", .{ browser_path, profile_dir });
         }
-        const spawned = try platform.spawnBrowserWithPipes(a, spawn_argv);
+        const spawned = try platform.process.spawnBrowserWithPipes(a, spawn_argv);
 
         self.pid = spawned.pid;
         self.read_fd = spawned.read_fd;

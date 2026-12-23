@@ -14,6 +14,10 @@ const Daemon = daemon_mod.Daemon;
 const apps_mod = @import("hosted_app.zig");
 const DaemonApp = apps_mod.DaemonApp;
 
+// ---------------------------------------------------------------------------
+// Pending launch state
+// ---------------------------------------------------------------------------
+
 pub const LaunchStage = enum {
     pwa_launch_try,
     pwa_install,
@@ -150,6 +154,10 @@ pub fn appendConfiguredLaunchFiles(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Failure and timeout
+// ---------------------------------------------------------------------------
+
 pub fn revokePendingScope(self: *Daemon, pl: *const PendingLaunch) void {
     if (pl.grant_scope == 0) return;
     if (self.apps_by_slug.get(pl.app_slug)) |app| {
@@ -186,6 +194,10 @@ pub fn sweepPendingLaunches(self: *Daemon) void {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// CDP steps
+// ---------------------------------------------------------------------------
 
 pub fn onTargetAttached(
     ctx: *anyopaque,
@@ -521,6 +533,10 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
     }
 }
 
+// ---------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------
+
 pub fn computeWindowIdentity(self: *Daemon, pl: *const PendingLaunch) ?[]u8 {
     if (!pl.used_pwa or !pl.standalone_display_mode) return null;
     const pwa = @import("../protocol/pwa.zig");
@@ -620,6 +636,10 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
 
 /// Returns `true` if ownership of `fd` was transferred to an async `PendingLaunch`.
 pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) bool {

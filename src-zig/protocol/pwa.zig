@@ -437,7 +437,7 @@ test "pwa: live browser PWA domain over pipe" {
         "about:blank",
     };
 
-    var spawned = try platform.spawnBrowserWithPipes(alloc, &argv);
+    var spawned = try platform.process.spawnBrowserWithPipes(alloc, &argv);
     defer {
         spawned.kill();
         _ = spawned.wait() catch {};

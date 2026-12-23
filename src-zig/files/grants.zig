@@ -34,6 +34,10 @@ const PATH_MAX: usize = pfs.max_path_bytes;
 pub const AG_FILE_READ: c_int = 1;
 pub const AG_FILE_WRITE: c_int = 2;
 
+// ---------------------------------------------------------------------------
+// Grant types
+// ---------------------------------------------------------------------------
+
 pub const GrantFlags = struct {
     read: bool = true,
     write: bool = false,
@@ -122,6 +126,10 @@ const GrantSnapshot = struct {
         alloc.free(self.basename);
     }
 };
+
+// ---------------------------------------------------------------------------
+// Range, ETag and token parsing
+// ---------------------------------------------------------------------------
 
 pub const RangeResult = union(enum) {
     full,
@@ -225,6 +233,10 @@ fn generateCsprngToken(io: std.Io) !Token {
     return std.fmt.bytesToHex(raw, .lower);
 }
 
+// ---------------------------------------------------------------------------
+// File system helpers
+// ---------------------------------------------------------------------------
+
 const StatResult = struct { id: FileIdentity, mode: u32, is_reg: bool };
 
 fn statFd(fd: pfs.Fd) !StatResult {
@@ -322,6 +334,10 @@ fn fsyncDir(dir_z: [*:0]const u8) void {
     pfs.syncDir(dir_z);
 }
 
+// ---------------------------------------------------------------------------
+// Raw HTTP replies
+// ---------------------------------------------------------------------------
+
 /// Case-insensitive, and `localhost` and `127.0.0.1` on one port are the same.
 /// A daemon app's `<slug>.localhost` matches only itself.
 pub fn originMatches(expected_origin: []const u8, origin_val: []const u8) bool {
@@ -386,6 +402,10 @@ pub const RawResponse = struct {
         try self.sendWithHeaderSlice(status, body, &hdrs);
     }
 };
+
+// ---------------------------------------------------------------------------
+// Grant table and request handling
+// ---------------------------------------------------------------------------
 
 pub const FileGrants = struct {
     allocator: std.mem.Allocator,
@@ -927,6 +947,10 @@ pub const FileGrants = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Save responses
+// ---------------------------------------------------------------------------
+
 fn sendSavedResponse(res: anytype, new_st: StatResult, cors_origin: ?[]const u8) !void {
     {
         var new_raw_tag: [96]u8 = undefined;
@@ -1012,6 +1036,10 @@ fn sendConflictResponse(
     }
     try res.sendWithHeaderSlice(status, body, hdrs[0..n]);
 }
+
+// ---------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------
 
 /// A file-grant PUT in progress on the daemon's event loop.
 ///

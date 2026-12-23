@@ -26,6 +26,10 @@ const wrapper_mod = @import("../browser/wrapper.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 
+// ---------------------------------------------------------------------------
+// Launch options and results
+// ---------------------------------------------------------------------------
+
 /// Requested access level for an explicit launch-time file grant.
 pub const LaunchFileAccess = enum {
     read,
@@ -112,6 +116,10 @@ pub const LaunchResult = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Launch files
+// ---------------------------------------------------------------------------
+
 const ResolvedLaunchFile = struct {
     path: []u8,
     requested: LaunchFileAccess,
@@ -197,6 +205,10 @@ fn copyFileResults(
     return results;
 }
 
+// ---------------------------------------------------------------------------
+// Control socket commands
+// ---------------------------------------------------------------------------
+
 fn configDisablesDaemon(allocator: std.mem.Allocator, io: std.Io, config_path: ?[]const u8) bool {
     const p = config_path orelse return false;
     const data = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(256 * 1024)) catch return false;
@@ -269,6 +281,10 @@ pub fn shutdown(
     defer paths.deinit(allocator);
     return sendRawRequest(allocator, paths.socket, "{\"v\":1,\"cmd\":\"shutdown\"}\n");
 }
+
+// ---------------------------------------------------------------------------
+// Starting the daemon
+// ---------------------------------------------------------------------------
 
 fn resolveExecutablePath(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     if (std.fs.path.isAbsolute(name)) return name;
@@ -423,6 +439,10 @@ fn ensureDaemonRunning(
     }
     return error.DaemonStartTimeout;
 }
+
+// ---------------------------------------------------------------------------
+// Launching, with standalone fallback
+// ---------------------------------------------------------------------------
 
 /// Grants the launcher's explicit files in this process and sets `launchArgs`
 /// for the page, the same JSON a daemon window receives, so a page works
@@ -667,6 +687,10 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Plain windows
+// ---------------------------------------------------------------------------
+
 pub const WindowOptions = struct {
     url: []const u8,
     /// Override daemon Unix socket path.
@@ -832,6 +856,10 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 test "client: shouldFallbackStandalone only when disabled or daemon unreachable" {
     // Explicitly disabled -> fallback allowed if enabled

@@ -14,6 +14,10 @@ pub const AEROGEL_VERSION = "0.0.1";
 /// and dominates daemon RSS. Backtraces on normal crashes are unaffected.
 pub const std_options: std.Options = .{ .signal_stack_size = null };
 
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
 pub fn printBanner() void {
     const esc = "\x1b";
     std.debug.print(
@@ -236,6 +240,10 @@ pub fn main(init: std.process.Init) !void {
 
     try app.run();
 }
+
+// ---------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------
 
 fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
     const daemon_mod = @import("daemon/daemon.zig");
@@ -489,6 +497,10 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
 }
 
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
 fn printUsage() void {
     std.debug.print(
         \\aerogel (zig) — microapp host
@@ -544,5 +556,4 @@ test {
     _ = @import("daemon/daemon.zig");
     _ = @import("daemon/http_conn.zig");
     _ = @import("daemon/worker.zig");
-    _ = @import("utils.zig");
 }

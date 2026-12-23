@@ -67,6 +67,10 @@ const continue_100 = "HTTP/1.1 100 Continue\r\n\r\n";
 pub const max_head_bytes: usize = 8 * 1024;
 const Head = std.http.Server.Request.Head;
 
+// ---------------------------------------------------------------------------
+// HTTP/1.1 head and body framing
+// ---------------------------------------------------------------------------
+
 /// Length of the head at the start of `buf`, or null until the blank line has
 /// arrived.
 fn headLength(buf: []const u8) ?usize {
@@ -139,6 +143,10 @@ const ChunkedBody = struct {
 /// is the response written so far (the 101 head), which the new owner must
 /// send before anything else.
 pub const ReleasedFn = *const fn (ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void;
+
+// ---------------------------------------------------------------------------
+// Connection state
+// ---------------------------------------------------------------------------
 
 const Phase = enum { head, body, upload, working, respond, linger };
 
@@ -221,6 +229,10 @@ const Conn = struct {
         return c.head_len + @as(usize, @intCast(@min(body, c.head_fill - c.head_len)));
     }
 };
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
 
 pub const Engine = struct {
     allocator: std.mem.Allocator,

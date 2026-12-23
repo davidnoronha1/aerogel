@@ -94,7 +94,7 @@ pub fn installApp(
         }
     }
 
-    try platform.createShortcut(allocator, io, environ, .{
+    try platform.shortcuts.createShortcut(allocator, io, environ, .{
         .appId = app_id,
         .name = app_name,
         .exec_cmd = exec_cmd,
@@ -113,7 +113,7 @@ pub fn isInstalled(
     cfg: *const Config,
 ) bool {
     const app_id = cfg.appId orelse return false;
-    return platform.shortcutExists(allocator, io, environ, app_id, app_id);
+    return platform.shortcuts.shortcutExists(allocator, io, environ, app_id, app_id);
 }
 
 pub fn uninstallApp(
@@ -126,7 +126,7 @@ pub fn uninstallApp(
         log_mod.logger.err("AppId is null, cannot uninstall shortcut without AppId", .{});
         return error.AppIdRequired;
     };
-    try platform.deleteShortcut(allocator, io, environ, app_id, app_id);
+    try platform.shortcuts.deleteShortcut(allocator, io, environ, app_id, app_id);
     log_mod.logger.info("Application uninstalled and shortcut removed for {s}", .{app_id});
 }
 
@@ -149,7 +149,7 @@ test "installer: installApp, isInstalled, and uninstallApp" {
     try installApp(alloc, io, &env_map, &cfg, "demos/install_demo/aerogel.cfg.json", "demos/install_demo");
     try std.testing.expect(isInstalled(alloc, io, &env_map, &cfg));
 
-    const p = try platform.getShortcutPath(alloc, &env_map, cfg.appId.?, cfg.appName.?);
+    const p = try platform.shortcuts.getShortcutPath(alloc, &env_map, cfg.appId.?, cfg.appName.?);
     defer alloc.free(p);
     const content = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(1024 * 1024));
     defer alloc.free(content);

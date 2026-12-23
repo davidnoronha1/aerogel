@@ -15,6 +15,10 @@ const platform = @import("../platform/platform.zig");
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
 pub const Command = enum {
     ping,
     list,
@@ -127,6 +131,10 @@ pub fn parseRequest(allocator: std.mem.Allocator, raw_line: []const u8) ParseErr
     };
 }
 
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
 pub const AppSummary = struct {
     appId: []const u8,
     origin: []const u8,
@@ -211,6 +219,10 @@ pub const ClientResponse = struct {
     windowIdentity: ?[]const u8 = null,
     event: ?[]const u8 = null,
 };
+
+// ---------------------------------------------------------------------------
+// Encoding and socket I/O
+// ---------------------------------------------------------------------------
 
 /// Encode any response or request struct as a single newline-terminated JSON line.
 pub fn encodeLine(allocator: std.mem.Allocator, payload: anytype) ![]u8 {

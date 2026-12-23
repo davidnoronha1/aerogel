@@ -38,10 +38,18 @@ const client_mod = @import("daemon/client.zig");
 
 pub const AEROGEL_VERSION = "0.0.1";
 
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
 /// App lifecycle, config loading, embedded package detection, browser launch,
 /// native library loading, and default installer hooks.
 pub const App = app_mod.App;
 pub const Options = app_mod.Options;
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
 
 /// Configuration types.
 pub const Config = config_mod.Config;
@@ -49,6 +57,10 @@ pub const PermissionsConfig = config_mod.PermissionsConfig;
 pub const PermissionsDisk = config_mod.PermissionsDisk;
 pub const SandboxConfig = sandbox_mod.SandboxConfig;
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
 
 /// HTTP server and middleware types.
 pub const BridgeHttpServer = server_mod.BridgeHttpServer;
@@ -59,6 +71,10 @@ pub const Next = server_mod.Next;
 pub const AssetSource = server_mod.AssetSource;
 pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
 
+// ---------------------------------------------------------------------------
+// Launcher helpers
+// ---------------------------------------------------------------------------
+
 /// Built-in `fs_*` bridge functions; set `Config.builtinFs` to turn them on.
 pub const builtin_fs = @import("files/builtin_fs.zig");
 
@@ -66,4 +82,7 @@ pub const builtin_fs = @import("files/builtin_fs.zig");
 pub const client = client_mod;
 
 /// Port helper for launchers.
-pub const utils = @import("utils.zig");
+pub const utils = struct {
+    /// A port that was free a moment ago, for one-off servers.
+    pub const freePort = @import("net/socket.zig").findFreePort;
+};
