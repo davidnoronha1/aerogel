@@ -1,4 +1,4 @@
-//! Mounts a `BridgeServer` onto an `HTTPServer` as a regular middleware.
+//! Mounts a `BridgeServer` onto an `BridgeHttpServer` as a regular middleware.
 //!
 //! The HTTP server knows nothing about the bridge. This module wires them
 //! together through the server's generic hooks:
@@ -12,8 +12,8 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const http = @import("../server/http_server.zig");
-const HTTPServer = http.HTTPServer;
+const http = @import("../server/bridge_http_server.zig");
+const BridgeHttpServer = http.BridgeHttpServer;
 const Request = http.Request;
 const Response = http.Response;
 const Next = http.Next;
@@ -27,7 +27,7 @@ const shim_paths = [_][]const u8{ "/_aerogel/aerogel.js", "/_aerogel/shim.js" };
 
 pub const BridgeMount = struct {
     allocator: std.mem.Allocator,
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
     bridge: *BridgeServer,
 
     exact_origin: bool = false,
@@ -39,7 +39,7 @@ pub const BridgeMount = struct {
     shim_js: ?[]u8 = null,
     shim_js_gz: ?[]u8 = null,
     /// The origin/port the cached shim was built for. The cache is rebuilt if
-    /// the server's origin changes (`HTTPServer.setOrigin`, only legal before
+    /// the server's origin changes (`BridgeHttpServer.setOrigin`, only legal before
     /// `run()` starts worker threads), so a stale origin is never served.
     shim_origin: ?[]u8 = null,
     shim_port: u16 = 0,
@@ -250,11 +250,11 @@ pub const MountOptions = struct {
 /// current end of the middleware list, so call this before
 /// `server.addDefaultMiddleware()` to have bridge routes win over static files.
 /// The mount is owned by the server and freed in `server.deinit()`.
-pub fn mount(allocator: std.mem.Allocator, server: *HTTPServer, bridge: *BridgeServer) !void {
+pub fn mount(allocator: std.mem.Allocator, server: *BridgeHttpServer, bridge: *BridgeServer) !void {
     return mountWithOptions(allocator, server, bridge, .{});
 }
 
-pub fn mountWithOptions(allocator: std.mem.Allocator, server: *HTTPServer, bridge: *BridgeServer, options: MountOptions) !void {
+pub fn mountWithOptions(allocator: std.mem.Allocator, server: *BridgeHttpServer, bridge: *BridgeServer, options: MountOptions) !void {
     const self = try allocator.create(BridgeMount);
     errdefer allocator.destroy(self);
     self.* = .{
@@ -293,7 +293,7 @@ test "bridge mount: registers middleware and injects token into HTML" {
     const br = try BridgeServer.init(alloc, io, null, "http://localhost:8080", null);
     defer br.deinit();
 
-    var srv = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
+    var srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
     defer srv.deinit();
 
     try mount(alloc, srv, br);
@@ -362,7 +362,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     defer br.deinit();
     br.files = fg;
 
-    var srv = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
+    var srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
     defer srv.deinit();
     try mount(alloc, srv, br);
     try srv.addDefaultMiddleware();
@@ -374,7 +374,7 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
 
     const http_conn = @import("../daemon/http_conn.zig");
     const ThreadCtx = struct {
-        fn run(s: *HTTPServer) void {
+        fn run(s: *BridgeHttpServer) void {
             s.run() catch {};
         }
     };
@@ -585,7 +585,7 @@ const LaunchFixture = struct {
     launch_json: []u8,
     fg: *files_mod.FileGrants,
     br: *BridgeServer,
-    srv: *HTTPServer,
+    srv: *BridgeHttpServer,
 
     fn init(alloc: std.mem.Allocator, io: std.Io) !LaunchFixture {
         var tmp = std.testing.tmpDir(.{});
@@ -613,7 +613,7 @@ const LaunchFixture = struct {
         br.files = fg;
         br.launch_args_json = launch_json;
 
-        const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
+        const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = dir_abs }, null, null);
         errdefer srv.deinit();
         try mount(alloc, srv, br);
         try srv.addDefaultMiddleware();
@@ -653,7 +653,7 @@ const LaunchFixture = struct {
 };
 
 const ServerRunner = struct {
-    fn run(s: *HTTPServer) void {
+    fn run(s: *BridgeHttpServer) void {
         s.run() catch {};
     }
 };

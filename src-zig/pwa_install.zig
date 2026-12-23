@@ -10,7 +10,7 @@ const browser_flags = @import("browser/flags.zig");
 const pwa = @import("protocol/pwa.zig");
 const cdp = @import("protocol/cdp.zig");
 const platform = @import("platform/platform.zig");
-const server_mod = @import("server/http_server.zig");
+const server_mod = @import("server/bridge_http_server.zig");
 const log_mod = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
 
@@ -46,7 +46,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
 
     if (!opts.uninstall) {
         const dir = opts.dir orelse return usage("--dir is required for install");
-        var srv = try server_mod.HTTPServer.init(allocator, io, opts.port, origin, .{ .disk = dir }, null, null);
+        var srv = try server_mod.BridgeHttpServer.init(allocator, io, opts.port, origin, .{ .disk = dir }, null, null);
         defer srv.deinit();
         try srv.addDefaultMiddleware();
         try srv.start();
@@ -74,7 +74,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
     log_mod.logger.info("uninstalled {s}", .{manifest_id});
 }
 
-fn serveThread(srv: *server_mod.HTTPServer) void {
+fn serveThread(srv: *server_mod.BridgeHttpServer) void {
     srv.run() catch |err| log_mod.logger.err("install-pwa server: {any}", .{err});
 }
 

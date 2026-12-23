@@ -32,7 +32,7 @@ pub const RouteHandlerFn = *const fn (ctx: ?*anyopaque, req: *Request, res: *Res
 pub const PlainHandlerFn = *const fn (req: *Request, res: *Response) anyerror!void;
 
 pub const Request = struct {
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
     arena: std.mem.Allocator,
     method: []const u8,
     raw_url: []const u8,
@@ -122,7 +122,7 @@ pub const GzipJob = struct {
 };
 
 pub const Response = struct {
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
     arena: std.mem.Allocator,
     http: *std.http.Server.Request,
     sock: Socket,
@@ -218,7 +218,7 @@ pub const Response = struct {
 };
 
 pub const Next = struct {
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
     index: usize,
     req: *Request,
     res: *Response,
@@ -238,11 +238,11 @@ pub const Middleware = struct {
     method: ?[]const u8 = null,
     path: ?[]const u8 = null,
     owns_route: bool = false,
-    /// Called from `HTTPServer.stop()`, after the listener is closed and before
+    /// Called from `BridgeHttpServer.stop()`, after the listener is closed and before
     /// in-flight tasks are cancelled. Use it to release connections the
     /// middleware holds open (e.g. WebSockets) so their workers can finish.
     on_stop: ?*const fn (ctx: ?*anyopaque) void = null,
-    /// Called from `HTTPServer.deinit()`, after `stop()`. The middleware owns
+    /// Called from `BridgeHttpServer.deinit()`, after `stop()`. The middleware owns
     /// `ctx` and frees it here.
     on_deinit: ?*const fn (ctx: ?*anyopaque) void = null,
 };
@@ -285,7 +285,7 @@ fn splitForShim(html: []const u8) ShimSplit {
     };
 }
 
-pub const HTTPServer = struct {
+pub const BridgeHttpServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     port: u16,
@@ -315,7 +315,7 @@ pub const HTTPServer = struct {
         assets: AssetSource,
         working_dir: ?[]const u8,
         allowed_paths: ?[]const []const u8,
-    ) !*HTTPServer {
+    ) !*BridgeHttpServer {
         return initInternal(allocator, io, port, origin, assets, working_dir, allowed_paths, true);
     }
 
@@ -330,7 +330,7 @@ pub const HTTPServer = struct {
         assets: AssetSource,
         working_dir: ?[]const u8,
         allowed_paths: ?[]const []const u8,
-    ) !*HTTPServer {
+    ) !*BridgeHttpServer {
         return initInternal(allocator, io, port, origin, assets, working_dir, allowed_paths, false);
     }
 
@@ -343,8 +343,8 @@ pub const HTTPServer = struct {
         working_dir: ?[]const u8,
         allowed_paths: ?[]const []const u8,
         bind_listener: bool,
-    ) !*HTTPServer {
-        const self = try allocator.create(HTTPServer);
+    ) !*BridgeHttpServer {
+        const self = try allocator.create(BridgeHttpServer);
         errdefer allocator.destroy(self);
 
         const cwd_path = try std.process.currentPathAlloc(io, allocator);
@@ -413,7 +413,7 @@ pub const HTTPServer = struct {
             null;
         const actual_port = if (listener) |l| l.port else port;
 
-        self.* = HTTPServer{
+        self.* = BridgeHttpServer{
             .allocator = allocator,
             .io = io,
             .port = actual_port,
@@ -433,7 +433,7 @@ pub const HTTPServer = struct {
     }
 
     /// Update the server origin. Must be called before `run()` starts worker threads.
-    pub fn setOrigin(self: *HTTPServer, new_origin: []const u8) !void {
+    pub fn setOrigin(self: *BridgeHttpServer, new_origin: []const u8) !void {
         const duped = try self.allocator.dupe(u8, new_origin);
         self.allocator.free(self.origin);
         self.origin = duped;
@@ -441,7 +441,7 @@ pub const HTTPServer = struct {
 
     /// Set (or clear, with `null`) the markup injected right after `<head>` in
     /// every served HTML page. The string is copied.
-    pub fn setHtmlInjection(self: *HTTPServer, markup: ?[]const u8) !void {
+    pub fn setHtmlInjection(self: *BridgeHttpServer, markup: ?[]const u8) !void {
         const copy = if (markup) |m| try self.allocator.dupe(u8, m) else null;
         if (self.html_injection) |old| self.allocator.free(old);
         self.html_injection = copy;
@@ -449,13 +449,13 @@ pub const HTTPServer = struct {
 
     /// Set (or clear, with `null`) the Content-Security-Policy sent with every
     /// response. The string is copied.
-    pub fn setCsp(self: *HTTPServer, csp: ?[]const u8) !void {
+    pub fn setCsp(self: *BridgeHttpServer, csp: ?[]const u8) !void {
         const copy = if (csp) |c| try self.allocator.dupe(u8, c) else null;
         if (self.csp) |old| self.allocator.free(old);
         self.csp = copy;
     }
 
-    pub fn isPathAllowed(self: *const HTTPServer, abs_target: []const u8) bool {
+    pub fn isPathAllowed(self: *const BridgeHttpServer, abs_target: []const u8) bool {
         switch (self.assets) {
             .disk => |abs_d| if (isUnderRoot(abs_target, abs_d)) return true,
             .package => {},
@@ -466,7 +466,7 @@ pub const HTTPServer = struct {
         return false;
     }
 
-    pub fn deinit(self: *HTTPServer) void {
+    pub fn deinit(self: *BridgeHttpServer) void {
         self.stop();
         self.closeListener();
         for (self.middlewares.items) |mw| {
@@ -499,14 +499,14 @@ pub const HTTPServer = struct {
         self.allocator.destroy(self);
     }
 
-    fn closeListener(self: *HTTPServer) void {
+    fn closeListener(self: *BridgeHttpServer) void {
         if (self.listener) |*l| {
             l.close(self.io);
             self.listener = null;
         }
     }
 
-    pub fn start(self: *HTTPServer) !void {
+    pub fn start(self: *BridgeHttpServer) !void {
         if (self.running) return;
         self.closeListener();
         const listener = try Listener.bindAndListenWithFallback(self.io, self.port);
@@ -516,7 +516,7 @@ pub const HTTPServer = struct {
         log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
     }
 
-    pub fn stop(self: *HTTPServer) void {
+    pub fn stop(self: *BridgeHttpServer) void {
         if (!self.running) return;
         self.running = false;
         // Wake up accept() if blocked. The shutdown is what works on Linux: the
@@ -547,7 +547,7 @@ pub const HTTPServer = struct {
     // ---------------------------------------------------------------------
 
     /// Append a context-aware middleware. Call `next.run()` to continue.
-    pub fn use(self: *HTTPServer, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
+    pub fn use(self: *BridgeHttpServer, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
         try self.middlewares.append(.{
             .ctx = ctx,
             .handler = handler,
@@ -555,19 +555,19 @@ pub const HTTPServer = struct {
     }
 
     /// Append a fully specified middleware, including `on_stop`/`on_deinit` hooks.
-    pub fn add(self: *HTTPServer, mw: Middleware) !void {
+    pub fn add(self: *BridgeHttpServer, mw: Middleware) !void {
         try self.middlewares.append(mw);
     }
 
     /// Append a middleware that needs no captured context.
-    pub fn useSimple(self: *HTTPServer, handler: SimpleMiddlewareFn) !void {
+    pub fn useSimple(self: *BridgeHttpServer, handler: SimpleMiddlewareFn) !void {
         try self.middlewares.append(.{
             .name = "middleware",
             .fn_handler = handler,
         });
     }
 
-    pub fn useNamed(self: *HTTPServer, name: []const u8, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
+    pub fn useNamed(self: *BridgeHttpServer, name: []const u8, ctx: ?*anyopaque, handler: MiddlewareHandlerFn) !void {
         try self.middlewares.append(.{
             .name = name,
             .ctx = ctx,
@@ -576,7 +576,7 @@ pub const HTTPServer = struct {
     }
 
     fn addRouteEntry(
-        self: *HTTPServer,
+        self: *BridgeHttpServer,
         method: []const u8,
         path: []const u8,
         ctx: ?*anyopaque,
@@ -598,35 +598,35 @@ pub const HTTPServer = struct {
         });
     }
 
-    pub fn addRoute(self: *HTTPServer, method: []const u8, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn addRoute(self: *BridgeHttpServer, method: []const u8, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRouteEntry(method, path, null, handler, null);
     }
 
-    pub fn addRouteWithCtx(self: *HTTPServer, method: []const u8, path: []const u8, ctx: ?*anyopaque, handler: RouteHandlerFn) !void {
+    pub fn addRouteWithCtx(self: *BridgeHttpServer, method: []const u8, path: []const u8, ctx: ?*anyopaque, handler: RouteHandlerFn) !void {
         try self.addRouteEntry(method, path, ctx, null, handler);
     }
 
-    pub fn get(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn get(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRoute("GET", path, handler);
     }
 
-    pub fn post(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn post(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRoute("POST", path, handler);
     }
 
-    pub fn put(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn put(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRoute("PUT", path, handler);
     }
 
-    pub fn patch(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn patch(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRoute("PATCH", path, handler);
     }
 
-    pub fn del(self: *HTTPServer, path: []const u8, handler: PlainHandlerFn) !void {
+    pub fn del(self: *BridgeHttpServer, path: []const u8, handler: PlainHandlerFn) !void {
         try self.addRoute("DELETE", path, handler);
     }
 
-    pub fn dispatchFrom(self: *HTTPServer, index: usize, req: *Request, res: *Response) anyerror!void {
+    pub fn dispatchFrom(self: *BridgeHttpServer, index: usize, req: *Request, res: *Response) anyerror!void {
         if (res.sent or index >= self.middlewares.items.len) return;
         const mw = self.middlewares.items[index];
         if (mw.path) |route_path| {
@@ -658,7 +658,7 @@ pub const HTTPServer = struct {
     /// Append the built-in static file server (`file_server`) as the tail of
     /// the middleware list. Idempotent. Called once from `App.init`, during
     /// config setup, after any other middleware (e.g. the bridge mount).
-    pub fn addDefaultMiddleware(self: *HTTPServer) !void {
+    pub fn addDefaultMiddleware(self: *BridgeHttpServer) !void {
         if (self.defaults_added) return;
         try self.middlewares.append(.{
             .name = "file_server",
@@ -668,7 +668,7 @@ pub const HTTPServer = struct {
         self.defaults_added = true;
     }
 
-    pub fn run(self: *HTTPServer) !void {
+    pub fn run(self: *BridgeHttpServer) !void {
         while (self.running) {
             const listener = if (self.listener) |*l| l else break;
             const sock = listener.accept(self.io) catch |err| {
@@ -689,7 +689,7 @@ pub const HTTPServer = struct {
         }
     }
 
-    fn handleConnectionWorker(self: *HTTPServer, sock: Socket) void {
+    fn handleConnectionWorker(self: *BridgeHttpServer, sock: Socket) void {
         if (!self.running) {
             sock.close(self.io);
             return;
@@ -697,7 +697,7 @@ pub const HTTPServer = struct {
         self.handleConnection(sock) catch {};
     }
 
-    fn acquireRequestArena(self: *HTTPServer) std.heap.ArenaAllocator {
+    fn acquireRequestArena(self: *BridgeHttpServer) std.heap.ArenaAllocator {
         self.arena_lock.lockUncancelable(self.io);
         defer self.arena_lock.unlock(self.io);
         if (self.cached_arena) |arena| {
@@ -707,7 +707,7 @@ pub const HTTPServer = struct {
         return std.heap.ArenaAllocator.init(self.allocator);
     }
 
-    fn releaseRequestArena(self: *HTTPServer, arena: *std.heap.ArenaAllocator) void {
+    fn releaseRequestArena(self: *BridgeHttpServer, arena: *std.heap.ArenaAllocator) void {
         if (arena.queryCapacity() == 0) return;
         _ = arena.reset(.{ .retain_with_limit = arena_retain_limit });
         self.arena_lock.lockUncancelable(self.io);
@@ -719,7 +719,7 @@ pub const HTTPServer = struct {
         if (!stored) arena.deinit();
     }
 
-    fn clearGzipCache(self: *HTTPServer) void {
+    fn clearGzipCache(self: *BridgeHttpServer) void {
         self.gzip_cache_lock.lockUncancelable(self.io);
         defer self.gzip_cache_lock.unlock(self.io);
         var it = self.gzip_cache.iterator();
@@ -731,7 +731,7 @@ pub const HTTPServer = struct {
         self.gzip_cache_bytes = 0;
     }
 
-    fn lookupGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64) ?[]u8 {
+    fn lookupGzipCache(self: *BridgeHttpServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64) ?[]u8 {
         self.gzip_cache_lock.lockUncancelable(self.io);
         defer self.gzip_cache_lock.unlock(self.io);
         const entry = self.gzip_cache.get(abs_path) orelse return null;
@@ -739,7 +739,7 @@ pub const HTTPServer = struct {
         return self.allocator.dupe(u8, entry.gz) catch null;
     }
 
-    fn storeGzipCache(self: *HTTPServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64, gz: []const u8) void {
+    fn storeGzipCache(self: *BridgeHttpServer, abs_path: []const u8, mtime_ns: i96, orig_size: u64, gz: []const u8) void {
         if (gz.len > gzip_cache_max_entry_bytes or gz.len > gzip_cache_max_bytes) return;
         self.gzip_cache_lock.lockUncancelable(self.io);
         defer self.gzip_cache_lock.unlock(self.io);
@@ -775,7 +775,7 @@ pub const HTTPServer = struct {
         self.gzip_cache_bytes += val.len;
     }
 
-    pub fn handleConnection(self: *HTTPServer, sock: Socket) !void {
+    pub fn handleConnection(self: *BridgeHttpServer, sock: Socket) !void {
         var close_socket = true;
         defer {
             if (close_socket) sock.close(self.io);
@@ -907,13 +907,13 @@ pub const HTTPServer = struct {
 
     /// File-server middleware: serves static assets from the configured source.
     fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
-        const self: *HTTPServer = @ptrCast(@alignCast(ctx.?));
+        const self: *BridgeHttpServer = @ptrCast(@alignCast(ctx.?));
         return self.handleStatic(req, res, next);
     }
 
     /// Serve `path` gzipped: from the cache or a finished job, else by leaving a
     /// job for the server. `.plain` means send the file uncompressed.
-    fn serveGzipped(self: *HTTPServer, res: *Response, content_type: []const u8, path: []const u8, mtime_ns: i96, size: u64, injection: ?[]const u8) !enum { served, plain } {
+    fn serveGzipped(self: *BridgeHttpServer, res: *Response, content_type: []const u8, path: []const u8, mtime_ns: i96, size: u64, injection: ?[]const u8) !enum { served, plain } {
         if (self.lookupGzipCache(path, mtime_ns, size)) |cached_gz| {
             defer self.allocator.free(cached_gz);
             try self.sendWithSecurityHeaders(res, content_type, cached_gz, "gzip");
@@ -942,7 +942,7 @@ pub const HTTPServer = struct {
         return .served;
     }
 
-    fn tryServeDiskFile(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, rel_path: []const u8, accept_gzip: bool, is_head: bool, label: []const u8) !bool {
+    fn tryServeDiskFile(self: *BridgeHttpServer, req: *Request, res: *Response, abs_path: []const u8, rel_path: []const u8, accept_gzip: bool, is_head: bool, label: []const u8) !bool {
         var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
         // A deferred response (daemon event loop) takes ownership of the handle.
         defer if (res.deferred != .file) file.close(self.io);
@@ -959,7 +959,7 @@ pub const HTTPServer = struct {
         return true;
     }
 
-    fn handleStatic(self: *HTTPServer, req: *Request, res: *Response, next: *const Next) anyerror!void {
+    fn handleStatic(self: *BridgeHttpServer, req: *Request, res: *Response, next: *const Next) anyerror!void {
         const is_get = std.mem.eql(u8, req.method, "GET");
         const is_head = std.mem.eql(u8, req.method, "HEAD");
         if (!is_get and !is_head) {
@@ -1091,7 +1091,7 @@ pub const HTTPServer = struct {
         try next.run();
     }
 
-    fn tryServeDiskHtml(self: *HTTPServer, req: *Request, res: *Response, abs_path: []const u8, accept_gzip: bool, is_head: bool) !bool {
+    fn tryServeDiskHtml(self: *BridgeHttpServer, req: *Request, res: *Response, abs_path: []const u8, accept_gzip: bool, is_head: bool) !bool {
         var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
         defer file.close(self.io);
         const st = file.stat(self.io) catch return false;
@@ -1129,7 +1129,7 @@ pub const HTTPServer = struct {
         return true;
     }
 
-    fn sendHtml(self: *HTTPServer, res: *Response, raw_url: []const u8, source_desc: []const u8, html: []const u8, accept_gzip: bool, is_head: bool) !void {
+    fn sendHtml(self: *BridgeHttpServer, res: *Response, raw_url: []const u8, source_desc: []const u8, html: []const u8, accept_gzip: bool, is_head: bool) !void {
         const tag = self.html_injection orelse {
             log_mod.logger.debug("[HTTP] 200 OK: {s} -> {s} (text/html, {d} bytes)", .{ raw_url, source_desc, html.len });
             try self.sendBuffer(res, "text/html", html, accept_gzip, is_head);
@@ -1174,13 +1174,13 @@ pub const HTTPServer = struct {
         try body.end();
     }
 
-    pub fn injectShim(self: *HTTPServer, html: []const u8) ![]u8 {
+    pub fn injectShim(self: *BridgeHttpServer, html: []const u8) ![]u8 {
         const tag = self.html_injection orelse return self.allocator.dupe(u8, html);
         const split = splitForShim(html);
         return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
     }
 
-    fn buildContentHeaders(self: *HTTPServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
+    fn buildContentHeaders(self: *BridgeHttpServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
         var n: usize = 0;
         headers[n] = .{ .name = "Content-Type", .value = content_type };
         n += 1;
@@ -1199,13 +1199,13 @@ pub const HTTPServer = struct {
         return headers[0..n];
     }
 
-    pub fn sendWithSecurityHeaders(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
+    pub fn sendWithSecurityHeaders(self: *BridgeHttpServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
         var headers_buf: [5]std.http.Header = undefined;
         const hdrs = self.buildContentHeaders(&headers_buf, content_type, encoding);
         try res.sendWithHeaderSlice(200, data, hdrs);
     }
 
-    fn sendBuffer(self: *HTTPServer, res: *Response, content_type: []const u8, data: []const u8, accept_gzip: bool, is_head: bool) !void {
+    fn sendBuffer(self: *BridgeHttpServer, res: *Response, content_type: []const u8, data: []const u8, accept_gzip: bool, is_head: bool) !void {
         if (res.sent) return error.ResponseAlreadySent;
         const is_compressible = compress_mod.isCompressibleMime(content_type) and data.len > 256;
 
@@ -1222,7 +1222,7 @@ pub const HTTPServer = struct {
 
     /// Write the head for an open file; the server sends its bytes. Takes the
     /// handle over unless `is_head`.
-    fn sendFile(self: *HTTPServer, res: *Response, content_type: []const u8, file: *std.Io.File, file_size: u64, is_head: bool) !void {
+    fn sendFile(self: *BridgeHttpServer, res: *Response, content_type: []const u8, file: *std.Io.File, file_size: u64, is_head: bool) !void {
         if (res.sent) return error.ResponseAlreadySent;
         res.sent = true;
 
@@ -1244,7 +1244,7 @@ pub const HTTPServer = struct {
     }
 
     /// Run the middleware stack, answering 500 or 404 if it sent nothing.
-    pub fn handle(self: *HTTPServer, req: *Request, res: *Response) void {
+    pub fn handle(self: *BridgeHttpServer, req: *Request, res: *Response) void {
         self.dispatchFrom(0, req, res) catch |err| {
             log_mod.logger.err("[HTTP] middleware error: {any}", .{err});
             if (!res.sent and res.deferred == .none) {
@@ -1257,7 +1257,7 @@ pub const HTTPServer = struct {
     }
 
     /// Standalone mode: finish `res.deferred` on this thread.
-    fn finishDeferred(self: *HTTPServer, req: *Request, res: *Response) !void {
+    fn finishDeferred(self: *BridgeHttpServer, req: *Request, res: *Response) !void {
         const out = req.http.server.out;
         switch (res.deferred) {
             .none => {},
@@ -1313,12 +1313,12 @@ test "decodeUrlPath" {
     try std.testing.expectEqual(plain.ptr, borrowed.ptr);
 }
 
-test "http_server: isPathAllowed access control" {
+test "bridge_http_server: isPathAllowed access control" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     const allowed = [_][]const u8{"/tmp/custom_allowed"};
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, "demos/install_demo", &allowed);
+    var fs = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "demos/install_demo/hello" }, "demos/install_demo", &allowed);
     defer fs.deinit();
 
     const cwd = try std.process.currentPathAlloc(io, alloc);
@@ -1341,11 +1341,11 @@ test "http_server: isPathAllowed access control" {
     try std.testing.expect(!fs.isPathAllowed("/tmp/secret.txt"));
 }
 
-test "http_server: injectShim inserts the configured markup after <head>" {
+test "bridge_http_server: injectShim inserts the configured markup after <head>" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
+    var fs = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:8080", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
     const sample_html = "<!DOCTYPE html><html><head><title>Test</title></head><body><h1>Hello</h1></body></html>";
@@ -1361,16 +1361,16 @@ test "http_server: injectShim inserts the configured markup after <head>" {
     try std.testing.expect(std.mem.indexOf(u8, injected, "<head><script src=\"/x.js\"></script><title>") != null);
 }
 
-test "http_server: stop wakes accept from a thread sandboxed against TCP connect" {
+test "bridge_http_server: stop wakes accept from a thread sandboxed against TCP connect" {
     // Regression: standalone App.deinit runs on the Landlocked main thread, so
     // the loopback wake-up connect was denied and the process never exited.
     if (platform.sandbox.abiVersion() < 4) return error.SkipZigTest;
     const io = std.testing.io;
-    const server = try HTTPServer.init(std.testing.allocator, io, 0, "http://localhost", .{ .disk = "." }, null, null);
+    const server = try BridgeHttpServer.init(std.testing.allocator, io, 0, "http://localhost", .{ .disk = "." }, null, null);
     defer server.deinit();
 
     const Ctx = struct {
-        server: *HTTPServer,
+        server: *BridgeHttpServer,
         returned: std.atomic.Value(bool) = .init(false),
         fn serve(ctx: *@This()) void {
             ctx.server.run() catch {};
@@ -1399,11 +1399,11 @@ test "http_server: stop wakes accept from a thread sandboxed against TCP connect
     try std.testing.expect(woke);
 }
 
-test "http_server: default middleware is the file server only" {
+test "bridge_http_server: default middleware is the file server only" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
+    var fs = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), fs.middlewares.items.len);
@@ -1413,11 +1413,11 @@ test "http_server: default middleware is the file server only" {
     try std.testing.expectEqualStrings("file_server", fs.middlewares.items[0].name);
 }
 
-test "http_server: cached request arena reuses and caps retained memory" {
+test "bridge_http_server: cached request arena reuses and caps retained memory" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var fs = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
+    var fs = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = "." }, null, null);
     defer fs.deinit();
 
     // Unused arenas are not cached.

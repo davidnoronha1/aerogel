@@ -10,9 +10,9 @@ const config_mod = @import("config.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
 const sandbox_mod = @import("security/sandbox.zig");
-const server_mod = @import("server/http_server.zig");
+const server_mod = @import("server/bridge_http_server.zig");
 const bridge_mount = @import("bridge/http_mount.zig");
-const HTTPServer = server_mod.HTTPServer;
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 
 const NativeCapability = native_mod.NativeCapability;
 const BridgeServer = bridge_mod.BridgeServer;
@@ -49,7 +49,7 @@ pub const Services = struct {
     /// Null unless the config opts in.
     builtin_fs: ?*BuiltinFs,
     /// Routes the bridge first, then the app's files.
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
 };
 
 pub const ServicesOptions = struct {
@@ -95,7 +95,7 @@ pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: Service
     }
     bridge.installHostApi();
 
-    const init_server = if (options.listen) &HTTPServer.init else &HTTPServer.initUnbound;
+    const init_server = if (options.listen) &BridgeHttpServer.init else &BridgeHttpServer.initUnbound;
     const server = try init_server(
         allocator,
         io,

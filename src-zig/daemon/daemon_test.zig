@@ -5,8 +5,8 @@ const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const bridge_mount = @import("../bridge/http_mount.zig");
-const server_mod = @import("../server/http_server.zig");
-const HTTPServer = server_mod.HTTPServer;
+const server_mod = @import("../server/bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const launch_args = @import("launch_args.zig");
 const files_mod = @import("../files/grants.zig");
 const FileGrants = files_mod.FileGrants;
@@ -71,7 +71,7 @@ fn makeTestDaemonApp(
     br.secret = platform.random.hex16();
     app.bridge = br;
 
-    const sub = try HTTPServer.initUnbound(alloc, io, port, origin, .{ .disk = dir }, dir, null);
+    const sub = try BridgeHttpServer.initUnbound(alloc, io, port, origin, .{ .disk = dir }, dir, null);
     errdefer sub.deinit();
     try bridge_mount.mountWithOptions(alloc, sub, br, .{ .exact_origin = true });
     try sub.addDefaultMiddleware();
@@ -98,7 +98,7 @@ fn testRouterHandler(
 }
 
 const TestRouterRun = struct {
-    fn run(s: *HTTPServer) void {
+    fn run(s: *BridgeHttpServer) void {
         s.run() catch {};
     }
 };
@@ -118,7 +118,7 @@ fn testHttpRequest(
 const RouterHarness = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    router: *HTTPServer,
+    router: *BridgeHttpServer,
     port: u16,
     ctx: *TestRouterCtx,
     future: std.Io.Future(void),
@@ -127,7 +127,7 @@ const RouterHarness = struct {
         const self = try alloc.create(RouterHarness);
         errdefer alloc.destroy(self);
 
-        const router = try HTTPServer.init(alloc, io, 0, "http://127.0.0.1:0", .{ .disk = "." }, null, null);
+        const router = try BridgeHttpServer.init(alloc, io, 0, "http://127.0.0.1:0", .{ .disk = "." }, null, null);
         errdefer router.deinit();
         const port = router.port;
 

@@ -10,7 +10,7 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 
 - `src-zig/` — the native Zig host (`main.zig`, `lib.zig` public package API, `app.zig` app
   lifecycle, `bridge/bridge.zig`, `browser/js_api.zig`,
-  `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/http_server.zig`,
+  `browser/launch.zig`, `protocol/cdp.zig`, `protocol/bidi.zig`, `server/bridge_http_server.zig`,
   `net/websocket.zig`, `net/raw_http.zig`, `net/socket.zig`, `native.zig`, `config.zig`,
   `package.zig`, `tool.zig` (`aerogel-tool`), `installer.zig`, `util/`).
 - `runtime/aerogel.h` / `aerogel.js` / `aerogel_export.h` / `aerogel.zig` — the native-side and
@@ -169,7 +169,7 @@ actually matters:
 - **Large inline WS response frames** (e.g. a `get_tree_node` reply with
   thousands of entries) get gzip applied host-side above the same threshold,
   flagged via response `flags` bit 0 (`FlagCompressed`), only when it actually
-  shrinks the payload (`GzipJob` in `src-zig/server/http_server.zig`) — otherwise the original
+  shrinks the payload (`GzipJob` in `src-zig/server/bridge_http_server.zig`) — otherwise the original
   zero-copy path (`SendNativeAsync`) is used untouched. Decompressed
   client-side with the browser's built-in `DecompressionStream`
   (`runtime/aerogel.js`'s `gunzip`), so there's no bundled inflate library.

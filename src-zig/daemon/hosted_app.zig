@@ -7,8 +7,8 @@ const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const server_mod = @import("../server/http_server.zig");
-const HTTPServer = server_mod.HTTPServer;
+const server_mod = @import("../server/bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const app_core = @import("../app_core.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const BuiltinFs = builtin_fs_mod.BuiltinFs;
@@ -51,7 +51,7 @@ pub const DaemonApp = struct {
     /// app's origin because each app's sub_server consults only this registry.
     files: *FileGrants,
     bridge: *BridgeServer,
-    sub_server: *HTTPServer,
+    sub_server: *BridgeHttpServer,
     worker_thread: ?std.Thread = null,
 
     targets: std.ArrayList(TargetEntry) = .empty,

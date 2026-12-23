@@ -534,7 +534,7 @@ test {
     _ = @import("app.zig");
     _ = @import("web_app.zig");
     _ = @import("lib.zig");
-    _ = @import("server/http_server.zig");
+    _ = @import("server/bridge_http_server.zig");
     _ = @import("installer.zig");
     _ = @import("security/sandbox.zig");
     _ = @import("files/builtin_fs.zig");

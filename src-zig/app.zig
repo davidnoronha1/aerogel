@@ -7,8 +7,8 @@ const app_core = @import("app_core.zig");
 const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const server_mod = @import("server/http_server.zig");
-const HTTPServer = server_mod.HTTPServer;
+const server_mod = @import("server/bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const launch_mod = @import("browser/launch.zig");
 const wrapper_mod = @import("browser/wrapper.zig");
 const package_mod = @import("packager/package.zig");
@@ -63,7 +63,7 @@ pub const App = struct {
     files: ?*FileGrants = null,
     builtin_fs: ?*builtin_fs_mod.BuiltinFs = null,
     bridge: ?*BridgeServer = null,
-    server: ?*HTTPServer = null,
+    server: ?*BridgeHttpServer = null,
     server_future: ?std.Io.Future(void) = null,
     auto_run_child: ?std.process.Child = null,
     install_target_config: ?*Config = null,
@@ -337,9 +337,9 @@ pub const App = struct {
         if (self.bridge) |br| br.setUninstallHandler(ctx, callback);
     }
 
-    fn runServerThread(server: *HTTPServer) void {
+    fn runServerThread(server: *BridgeHttpServer) void {
         server.run() catch |err| {
-            log_mod.logger.err("HTTPServer error: {any}", .{err});
+            log_mod.logger.err("BridgeHttpServer error: {any}", .{err});
         };
     }
 

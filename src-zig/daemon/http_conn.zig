@@ -14,7 +14,7 @@
 //!              `platform.fs.sendFileSlice` slices, one per POLLOUT.
 //!
 //! The request is handed to the same middleware stack standalone mode uses
-//! (`HTTPServer.dispatchFrom`) once its head (and small body) is buffered:
+//! (`BridgeHttpServer.dispatchFrom`) once its head (and small body) is buffered:
 //! `std.http.Server` parses the buffered head and writes the response into
 //! memory, so handlers are unchanged. Slow work comes back in
 //! `Response.deferred`.
@@ -34,8 +34,8 @@
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
-const server_mod = @import("../server/http_server.zig");
-const HTTPServer = server_mod.HTTPServer;
+const server_mod = @import("../server/bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const files_mod = @import("../files/grants.zig");
 const socket_mod = @import("../net/socket.zig");
 const compress_mod = @import("../util/compress.zig");
@@ -225,7 +225,7 @@ const Conn = struct {
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    server: *HTTPServer,
+    server: *BridgeHttpServer,
     conns: std.ArrayList(*Conn) = .empty,
     poll_start: usize = 0,
     polled: usize = 0,
@@ -246,7 +246,7 @@ pub const Engine = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
-        server: *HTTPServer,
+        server: *BridgeHttpServer,
         notify_ctx: ?*anyopaque,
         notify_fn: ?*const fn (ctx: ?*anyopaque) void,
     ) !Engine {
@@ -889,7 +889,7 @@ pub const TestLoop = struct {
         self.wake.signal();
     }
 
-    pub fn start(allocator: std.mem.Allocator, io: std.Io, server: *HTTPServer) !*TestLoop {
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, server: *BridgeHttpServer) !*TestLoop {
         const self = try allocator.create(TestLoop);
         errdefer allocator.destroy(self);
         self.* = .{ .engine = undefined, .wake = try platform.event.WakeSignal.init() };
@@ -948,7 +948,7 @@ fn nowMsTest(io: std.Io) i64 {
 const StaticFixture = struct {
     tmp: testing.TmpDir,
     root: [:0]u8,
-    srv: *HTTPServer,
+    srv: *BridgeHttpServer,
     loop: *TestLoop,
     port: u16,
 
@@ -957,7 +957,7 @@ const StaticFixture = struct {
         errdefer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
         errdefer alloc.free(root);
-        const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+        const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
         errdefer srv.deinit();
         try srv.addDefaultMiddleware();
         const loop = try TestLoop.start(alloc, io, srv);
@@ -1162,7 +1162,7 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     const doc_tok = try fg.grant(doc_path, .{ .read = true, .write = true });
     const huge_tok = try fg.grant(huge_path, .{ .read = true, .write = false });
 
-    const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);
@@ -1448,7 +1448,7 @@ test "http_conn: a client vanishing mid-upload leaves the file alone and no temp
     const fg = try files_mod.FileGrants.init(alloc, io);
     defer fg.deinit();
     const token = try fg.grant(doc_path, .{ .read = true, .write = true });
-    const srv = try HTTPServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
+    const srv = try BridgeHttpServer.init(alloc, io, 0, "http://localhost:0", .{ .disk = root }, null, null);
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);

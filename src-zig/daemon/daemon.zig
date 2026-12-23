@@ -15,8 +15,8 @@ const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const bridge_wire = @import("../bridge/wire.zig");
-const server_mod = @import("../server/http_server.zig");
-const HTTPServer = server_mod.HTTPServer;
+const server_mod = @import("../server/bridge_http_server.zig");
+const BridgeHttpServer = server_mod.BridgeHttpServer;
 const wrapper_mod = @import("../browser/wrapper.zig");
 const log_mod = @import("../util/log.zig");
 const socket_mod = @import("../net/socket.zig");
@@ -58,7 +58,7 @@ pub const Options = struct {
 };
 
 /// Host-header routing shared by the daemon router middleware and its tests:
-/// `<slug>.localhost:<port>` selects the app's own unbound HTTPServer, so
+/// `<slug>.localhost:<port>` selects the app's own unbound BridgeHttpServer, so
 /// `/_aerogel/file/<token>` is resolved only against that app's registry.
 pub fn dispatchByHost(
     port: u16,
@@ -93,7 +93,7 @@ pub const Daemon = struct {
     browser_wrapper_argv: ?[][]const u8 = null,
     browser_args_argv: ?[][]const u8 = null,
 
-    http_server: *HTTPServer,
+    http_server: *BridgeHttpServer,
     http_port: u16,
     http_listen_fd: platform.Handle = platform.invalid_handle,
     control_fd: platform.Handle = platform.invalid_handle,
@@ -187,7 +187,7 @@ pub const Daemon = struct {
         // A stable port keeps each app's origin, and so its stored data,
         // across daemon restarts. Derived from the profile the data is in.
         const preferred_port = if (options.port != 0) options.port else socket_mod.stablePort(profile_dir);
-        const http_server = try HTTPServer.init(
+        const http_server = try BridgeHttpServer.init(
             allocator,
             io,
             preferred_port,

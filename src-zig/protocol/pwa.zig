@@ -21,7 +21,7 @@ const platform = @import("../platform/platform.zig");
 // `--enable-devtools-pwa-handler` + pipe or browser CDP session.
 //
 // Aerogel's file server already rewrites `manifest.json` start_url/scope
-// (`server/http_server.zig`) so the manifest is host-controlled;
+// (`server/bridge_http_server.zig`) so the manifest is host-controlled;
 // this module provides the CDP side to install that manifest as a PWA
 // instead of the current shortcut-wrap hack (`installer.zig:7`).
 

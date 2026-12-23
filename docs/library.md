@@ -157,7 +157,7 @@ Useful `options` fields:
 
 ## 3. HTTP Server & Middleware
 
-`HTTPServer` keeps an ordered middleware list. `run()` (or `App.start()`)
+`BridgeHttpServer` keeps an ordered middleware list. `run()` (or `App.start()`)
 appends the built-in defaults at the end if they are not present:
 
 1. `ws_handler` — bridge WebSocket upgrade, blob endpoint, and JS shim routes
@@ -211,7 +211,7 @@ response is not sent after the chain completes, the server sends `404`.
 `query`, `headers`, `body` (buffered up to 8 MB, supports `Content-Length` and
 chunked transfer encoding), and `header(name)`.
 
-`HTTPServer` uses `std.http.Server` for request parsing, body decoding, response
+`BridgeHttpServer` uses `std.http.Server` for request parsing, body decoding, response
 framing (including `HEAD` and keep-alive handling), and WebSocket upgrades.
 `Request.http` and `Response.http` expose the underlying
 `*std.http.Server.Request` for advanced use.

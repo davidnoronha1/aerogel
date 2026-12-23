@@ -55,7 +55,7 @@ flowchart TD
         end
 
         subgraph HTTPServerThread ["HTTP Server Thread"]
-            HTTPServer["Streaming HTTP Server"]
+            BridgeHttpServer["Streaming HTTP Server"]
             ShimInjector["HTML Token & Shim Injector"]
             BlobServer["Raw Binary Blob Endpoint"]
         end
@@ -84,8 +84,8 @@ flowchart TD
     CLI --> CDP
     CDP -.->|"Launches Process"| BrowserProcess
 
-    UI -->|"HTTP GET /"| HTTPServer
-    HTTPServer --> ShimInjector
+    UI -->|"HTTP GET /"| BridgeHttpServer
+    BridgeHttpServer --> ShimInjector
     ShimInjector -->|"Injects HTML Token"| DOMHead
     DOMHead -->|"Extracts & Deletes Tag"| JSBridge
 
@@ -225,7 +225,7 @@ Comprehensive guides and specifications:
 - **[Shared Daemon Mode](docs/daemon.md)**: Run many microapp windows inside one warm host + shared Chromium instance with per-app origins, lazy native loading, Landlock worker threads, and `aerogel.client.launch`.
 - **[Front-End-Only Web Apps (`aerogel app`)](docs/web_app.md)**: Serve a plain web folder in a window or install it and open a file in it, with no bridge, shim or secret.
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
-- **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware/routes to `HTTPServer`, and package/install custom host executables.
+- **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware/routes to `BridgeHttpServer`, and package/install custom host executables.
 - **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, the `AEROGEL_MESSAGE` macros, wire types, and export dispatchers.
 - **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
 

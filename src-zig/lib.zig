@@ -29,7 +29,7 @@
 //! Middleware runs in registration order. `App.init` registers everything
 //! during config setup: the bridge (`bridge/http_mount.zig`, only when a bridge
 //! exists) first, then the static `file_server` via
-//! `HTTPServer.addDefaultMiddleware()`. Middleware added after `App.init` runs
+//! `BridgeHttpServer.addDefaultMiddleware()`. Middleware added after `App.init` runs
 //! after them, so it only sees requests they pass through. `App` creates the
 //! server inside `init`, so there is currently no way to insert middleware
 //! ahead of the built-ins through the `App` API.
@@ -37,7 +37,7 @@
 const app_mod = @import("app.zig");
 const config_mod = @import("config.zig");
 const bridge_mod = @import("bridge/bridge.zig");
-const server_mod = @import("server/http_server.zig");
+const server_mod = @import("server/bridge_http_server.zig");
 const package_mod = @import("packager/package.zig");
 const installer_mod = @import("installer.zig");
 const sandbox_mod = @import("security/sandbox.zig");
@@ -61,7 +61,7 @@ pub const SandboxConfig = sandbox_mod.SandboxConfig;
 pub const SandboxDisk = sandbox_mod.SandboxDisk;
 
 /// Express-style HTTP server and middleware types.
-pub const HTTPServer = server_mod.HTTPServer;
+pub const BridgeHttpServer = server_mod.BridgeHttpServer;
 pub const Request = server_mod.Request;
 pub const Response = server_mod.Response;
 pub const Middleware = server_mod.Middleware;

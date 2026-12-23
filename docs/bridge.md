@@ -25,7 +25,7 @@ flowchart TD
         end
 
         subgraph HTTPServerThread ["HTTP Server Thread"]
-            HTTPServer["Streaming HTTP Server"]
+            BridgeHttpServer["Streaming HTTP Server"]
             ShimInjector["HTML Token & Shim Injector"]
             BlobServer["Raw Binary Blob Endpoint"]
         end
@@ -54,8 +54,8 @@ flowchart TD
     CLI --> CDP
     CDP -.->|"Launches Process"| BrowserProcess
 
-    UI -->|"HTTP GET /"| HTTPServer
-    HTTPServer --> ShimInjector
+    UI -->|"HTTP GET /"| BridgeHttpServer
+    BridgeHttpServer --> ShimInjector
     ShimInjector -->|"Injects HTML Token"| DOMHead
     DOMHead -->|"Extracts & Deletes Tag"| JSBridge
 
