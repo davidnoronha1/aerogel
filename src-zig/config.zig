@@ -111,15 +111,77 @@ pub const Config = struct {
         return fromSlice(allocator, io, data, path, variant);
     }
 
+    /// Strip `//` line comments and `/* ... */` block comments from JSONC text
+    /// while leaving string literals (including escapes like `\"` and `\\`) intact.
+    /// Newlines are preserved so parse error line numbers still match the source.
+    fn stripJsonComments(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        var out = try std.ArrayList(u8).initCapacity(allocator, text.len);
+        errdefer out.deinit(allocator);
+
+        var i: usize = 0;
+        var in_string = false;
+        while (i < text.len) {
+            const c = text[i];
+            if (in_string) {
+                try out.append(allocator, c);
+                if (c == '\\' and i + 1 < text.len) {
+                    i += 1;
+                    try out.append(allocator, text[i]);
+                } else if (c == '"') {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if (c == '"') {
+                in_string = true;
+                try out.append(allocator, c);
+                i += 1;
+                continue;
+            }
+            if (c == '/' and i + 1 < text.len) {
+                if (text[i + 1] == '/') {
+                    i += 2;
+                    while (i < text.len and text[i] != '\n' and text[i] != '\r') : (i += 1) {}
+                    continue;
+                }
+                if (text[i + 1] == '*') {
+                    i += 2;
+                    try out.append(allocator, ' ');
+                    while (i < text.len) {
+                        if (text[i] == '*' and i + 1 < text.len and text[i + 1] == '/') {
+                            i += 2;
+                            break;
+                        }
+                        if (text[i] == '\n') try out.append(allocator, '\n');
+                        i += 1;
+                    } else {
+                        return error.UnterminatedComment;
+                    }
+                    continue;
+                }
+            }
+            try out.append(allocator, c);
+            i += 1;
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn parseDisk(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(Disk) {
+        const stripped = try stripJsonComments(allocator, text);
+        defer allocator.free(stripped);
+        return std.json.parseFromSlice(Disk, allocator, stripped, .{
+            .allocate = .alloc_always,
+            .ignore_unknown_fields = true,
+        });
+    }
+
     /// Parse a config and apply layers in order: root object first, then the
     /// requested variant on top (see `applyDisk`). Later layers win per field.
     /// A variant comes from the inline `variants` map if present, otherwise from
     /// a sidecar file named `<stem>.<variant><ext>` next to `file_path`.
     pub fn fromSlice(allocator: std.mem.Allocator, io_opt: ?std.Io, text: []const u8, file_path: ?[]const u8, variant: ?[]const u8) !Config {
-        const parsed = try std.json.parseFromSlice(Disk, allocator, text, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        const parsed = try parseDisk(allocator, text);
         errdefer parsed.deinit();
 
         var c = Config{
@@ -145,10 +207,7 @@ pub const Config = struct {
                     if (std.fmt.bufPrint(&var_path_buf, "{s}.{s}{s}", .{ stem, var_name, ext })) |var_path| {
                         if (std.Io.Dir.cwd().readFileAlloc(io_opt.?, var_path, allocator, .limited(10 * 1024 * 1024))) |var_data| {
                             defer allocator.free(var_data);
-                            const var_parsed = std.json.parseFromSlice(Disk, allocator, var_data, .{
-                                .allocate = .alloc_always,
-                                .ignore_unknown_fields = true,
-                            }) catch null;
+                            const var_parsed = parseDisk(allocator, var_data) catch null;
                             if (var_parsed) |vp| {
                                 defer vp.deinit();
                                 applyDisk(&c, vp.value);
@@ -635,4 +694,48 @@ test "config: port 0 is accepted and means an OS-assigned port" {
     defer cfg.deinit();
     try std.testing.expectEqual(@as(u16, 0), cfg.port);
     try cfg.validate();
+}
+
+test "config: allows line and block comments without disturbing strings" {
+    const alloc = std.testing.allocator;
+    const jsonc =
+        \\// Leading file comment
+        \\{
+        \\  /* Block comment explaining appId */
+        \\  "appId": "commented-app", // inline comment
+        \\  "port": /* inline block */ 6789,
+        \\  "permissions": {
+        \\    /*
+        \\     * Multi-line comment: URLs and comment tokens inside strings
+        \\     * must stay untouched.
+        \\     */
+        \\    "csp": "default-src 'self' http://localhost:* /* not a comment */ \" // still string \\"
+        \\  }
+        \\}
+        \\// Trailing comment without newline
+    ;
+    var cfg = try Config.fromSlice(alloc, null, jsonc, null, null);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("commented-app", cfg.appId.?);
+    try std.testing.expectEqual(@as(u16, 6789), cfg.port);
+    try std.testing.expectEqualStrings(
+        "default-src 'self' http://localhost:* /* not a comment */ \" // still string \\",
+        cfg.permissions.csp.?,
+    );
+}
+
+test "config: unterminated block comment is rejected" {
+    const alloc = std.testing.allocator;
+    const bad =
+        \\{"appId": "oops" /* unclosed
+    ;
+    try std.testing.expectError(error.UnterminatedComment, Config.fromSlice(alloc, null, bad, null, null));
+}
+
+test "config: stripJsonComments preserves newlines and prevents token pasting" {
+    const alloc = std.testing.allocator;
+    const input = "1/*a\nb*/2// end\r\n3";
+    const out = try Config.stripJsonComments(alloc, input);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("1 \n2\r\n3", out);
 }
