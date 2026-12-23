@@ -28,42 +28,6 @@
     </style>
 </head>
 <body>
-    <h2>🌬️ Aerogel Bridge Demo (Pure Zig)</h2>
-    <div class="btn-row">
-        <button id="helloBtn">Hello Test</button>
-        <button id="packingBtn">Packing Test</button>
-        <button id="unpackingBtn">Unpacking Test</button>
-        <button id="bridgeTest">Test Bridge (send)</button>
-        <button id="clearOutput">Clear</button>
-    </div>
-    <div id="output"></div>
-
-    <script>
-        const output = document.getElementById("output");
-
-        window.agLog = function (kind, ...parts) {
-            const line = document.createElement("div");
-            const ts = new Date().toLocaleTimeString();
-            const msg = parts.join(" ");
-            line.innerHTML = `<span class="ts">[${ts}]</span> <span class="${kind}">${msg}</span>`;
-            output.appendChild(line);
-            output.scrollTop = output.scrollHeight;
-        };
-
-        document.getElementById("clearOutput").addEventListener("click", () => {
-            output.innerHTML = "";
-        });
-
-        document.getElementById("bridgeTest").addEventListener("click", async () => {
-            window.agLog("call", 'send("hello", ...)');
-            try {
-                await window["🦆"].send("hello", new TextEncoder().encode("hello from the page"));
-                window.agLog("ok", "sent ok");
-            } catch (e) {
-                window.agLog("err", "error: " + e.message);
-            }
-        });
-    </script>
     <script src="js_dist/app.js"></script>
 </body>
 </html>
