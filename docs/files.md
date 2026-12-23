@@ -19,10 +19,9 @@ Aerogel provides a generic, capability-based HTTP endpoint for streaming large l
      _ = app.files.?.revoke(&info.token);
      // later: _ = app.files.?.revokeScope(scope);
      ```
-  2. **Native module (optional host API callbacks, ABI backwards-compatible)**:
+  2. **Native module (optional host API callbacks)**:
      - C (`runtime/aerogel.h`): `ag_file_grant(path, AG_FILE_READ | AG_FILE_WRITE, out_token, 32)` / `ag_file_revoke(token)`
      - Pure Zig (`runtime/aerogel.zig`): `aerogel.ag_file_grant(path_z, aerogel.AG_FILE_READ | aerogel.AG_FILE_WRITE, &token)` / `aerogel.ag_file_revoke(token_z)`
-     - Older native libraries that only know the first 3 fields of `aerogel_host_api` continue to load unchanged.
 - **Lifecycle**: revoke explicitly when replacing a document; `revokeScope(scope)` drops every grant tagged with that scope; all remaining grants are revoked automatically in standalone `App.deinit()` and in daemon `DaemonApp.deinit()` (after the bridge/sub-server stop).
 - **JS helper**: `window.aerogel.fileUrl(token)` (also `AEROGEL.fileUrl(base, token)` in `runtime/aerogel.js`) returns the absolute URL `<origin>/_aerogel/file/<token>`.
 

@@ -137,12 +137,12 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
         memcpy(a.buf + _root, value, sizeof(out_t));                           \
         if (a.failed) { free(a.buf); return; }                                 \
         if (__ag_host && __ag_host->async_result)                              \
-            __ag_host->async_result(token, a.buf, a.len);                      \
+            __ag_host->async_result(__ag_host->ctx, token, a.buf, a.len);      \
         else free(a.buf);                                                      \
     }                                                                          \
     void fn##_async_glue(uint8_t *in, uint32_t inLen, uint32_t token) {        \
         const in_t *input = (const in_t *)ag_validate_root(&in_t##__desc, in, inLen); \
-        if (!input) { if (__ag_host && __ag_host->async_result) __ag_host->async_result(token, NULL, 0); return; } \
+        if (!input) { if (__ag_host && __ag_host->async_result) __ag_host->async_result(__ag_host->ctx, token, NULL, 0); return; } \
         fn(input, token);                                                      \
     }
 
@@ -154,7 +154,7 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
         memcpy(a.buf + _root, value, sizeof(out_t));                           \
         if (a.failed) { free(a.buf); return; }                                 \
         if (__ag_host && __ag_host->async_result)                              \
-            __ag_host->async_result(token, a.buf, a.len);                      \
+            __ag_host->async_result(__ag_host->ctx, token, a.buf, a.len);      \
         else free(a.buf);                                                      \
     }                                                                          \
     void fn##_async_glue(uint8_t *in, uint32_t inLen, uint32_t token) {        \

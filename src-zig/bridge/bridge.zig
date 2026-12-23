@@ -51,8 +51,6 @@ pub const BridgeServer = struct {
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
     secret: [32]u8,
     permissions: PermissionsConfig = .{},
-    /// Per-instance callback slot (isolates native callbacks across daemon apps).
-    callback_slot: ?usize = null,
 
     queue: queue_mod.CallQueue,
     outbox: outbox_mod.Outbox,
@@ -85,7 +83,6 @@ pub const BridgeServer = struct {
             .pending_async = std.AutoHashMap(u32, Peer).init(allocator),
         };
 
-        host_api.global_bridge = self;
         return self;
     }
 
@@ -540,7 +537,7 @@ test "bridge: the manifest says whether page messages have a listener" {
     try std.testing.expect(std.mem.indexOf(u8, hooked, "\"native\":false,\"installer\":true") != null);
 }
 
-test "bridge: callback slots isolate messages across multiple bridges" {
+test "bridge: host api ctx isolates messages across multiple bridges" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -549,14 +546,8 @@ test "bridge: callback slots isolate messages across multiple bridges" {
     const br_b = try BridgeServer.init(alloc, io, null, null);
     defer br_b.deinit();
 
-    const slot_a = host_api.allocateBridgeSlot(br_a).?;
-    br_a.callback_slot = slot_a;
-    const slot_b = host_api.allocateBridgeSlot(br_b).?;
-    br_b.callback_slot = slot_b;
-    try std.testing.expect(slot_a != slot_b);
-
-    host_api.slot_send_message_cbs[slot_a]("topic_a", "hello_a", 7);
-    host_api.slot_send_message_cbs[slot_b]("topic_b", "hello_b", 7);
+    host_api.sendMessageCb(br_a, "topic_a", "hello_a", 7);
+    host_api.sendMessageCb(br_b, "topic_b", "hello_b", 7);
 
     br_a.outbox.messages_lock.lockUncancelable(br_a.io);
     const a_len = br_a.outbox.messages.items.len;

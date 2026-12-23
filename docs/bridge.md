@@ -165,7 +165,7 @@ Native libraries can push asynchronous events or log streams to the frontend usi
 
 ```c
 // Native C
-__ag_host->send_message("pipeline_log", log_data, log_len);
+__ag_host->send_message(__ag_host->ctx, "pipeline_log", log_data, log_len);
 ```
 
 On the frontend, components subscribe to topic streams:

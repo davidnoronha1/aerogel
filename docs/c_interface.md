@@ -127,7 +127,7 @@ AEROGEL_EXPORT_ASYNC(scan_filesystem, scan_request, scan_response)
 // Push real-time messages to the frontend over named topics
 void stream_progress(const char *topic, const void *data, uint32_t len) {
     if (__ag_host && __ag_host->send_message) {
-        __ag_host->send_message(topic, data, len);
+        __ag_host->send_message(__ag_host->ctx, topic, data, len);
     }
 }
 ```
