@@ -1,5 +1,5 @@
-//! RFC 6455 framing without I/O, shared by the blocking WebSocket
-//! (`websocket.zig`) and the non-blocking bridge connection (`bridge/ws_conn.zig`).
+//! RFC 6455 framing without I/O, used by the non-blocking bridge connection
+//! (`bridge/ws_conn.zig`).
 //! `std.http.Server.WebSocket` supplies the header types; its reader is not
 //! enough here (server side only, no fragments, messages limited to its buffer).
 

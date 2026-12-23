@@ -522,7 +522,6 @@ test {
     _ = @import("util/path.zig");
     _ = @import("packager/package.zig");
     _ = @import("net/socket.zig");
-    _ = @import("net/websocket.zig");
     _ = @import("net/ws_frame.zig");
     _ = @import("protocol/cdp.zig");
     _ = @import("protocol/pwa.zig");
