@@ -176,7 +176,7 @@ pub const PackageReader = struct {
         for (self.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "native/") and !std.mem.endsWith(u8, e.name, "/") and e.content.len > 0) {
                 // Where the OS supports it (Linux memfd), load from memory to avoid touching disk.
-                if (try platform.dynlib.MemoryImage.create(self.allocator, "aerogel_native", e.content)) |img| {
+                if (try platform.dynlib.MemoryImage.create(self.allocator, io, "aerogel_native", e.content)) |img| {
                     self._mem_image = img;
                     self._temp_native_path = img.path;
                     return img.path;

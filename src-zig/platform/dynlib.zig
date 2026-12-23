@@ -35,8 +35,9 @@ const DlLibrary = struct {
 const mem_impl = switch (builtin.os.tag) {
     .linux => @import("linux/dynlib.zig"),
     else => struct {
-        pub fn create(allocator: std.mem.Allocator, name: [:0]const u8, bytes: []const u8) !?MemoryImage {
+        pub fn create(allocator: std.mem.Allocator, io: std.Io, name: [:0]const u8, bytes: []const u8) !?MemoryImage {
             _ = allocator;
+            _ = io;
             _ = name;
             _ = bytes;
             return null;
@@ -55,13 +56,14 @@ pub const Library = impl.Library;
 pub const MemoryImage = struct {
     /// Path `Library.open` accepts (owned).
     path: []u8,
+    io: std.Io,
     /// OS resource keeping the image alive.
-    fd: i32 = -1,
+    file: ?std.Io.File = null,
 
     /// Returns null if the OS cannot load libraries from memory; the caller
     /// then writes a temp file instead.
-    pub fn create(allocator: std.mem.Allocator, name: [:0]const u8, bytes: []const u8) !?MemoryImage {
-        return mem_impl.create(allocator, name, bytes);
+    pub fn create(allocator: std.mem.Allocator, io: std.Io, name: [:0]const u8, bytes: []const u8) !?MemoryImage {
+        return mem_impl.create(allocator, io, name, bytes);
     }
 
     pub fn deinit(self: *MemoryImage, allocator: std.mem.Allocator) void {
@@ -71,7 +73,7 @@ pub const MemoryImage = struct {
 
 test "dynlib: memory image round-trip" {
     const alloc = std.testing.allocator;
-    var img = (try MemoryImage.create(alloc, "aerogel_test", "hello")) orelse return error.SkipZigTest;
+    var img = (try MemoryImage.create(alloc, std.testing.io, "aerogel_test", "hello")) orelse return error.SkipZigTest;
     defer img.deinit(alloc);
     const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, img.path, alloc, .limited(64));
     defer alloc.free(data);
