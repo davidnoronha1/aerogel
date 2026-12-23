@@ -1,7 +1,6 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const CdpSession = cdp.CdpSession;
-const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const platform = @import("../platform/platform.zig");
 
@@ -45,43 +44,10 @@ pub const LaunchParams = struct {
     url: ?[]const u8 = null,
 };
 
-pub const LaunchResult = struct {
-    targetId: []const u8 = "",
-};
-
-pub const LaunchFilesResult = struct {
-    targetIds: []const []const u8 = &[_][]const u8{},
-};
-
 pub const ChangeAppUserSettingsParams = struct {
     manifestId: []const u8,
     displayMode: ?DisplayMode = null,
     linkCapturing: ?bool = null,
-};
-
-pub const OpenCurrentPageParams = struct {
-    manifestId: []const u8,
-};
-
-pub const LaunchFilesParams = struct {
-    manifestId: []const u8,
-    files: []const []const u8,
-};
-
-pub const FileHandlerAccept = struct {
-    mediaType: []const u8 = "",
-    fileExtensions: []const []const u8 = &[_][]const u8{},
-};
-
-pub const FileHandler = struct {
-    action: []const u8 = "",
-    accepts: []FileHandlerAccept = &[_]FileHandlerAccept{},
-    displayName: []const u8 = "",
-};
-
-pub const GetOsAppStateResult = struct {
-    badgeCount: i32 = 0,
-    fileHandlers: []FileHandler = &[_]FileHandler{},
 };
 
 // ============================================================
@@ -141,14 +107,6 @@ pub fn uninstall(session: *CdpSession, manifest_id: []const u8) !void {
     defer resp.deinit();
 }
 
-pub fn launch(session: *CdpSession, allocator: std.mem.Allocator, manifest_id: []const u8, url: ?[]const u8) ![]u8 {
-    const params = LaunchParams{ .manifestId = manifest_id, .url = url };
-    const resp = try session.send(LaunchParams, LaunchResult, "PWA.launch", null, params);
-    defer resp.deinit();
-    const target = if (resp.value.result) |r| r.targetId else "";
-    return try allocator.dupe(u8, target);
-}
-
 pub fn changeAppUserSettings(
     session: *CdpSession,
     manifest_id: []const u8,
@@ -161,17 +119,6 @@ pub fn changeAppUserSettings(
         .linkCapturing = link_capturing,
     };
     const resp = try session.send(ChangeAppUserSettingsParams, cdp.EmptyResult, "PWA.changeAppUserSettings", null, params);
-    defer resp.deinit();
-}
-
-pub fn getOsAppState(session: *CdpSession, manifest_id: []const u8) !std.json.Parsed(cdp.CdpResponse(GetOsAppStateResult)) {
-    const params = UninstallParams{ .manifestId = manifest_id };
-    return try session.send(UninstallParams, GetOsAppStateResult, "PWA.getOsAppState", null, params);
-}
-
-pub fn openCurrentPageInApp(session: *CdpSession, manifest_id: []const u8) !void {
-    const params = OpenCurrentPageParams{ .manifestId = manifest_id };
-    const resp = try session.send(OpenCurrentPageParams, cdp.EmptyResult, "PWA.openCurrentPageInApp", null, params);
     defer resp.deinit();
 }
 
@@ -442,26 +389,6 @@ test "pwa: LaunchParams serialization" {
     defer alloc.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "PWA.launch") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "settings") != null);
-}
-
-test "pwa: LaunchResult parsing" {
-    const alloc = std.testing.allocator;
-    const raw =
-        \\{"id":4,"result":{"targetId":"ABC123"}}
-    ;
-    const parsed = try std.json.parseFromSlice(cdp.CdpResponse(LaunchResult), alloc, raw, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("ABC123", parsed.value.result.?.targetId);
-}
-
-test "pwa: GetOsAppStateResult parsing" {
-    const alloc = std.testing.allocator;
-    const raw =
-        \\{"id":5,"result":{"badgeCount":3,"fileHandlers":[]}}
-    ;
-    const parsed = try std.json.parseFromSlice(cdp.CdpResponse(GetOsAppStateResult), alloc, raw, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(i32, 3), parsed.value.result.?.badgeCount);
 }
 
 test "pwa: UninstallParams json" {

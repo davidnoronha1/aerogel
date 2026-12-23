@@ -176,10 +176,6 @@ pub const WindowResponse = struct {
     targetId: []const u8,
 };
 
-pub const WindowClosedEvent = struct {
-    event: []const u8 = "closed",
-};
-
 pub const OkResponse = struct {
     v: u32 = PROTOCOL_VERSION,
     ok: bool = true,
@@ -558,15 +554,5 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         try std.testing.expectEqual(@as(?[]const u8, null), parsed.value.windowIdentity);
         try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);
         try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserArgs);
-    }
-
-    // WindowClosedEvent encodes the expected JSON line
-    {
-        const line = try encodeLine(alloc, WindowClosedEvent{});
-        defer alloc.free(line);
-        try std.testing.expectEqualStrings("{\"event\":\"closed\"}\n", line);
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, line, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        try std.testing.expectEqualStrings("closed", parsed.value.event.?);
     }
 }

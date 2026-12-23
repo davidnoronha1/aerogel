@@ -86,11 +86,6 @@ fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     }
 }
 
-fn shouldDeflate(data: []const u8) bool {
-    if (data.len < 1024) return false;
-    return true;
-}
-
 fn findUpx(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]const u8 {
     return platform.process.findExecutable(allocator, io, environ, "upx");
 }

@@ -8,7 +8,6 @@
 //   All references are u32 offsets from buffer start; 0 == null/empty.
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 // ---------------------------------------------------------------------------
 // Wire type constants — must match runtime/aerogel.h enum ag_type + aerogel.js T
@@ -557,29 +556,6 @@ pub fn validate(msg: *const AgMsg, buf: []const u8) bool {
 // Comptime schema reflection
 // ---------------------------------------------------------------------------
 
-// type -> AG_* mapping
-fn agTypeOf(comptime T: type) u8 {
-    return switch (T) {
-        bool => AG_BOOL,
-        i32 => AG_I32,
-        u32 => AG_U32,
-        i64 => AG_I64,
-        u64 => AG_U64,
-        f32 => AG_F32,
-        f64 => AG_F64,
-        String => AG_STR,
-        Bytes => AG_BYTES,
-        Blob => AG_BLOB,
-        else => blk: {
-            if (isArrayType(T)) break :blk AG_ARRAY;
-            // any other extern struct => AG_MSG
-            const ti = @typeInfo(T);
-            if (ti == .@"struct") break :blk AG_MSG;
-            @compileError("unsupported aerogel field type: " ++ @typeName(T));
-        },
-    };
-}
-
 // Detect Array(T) via decl tag
 fn isArrayType(comptime T: type) bool {
     const ti = @typeInfo(T);
@@ -645,7 +621,6 @@ fn fieldsOf(comptime T: type) []const FieldInfo {
 pub fn descriptor(comptime T: type) *const AgMsg {
     if (T == void or T == VoidMsg) {
         const S = struct {
-            const empty_fields: [0]AgField = .{};
             const msg = AgMsg{
                 .name = "void",
                 .size = 0,

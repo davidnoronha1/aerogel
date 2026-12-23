@@ -13,8 +13,6 @@ const browser_flags = @import("../browser/flags.zig");
 const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
-const pwa = @import("../protocol/pwa.zig");
-const cdp = @import("../protocol/cdp.zig");
 const wrapper_mod = @import("../browser/wrapper.zig");
 
 pub const EventHandler = struct {

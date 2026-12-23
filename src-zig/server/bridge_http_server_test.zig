@@ -21,8 +21,7 @@ test "bridge_http_server: injects the bridge token into HTML" {
     var srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = "." }, .bridge = br });
     defer srv.deinit();
 
-    const injected = try srv.injectShim("<!DOCTYPE html><html><head><title>T</title></head><body></body></html>");
-    defer alloc.free(injected);
+    const injected = srv.html_injection.?;
     try std.testing.expect(std.mem.indexOf(u8, injected, "<meta name=\"aerogel-bridge-token\" content=\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, injected, "<script src=\"/_aerogel/aerogel.js\"></script>") != null);
 }

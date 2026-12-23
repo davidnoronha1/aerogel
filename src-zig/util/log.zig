@@ -54,9 +54,6 @@ pub const Logger = struct {
     pub fn err(_: Logger, comptime fmt: []const u8, args: anytype) void {
         logStyled("ERROR", .{ .color = .red }, fmt, args);
     }
-    pub fn crit(_: Logger, comptime fmt: []const u8, args: anytype) void {
-        logStyled("CRIT", .{ .color = .red, .bold = true }, fmt, args);
-    }
 };
 
 pub const logger = Logger{};

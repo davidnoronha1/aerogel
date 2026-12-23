@@ -69,7 +69,7 @@ flowchart TD
 
         subgraph WorkerThread ["Sandboxed Worker Thread (Landlock LSM)"]
             SandboxEnv["Landlock LSM + PR_SET_NO_NEW_PRIVS"]
-            BridgeDispatcher["callRaw Dispatcher"]
+            BridgeDispatcher["Call Dispatcher"]
             ArenaAlloc["Monotonic Arena Allocator"]
         end
     end
@@ -130,7 +130,7 @@ sequenceDiagram
     Note over UI,Nat: Function Invocation
     UI->>Host: Binary Frame (Token=1, FnID=4, Flags=0, Payload=ArenaBuffer)
     Host->>Host: Check permissions.isFunctionAllowed()
-    Host->>Nat: callRaw("scan_start", input_bytes, &out_ptr, &out_len)
+    Host->>Nat: scan_start(input_bytes, &out_ptr, &out_len)
     Nat->>Nat: Execute in flat arena (bump allocations)
     Nat-->>Host: Return out_ptr and out_len
     Host->>UI: Binary Frame (Token=1, Status=0 [OK], Flags=0, Payload=out_bytes)

@@ -39,7 +39,7 @@ flowchart TD
 
         subgraph WorkerThread ["Sandboxed Worker Thread (Landlock LSM)"]
             SandboxEnv["Landlock LSM + PR_SET_NO_NEW_PRIVS"]
-            BridgeDispatcher["callRaw Dispatcher"]
+            BridgeDispatcher["Call Dispatcher"]
             ArenaAlloc["Monotonic Arena Allocator"]
         end
     end

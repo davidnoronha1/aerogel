@@ -19,17 +19,7 @@
 //! implementation (e.g. pread+write instead of sendfile, a pipe instead of
 //! eventfd), so a new OS works on fallbacks first. See `docs/platform.md`.
 
-const std = @import("std");
 const builtin = @import("builtin");
-
-/// Which backend family is compiled in. Informational (logging, docs, tests).
-pub const Backend = enum { linux, posix, windows };
-pub const backend: Backend = switch (builtin.os.tag) {
-    .linux => .linux,
-    .windows => .windows,
-    else => .posix,
-};
-
 /// Human-readable OS name, for log messages only.
 pub const os_name: []const u8 = @tagName(builtin.os.tag);
 

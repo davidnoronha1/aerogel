@@ -223,18 +223,6 @@ pub const NativeCapability = struct {
         }
     }
 
-    pub fn callRaw(self: *NativeCapability, name: []const u8, input: []const u8) !struct { ptr: ?*anyopaque, len: u32 } {
-        for (self.functions.items) |f| if (std.mem.eql(u8, f.name, name)) {
-            var out_ptr: ?*anyopaque = null;
-            var out_len: u32 = 0;
-            const in_ptr: [*]const u8 = if (input.len > 0) input.ptr else @ptrFromInt(0x1);
-            f.func(in_ptr, @intCast(input.len), &out_ptr, &out_len);
-            if (out_ptr == null) out_len = 0;
-            return .{ .ptr = out_ptr, .len = out_len };
-        };
-        return error.FunctionNotFound;
-    }
-
     pub fn freeOutput(self: *NativeCapability, ptr: ?*anyopaque) void {
         if (ptr == null) return;
         if (!self._free_ptr_resolved) {

@@ -1,7 +1,6 @@
 //! Generic POSIX IPC: AF_UNIX stream sockets, getpeereid, flock.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const c = std.c;
 const posix_handle = @import("handle.zig");
 const process = @import("../process.zig");

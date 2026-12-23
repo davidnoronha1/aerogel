@@ -951,12 +951,6 @@ pub const BridgeHttpServer = struct {
         try body.end();
     }
 
-    pub fn injectShim(self: *BridgeHttpServer, html: []const u8) ![]u8 {
-        const tag = self.html_injection orelse return self.allocator.dupe(u8, html);
-        const split = splitForShim(html);
-        return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
-    }
-
     fn buildContentHeaders(self: *BridgeHttpServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
         var n: usize = 0;
         headers[n] = .{ .name = "Content-Type", .value = content_type };
@@ -1085,24 +1079,10 @@ test "bridge_http_server: isPathAllowed access control" {
     try std.testing.expect(!fs.isPathAllowed("/tmp/secret.txt"));
 }
 
-test "bridge_http_server: injectShim inserts the configured markup after <head>" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fs = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = "." } });
-    defer fs.deinit();
-
-    const sample_html = "<!DOCTYPE html><html><head><title>Test</title></head><body><h1>Hello</h1></body></html>";
-
-    // No injection configured: HTML is returned unchanged.
-    const plain = try fs.injectShim(sample_html);
-    defer alloc.free(plain);
-    try std.testing.expectEqualStrings(sample_html, plain);
-
-    fs.html_injection = try alloc.dupe(u8, "<script src=\"/x.js\"></script>");
-    const injected = try fs.injectShim(sample_html);
-    defer alloc.free(injected);
-    try std.testing.expect(std.mem.indexOf(u8, injected, "<head><script src=\"/x.js\"></script><title>") != null);
+test "bridge_http_server: splitForShim splits just after <head>" {
+    const split = splitForShim("<!DOCTYPE html><html><head><title>Test</title></head></html>");
+    try std.testing.expectEqualStrings("<!DOCTYPE html><html><head>", split.prefix);
+    try std.testing.expectEqualStrings("<title>Test</title></head></html>", split.suffix);
 }
 
 test "bridge_http_server: EventLoop stops cleanly from a thread sandboxed against TCP connect" {

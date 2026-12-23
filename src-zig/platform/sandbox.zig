@@ -7,7 +7,6 @@
 //! A backend without a real sandbox never pretends: `apply` returns an
 //! outcome the caller logs as a security warning.
 
-const std = @import("std");
 const builtin = @import("builtin");
 
 const impl = switch (builtin.os.tag) {
@@ -41,10 +40,6 @@ pub const Outcome = union(enum) {
 /// The sandbox ABI version available at runtime (<= 0 if none).
 pub fn abiVersion() i32 {
     return impl.abiVersion();
-}
-
-pub fn isSupported() bool {
-    return abiVersion() > 0;
 }
 
 /// Restrict the calling thread according to `policy`.

@@ -1,16 +1,6 @@
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const log_mod = @import("../util/log.zig");
-const time_mod = @import("../util/time.zig");
-
-pub const CdpError = error{
-    CdpFailed,
-    ConnectionClosed,
-    HandshakeFailed,
-    Timeout,
-    TargetNotFound,
-    InvalidResponse,
-};
 
 pub fn CdpRequest(comptime P: type) type {
     return struct {
@@ -60,10 +50,6 @@ pub const AddScriptParams = struct {
     runImmediately: bool = true,
 };
 
-pub const AddScriptResult = struct {
-    identifier: []const u8 = "",
-};
-
 pub const EmptyParams = struct {};
 pub const EmptyResult = struct {};
 
@@ -76,10 +62,6 @@ pub const Pipe = struct {
 
 pub const CloseTargetParams = struct {
     targetId: []const u8,
-};
-
-pub const CloseTargetResult = struct {
-    success: bool = false,
 };
 
 pub const CdpSession = struct {
@@ -182,87 +164,6 @@ pub const EvaluateParams = struct {
     userGesture: bool = true,
     awaitPromise: bool = false,
 };
-
-pub fn closeTarget(session: *CdpSession, target_id: []const u8) !void {
-    const resp = try session.send(CloseTargetParams, CloseTargetResult, "Target.closeTarget", null, .{
-        .targetId = target_id,
-    });
-    resp.deinit();
-}
-
-pub fn setupChromePipeDebugging(
-    allocator: std.mem.Allocator,
-    read_fd: platform.Handle,
-    write_fd: platform.Handle,
-    js_shim_source: []const u8,
-) !CdpSession {
-    log_mod.logger.info("Setting up Chrome CDP remote debugging via pipe", .{});
-    var session = CdpSession.initPipe(allocator, read_fd, write_fd);
-    errdefer session.close();
-
-    // 1. Target.getTargets (poll until browser creates page target)
-    var target_id_opt: ?[]const u8 = null;
-    var attempts: usize = 0;
-    while (attempts < 80) : (attempts += 1) {
-        const targets_resp = session.send(EmptyParams, GetTargetsResult, "Target.getTargets", null, null) catch {
-            time_mod.sleepMs(50);
-            continue;
-        };
-        defer targets_resp.deinit();
-
-        if (targets_resp.value.result) |res| {
-            for (res.targetInfos) |item| {
-                if (std.mem.eql(u8, item.type, "page") or std.mem.eql(u8, item.type, "app") or (!std.mem.eql(u8, item.type, "browser") and !std.mem.eql(u8, item.type, "service_worker"))) {
-                    target_id_opt = try allocator.dupe(u8, item.targetId);
-                    break;
-                }
-            }
-        }
-        if (target_id_opt != null) break;
-        time_mod.sleepMs(50);
-    }
-
-    const tid = target_id_opt orelse return error.TargetNotFound;
-    defer allocator.free(tid);
-
-    // 2. Target.attachToTarget with flatten: true
-    const attach_resp = try session.send(AttachToTargetParams, AttachToTargetResult, "Target.attachToTarget", null, .{
-        .targetId = tid,
-        .flatten = true,
-    });
-    defer attach_resp.deinit();
-
-    const session_id_opt = if (attach_resp.value.result) |res| res.sessionId else null;
-    const session_id_raw = session_id_opt orelse return error.TargetNotFound;
-    const session_id = try allocator.dupe(u8, session_id_raw);
-    defer allocator.free(session_id);
-
-    log_mod.logger.info("Attached to page target with sessionId {s}", .{session_id});
-
-    // 3. Browser.getWindowForTarget
-    _ = session.send(EmptyParams, EmptyResult, "Browser.getWindowForTarget", session_id, null) catch {};
-
-    // 4. Page.enable & Runtime.enable
-    _ = session.send(EmptyParams, EmptyResult, "Page.enable", session_id, null) catch {};
-    _ = session.send(EmptyParams, EmptyResult, "Runtime.enable", session_id, null) catch {};
-
-    // 5. Page.addScriptToEvaluateOnNewDocument (for all future document loads/reloads)
-    const add_script_resp = try session.send(AddScriptParams, AddScriptResult, "Page.addScriptToEvaluateOnNewDocument", session_id, .{
-        .source = js_shim_source,
-    });
-    add_script_resp.deinit();
-
-    // 6. Runtime.evaluate (inject immediately into currently loaded document)
-    _ = session.send(EvaluateParams, EmptyResult, "Runtime.evaluate", session_id, .{
-        .expression = js_shim_source,
-    }) catch {};
-
-    // 7. Page.reload
-    _ = session.send(EmptyParams, EmptyResult, "Page.reload", session_id, null) catch {};
-
-    log_mod.logger.info("Remote debugging API setup complete via CDP pipe", .{});
-    return session;
-}
 
 test "cdp: pipe send and receive" {
     const alloc = std.testing.allocator;
