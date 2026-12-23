@@ -30,6 +30,9 @@
   const _launchHandlers = new Set();
   let _tok = 0;
 
+  // Libraries written in C name a missing type "void"; Zig ones leave it empty.
+  const isVoid = (type) => !type || type === "void";
+
   function _nextToken() {
     _tok = (_tok + 1) >>> 0 || 1;
     return _tok;
@@ -173,12 +176,12 @@
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);
       if (!_schema) throw new Error(`[🦆] '${name}' needs a message schema; none was published`);
-      const arena = fn.inputType === "void"
+      const arena = isVoid(fn.inputType)
         ? _schema.empty()
         : _schema.write(fn.inputType, input || {});
       const token = _nextToken();
       const reply = await _await(token, _ws, arena.finish(token, fn.id, 0));
-      return _schema.read(fn.outputType, reply);
+      return isVoid(fn.outputType) ? undefined : _schema.read(fn.outputType, reply);
     },
     async send(topic, data) {
       await readyPromise;

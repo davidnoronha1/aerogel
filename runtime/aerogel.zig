@@ -1138,9 +1138,11 @@ pub fn exportLibrary(comptime opts: anytype) type {
                         out_ptr.* = taken.ptr;
                         out_len.* = taken.len;
                     } else {
-                        _ = callFuncVoid(f, &arena, raw_in);
-                        arena.deinit();
-                        out_ptr.* = null;
+                        // Null means failure to the host, so success with nothing to
+                        // return is an empty buffer.
+                        const ok = callFuncVoid(f, &arena, raw_in);
+                        if (!ok) arena.deinit();
+                        out_ptr.* = arena.takeBuf().ptr;
                         out_len.* = 0;
                     }
                 }
@@ -1163,22 +1165,23 @@ pub fn exportLibrary(comptime opts: anytype) type {
                     }
                 }
 
-                fn callFuncVoid(comptime spec: anytype, arena: *Arena, raw_in: []const u8) void {
+                fn callFuncVoid(comptime spec: anytype, arena: *Arena, raw_in: []const u8) bool {
                     const S = @TypeOf(spec);
                     if (S.InputDeref == void or S.InputDeref == VoidMsg) {
                         if (S.has_arena) {
-                            S.func_ptr(arena) catch {};
+                            S.func_ptr(arena) catch return false;
                         } else {
-                            S.func_ptr() catch {};
+                            S.func_ptr() catch return false;
                         }
                     } else {
                         const in_struct: *const S.InputDeref = @ptrCast(@alignCast(raw_in.ptr));
                         if (S.has_raw) {
-                            S.func_ptr(arena, in_struct, raw_in) catch {};
+                            S.func_ptr(arena, in_struct, raw_in) catch return false;
                         } else {
-                            S.func_ptr(arena, in_struct) catch {};
+                            S.func_ptr(arena, in_struct) catch return false;
                         }
                     }
+                    return true;
                 }
             };
         }
@@ -1252,12 +1255,13 @@ fn testAnswer(arena: *Arena) !TestOut {
 
 fn testNothing() !void {}
 
-test "exportLibrary takes function names from the fields" {
-    const exports = exportLibrary(.{ .functions = .{ .answer = testAnswer, .nothing = testNothing } });
+// One test, because a binary can only export one library.
+test "exportLibrary: names from the fields, and what each kind of function returns" {
+    const exports = exportLibrary(.{ .functions = .{ .answer = testAnswer, .nothing = testNothing, .fails = testFails } });
     const defs = exports.__aerogel_export_functions().?;
     try std.testing.expectEqualStrings("answer", std.mem.span(defs[0].name.?));
     try std.testing.expectEqualStrings("nothing", std.mem.span(defs[1].name.?));
-    try std.testing.expect(defs[2].name == null);
+    try std.testing.expect(defs[3].name == null);
     try std.testing.expectEqualStrings("TestOut", std.mem.span(defs[0].outputType.?));
 
     var out: ?*anyopaque = null;
@@ -1267,6 +1271,20 @@ test "exportLibrary takes function names from the fields" {
     defer __aerogel_free_ptr(out);
     const got: *const TestOut = @ptrCast(@alignCast(out.?));
     try std.testing.expectEqual(@as(i32, 42), got.value);
+
+    // A void function returns an empty buffer, and null only when it fails.
+    for (defs[1..3], [_]bool{ true, false }) |def, succeeds| {
+        var void_out: ?*anyopaque = null;
+        const void_call: @TypeOf(call) = @ptrCast(@alignCast(def.funcPtr.?));
+        void_call("", 0, &void_out, &len);
+        defer __aerogel_free_ptr(void_out);
+        try std.testing.expectEqual(succeeds, void_out != null);
+        try std.testing.expectEqual(@as(u32, 0), len);
+    }
+}
+
+fn testFails() !void {
+    return error.Failed;
 }
 
 test "blobBuf payloads are freed by __aerogel_free_ptr" {
