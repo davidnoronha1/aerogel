@@ -1,6 +1,7 @@
 //! What waits to be written to pages. Any thread may add; the transport drains.
 
 const std = @import("std");
+const wire = @import("wire.zig");
 
 /// An encoded reply for one event-loop connection.
 pub const OutboundFrame = struct {
@@ -88,5 +89,23 @@ pub const Outbox = struct {
         defer self.messages_lock.unlock(self.io);
         out.appendSlice(self.allocator, self.messages.items) catch return;
         self.messages.clearRetainingCapacity();
+    }
+
+    /// Drain every waiting message, encode each once as a wire frame, and pass
+    /// it to `deliver(ctx, frame)`.
+    pub fn flushMessages(
+        self: *Outbox,
+        messages: *std.ArrayList(QueuedMessage),
+        ctx: anytype,
+        comptime deliver: fn (@TypeOf(ctx), []const u8) void,
+    ) void {
+        messages.clearRetainingCapacity();
+        self.drainMessages(messages);
+        for (messages.items) |m| {
+            defer self.freeMessage(m);
+            const frame = wire.encodeMessage(self.allocator, m.topic, m.data) catch continue;
+            defer self.allocator.free(frame);
+            deliver(ctx, frame);
+        }
     }
 };

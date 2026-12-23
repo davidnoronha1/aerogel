@@ -57,37 +57,6 @@ pub fn waitExit(pid: Pid) void {
     impl.waitExit(pid);
 }
 
-/// Stack for an `ExitWaiter` thread: it only sits in one blocking wait. Zig 0.17
-/// on glibc fails pthread_create (EINVAL) below about 1 MiB (256 KiB was tested),
-/// so 1 MiB is the smallest size that works here.
-const waiter_stack_size: usize = 1024 * 1024;
-
-/// Blocks on a background thread until `pid` exits, then calls `on_exit(ctx)`
-/// once. The thread is the only reaper of `pid` (do not call `hasExited` or
-/// `waitExit` on it meanwhile). Nothing wakes while the child runs.
-///
-/// The caller must `join` before freeing `ctx`. To stop waiting early, `terminate`
-/// the child first: the thread then reaps it and returns. A pid is reaped
-/// by the thread, so don't signal it after `on_exit` has run.
-pub const ExitWaiter = struct {
-    thread: std.Thread,
-
-    pub fn start(pid: Pid, ctx: *anyopaque, on_exit: *const fn (ctx: *anyopaque) void) !ExitWaiter {
-        if (pid == no_pid) return error.NoProcess;
-        const thread = try std.Thread.spawn(.{ .stack_size = waiter_stack_size }, run, .{ pid, ctx, on_exit });
-        return .{ .thread = thread };
-    }
-
-    fn run(pid: Pid, ctx: *anyopaque, on_exit: *const fn (ctx: *anyopaque) void) void {
-        waitExit(pid);
-        on_exit(ctx);
-    }
-
-    pub fn join(self: *ExitWaiter) void {
-        self.thread.join();
-    }
-};
-
 /// Ask the child to exit (SIGTERM).
 pub fn terminate(pid: Pid) void {
     if (pid == no_pid) return;
@@ -291,26 +260,6 @@ test "process: userDataDir" {
     const b = try userDataDir(alloc, &env_map, &.{ "aerogel", "daemon-browser" });
     defer alloc.free(b);
     try std.testing.expectEqualStrings("/x/aerogel/daemon-browser", b);
-}
-
-test "process: ExitWaiter runs its callback once, after the child exits" {
-    if (is_windows) return error.SkipZigTest;
-    const Probe = struct {
-        calls: std.atomic.Value(u32) = .init(0),
-        fn onExit(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            _ = self.calls.fetchAdd(1, .acq_rel);
-        }
-    };
-    var probe: Probe = .{};
-    const spawned = try spawnBrowserWithPipes(std.testing.allocator, &.{ "/bin/sh", "-c", "sleep 0.05; exit 3" });
-    handle.close(spawned.read_fd);
-    handle.close(spawned.write_fd);
-    var waiter = try ExitWaiter.start(spawned.pid, &probe, Probe.onExit);
-    waiter.join();
-    try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.acquire));
-    // The waiter reaped the child, so there is nothing left to report.
-    try std.testing.expect(hasExited(spawned.pid));
 }
 
 test "process: hasExited reaps a finished child" {

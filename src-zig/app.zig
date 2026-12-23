@@ -1,7 +1,11 @@
+//! Single-app launcher over the shared `Daemon` host: loads config / embedded
+//! packages, attaches the app to a `Daemon` configured with no control socket
+//! and `exit_on_last_window = true`, wires optional `autoRun` and installer
+//! hooks, and runs the exact same Chromium/CDP/event-loop path as daemon mode.
+
 const std = @import("std");
 const config_mod = @import("config.zig");
 const log_mod = @import("util/log.zig");
-const platform = @import("platform/platform.zig");
 const native_mod = @import("native.zig");
 const app_core = @import("app_core.zig");
 const NativeCapability = native_mod.NativeCapability;
@@ -9,8 +13,6 @@ const bridge_mod = @import("bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
-const launch_mod = @import("browser/launch.zig");
-const wrapper_mod = @import("browser/wrapper.zig");
 const package_mod = @import("packager/package.zig");
 const PackageReader = package_mod.PackageReader;
 const installer_mod = @import("installer.zig");
@@ -19,6 +21,9 @@ const time_mod = @import("util/time.zig");
 const path_util = @import("util/path.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
+const daemon_mod = @import("daemon/daemon.zig");
+const Daemon = daemon_mod.Daemon;
+const DaemonApp = @import("daemon/hosted_app.zig").DaemonApp;
 pub const FileGrants = files_mod.FileGrants;
 
 pub const Config = config_mod.Config;
@@ -49,6 +54,7 @@ pub const App = struct {
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
 
+    /// Owned only until handed off to `daemon` in `init()`.
     config: Config,
     origin: ?[]const u8 = null,
     working_dir: ?[]const u8 = null,
@@ -60,17 +66,17 @@ pub const App = struct {
 
     package: ?PackageReader = null,
     native_cap: ?NativeCapability = null,
+    daemon: ?*Daemon = null,
+    hosted_app: ?*DaemonApp = null,
+    /// Borrowed pointers into `hosted_app` (owned by `daemon`).
     files: ?*FileGrants = null,
     builtin_fs: ?*builtin_fs_mod.BuiltinFs = null,
     bridge: ?*BridgeServer = null,
     server: ?*BridgeHttpServer = null,
-    server_future: ?std.Io.Future(void) = null,
     auto_run_child: ?std.process.Child = null,
     install_target_config: ?*Config = null,
 
-    browser_pid: platform.process.Pid = platform.process.no_pid,
     started: bool = false,
-    sandbox_applied: bool = false,
 
     pub fn init(process_init: std.process.Init, options: Options) !*App {
         const allocator = process_init.gpa;
@@ -124,11 +130,7 @@ pub const App = struct {
                 const resolved = try path_util.resolveConfigPath(scratch, io, self.working_dir, cfg_path);
                 self.config = try Config.fromFile(allocator, io, resolved, options.variant);
                 self.config_path = try allocator.dupe(u8, resolved);
-                // Keep filePath backed by owned memory (resolved may live in
-                // the init scratch arena or caller-owned option slice).
                 self.config.filePath = self.config_path;
-                // Match the CLI host: default the working directory to the
-                // config file's directory when the caller did not provide one.
                 if (self.working_dir == null) {
                     const base_dir = std.fs.path.dirname(resolved) orelse ".";
                     self.working_dir = try allocator.dupe(u8, base_dir);
@@ -220,11 +222,25 @@ pub const App = struct {
             log_mod.logger.warn("No native library specified, only launching browser.", .{});
         }
 
-        // 6. File grants, bridge and HTTP server.
-        var preferred_port = self.config.port;
-        if (!self.config.fileServer) {
-            preferred_port = socket_mod.findFreePort(io);
+        // 6. Initialize the shared Daemon in single-app mode (no control socket).
+        const preferred_port = if (self.config.fileServer) self.config.port else socket_mod.findFreePort(io);
+        const daemon = try Daemon.init(process_init, .{
+            .control_socket = false,
+            .exit_on_last_window = true,
+            .port = preferred_port,
+            .profile_dir = data_dir,
+            .browser_wrapper = self.browser_wrapper,
+        });
+        self.daemon = daemon;
+
+        const actual_port = daemon.http_port;
+        if (self.config.fileServer and actual_port != preferred_port) {
+            log_mod.logger.warn("Port {d} was in use; switched HTTP server to port {d}", .{ preferred_port, actual_port });
         }
+
+        const origin_port = if (self.config.fileServer) actual_port else self.config.port;
+        self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{origin_port});
+        const ws_url = try std.fmt.allocPrint(scratch, "ws://localhost:{d}{s}", .{ actual_port, bridge_mod.WsPath });
 
         var resolved_base_dir: []const u8 = self.config.appDirectory orelse "./www";
         if (!self.config.fileServer) {
@@ -240,7 +256,6 @@ pub const App = struct {
             break :blk .{ .disk = resolved_base_dir };
         };
 
-        self.origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{self.config.port});
         const services = try app_core.createServices(allocator, io, .{
             .label = label,
             .native = if (self.native_cap) |*nc| nc else null,
@@ -248,39 +263,53 @@ pub const App = struct {
             .config = &self.config,
             .base_dir = self.working_dir orelse ".",
             .home = self.environ_map.get("HOME"),
-            .listen = true,
-            .port = preferred_port,
+            .listen = false,
+            .port = actual_port,
             .assets = asset_src,
             .working_dir = self.working_dir,
+            .ws_handoff = daemon.loop.wsHandoff(),
         });
-        self.files = services.files;
-        self.bridge = services.bridge;
-        self.builtin_fs = services.builtin_fs;
-        self.server = services.server;
+        errdefer {
+            services.server.deinit();
+            services.bridge.deinit();
+            if (services.builtin_fs) |b| b.deinit();
+            services.files.deinit();
+        }
         if (options.default_installer) {
             services.bridge.setInstallHandler(self, handleInstallHook);
             services.bridge.setUninstallHandler(self, handleUninstallHook);
         }
-        const actual_port = self.server.?.port;
-        if (self.config.fileServer and actual_port != preferred_port) {
-            log_mod.logger.warn("Port {d} was in use; switched HTTP server to port {d}", .{ preferred_port, actual_port });
-            const new_origin = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{actual_port});
-            allocator.free(self.origin.?);
-            self.origin = new_origin;
-            try self.server.?.setOrigin(self.origin.?);
-        }
 
-        log_mod.logger.info("Starting HTTP server for app {s} on port {d}", .{
-            self.config.appId orelse "app",
+        const hosted = try daemon.attachSingleApp(.{
+            .app_id = label,
+            .origin = self.origin.?,
+            .ws_url = ws_url,
+            .working_dir = self.working_dir orelse ".",
+            .config = self.config,
+            .native_cap = self.native_cap,
+            .services = services,
+        });
+        // Ownership transferred to `daemon`.
+        self.config = .{};
+        self.native_cap = null;
+        self.hosted_app = hosted;
+        self.files = hosted.files;
+        self.builtin_fs = hosted.builtin_fs;
+        self.bridge = hosted.bridge;
+        self.server = hosted.sub_server;
+
+        log_mod.logger.info("Starting app {s} on port {d} (daemon single-app mode)", .{
+            label,
             actual_port,
         });
-
         return self;
     }
 
+    fn currentConfig(self: *const App) *const Config {
+        return if (self.hosted_app) |ha| &ha.config else &self.config;
+    }
+
     fn buildInstallerConfig(self: *App) !?Config {
-        // File-based configs (including external packages) load their
-        // `installer` variant from the config/variant file, matching the CLI.
         if (self.config_path) |p| {
             if (!std.mem.eql(u8, p, "embedded:config")) {
                 return try Config.fromFile(self.allocator, self.io, p, "installer");
@@ -310,7 +339,7 @@ pub const App = struct {
     }
 
     pub fn install(self: *App) !void {
-        const cfg: *const Config = self.install_target_config orelse &self.config;
+        const cfg: *const Config = self.install_target_config orelse self.currentConfig();
         try installer_mod.installApp(
             self.allocator,
             self.io,
@@ -322,7 +351,7 @@ pub const App = struct {
     }
 
     pub fn uninstall(self: *App) !void {
-        const cfg: *const Config = self.install_target_config orelse &self.config;
+        const cfg: *const Config = self.install_target_config orelse self.currentConfig();
         try installer_mod.uninstallApp(self.allocator, self.io, self.environ_map, cfg);
     }
 
@@ -334,14 +363,8 @@ pub const App = struct {
         if (self.bridge) |br| br.setUninstallHandler(ctx, callback);
     }
 
-    fn runServerThread(server: *BridgeHttpServer) void {
-        server.run() catch |err| {
-            log_mod.logger.err("BridgeHttpServer error: {any}", .{err});
-        };
-    }
-
     fn startAutoRun(self: *App) void {
-        const cmd = self.config.autoRun orelse return;
+        const cmd = self.currentConfig().autoRun orelse return;
         if (cmd.len == 0) return;
         log_mod.logger.info("Auto-running startup command: {s}", .{cmd});
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -365,117 +388,53 @@ pub const App = struct {
         }
     }
 
-    /// Start the file server and launch the browser window. Non-blocking.
+    /// Launch the browser window (and `autoRun`, if configured). Non-blocking.
     pub fn start(self: *App) !void {
         if (self.started) return error.AlreadyStarted;
         self.startAutoRun();
 
-        const srv = self.server orelse return error.NoServer;
-        self.server_future = try self.io.concurrent(runServerThread, .{srv});
-        errdefer {
-            srv.stop();
-            if (self.server_future) |*f| {
-                _ = f.await(self.io);
-                self.server_future = null;
-            }
-        }
-
-        if (self.config.launchBrowser) {
-            const wrapper_argv = try wrapper_mod.parseAndResolve(self.allocator, self.io, self.environ_map, self.browser_wrapper);
-            defer if (wrapper_argv) |w| wrapper_mod.freeArgv(self.allocator, w);
-
-            const engine_pref: platform.BrowserEngine = blk: {
-                if (std.mem.eql(u8, self.config.browser, "firefox")) break :blk .firefox;
-                if (std.mem.eql(u8, self.config.browser, "chrome")) break :blk .chrome;
-                break :blk .auto;
-            };
-
-            var bridge_url_buf: [128]u8 = undefined;
-            const bridge_url = try std.fmt.bufPrint(&bridge_url_buf, "ws://localhost:{d}{s}", .{ srv.port, bridge_mod.WsPath });
-            var bridge_origin_buf: [128]u8 = undefined;
-            const bridge_origin = try std.fmt.bufPrint(&bridge_origin_buf, "http://localhost:{d}", .{srv.port});
-            var launch_url_buf: [128]u8 = undefined;
-            const launch_url = try std.fmt.bufPrint(&launch_url_buf, "{s}/", .{self.origin.?});
-            const bridge_token_str: []const u8 = if (self.bridge) |b| &b.secret else "";
-
-            try launch_mod.launchWithDebugging(
-                self.allocator,
-                self.io,
-                self.environ_map,
-                .{
-                    .url = launch_url,
-                    .user_data_dir = self.browser_data_dir orelse "/tmp/aerogel-browser",
-                    .engine_pref = engine_pref,
-                    .browser_prefix = self.browser_prefix,
-                    .browser_wrapper = if (wrapper_argv) |w| w else null,
-                    .bridge_url = bridge_url,
-                    .bridge_origin = bridge_origin,
-                    .bridge_token = bridge_token_str,
-                    .launch_args_json = if (self.bridge) |b| b.launch_args_json else null,
-                    .pwa = self.config.pwa,
-                },
-                &self.browser_pid,
-            );
-            if (self.browser_pid != platform.process.no_pid) {
-                if (self.bridge) |b| b.watchBrowser(self.browser_pid) catch |err| {
-                    platform.process.terminate(self.browser_pid);
-                    return err;
-                };
-            }
+        const daemon = self.daemon orelse return error.NoServer;
+        const hosted = self.hosted_app orelse return error.NoServer;
+        if (hosted.config.launchBrowser) {
+            try daemon.launchAttachedApp(hosted);
         } else {
             log_mod.logger.info("Host ready (no browser launch requested)", .{});
         }
-
         self.started = true;
     }
 
-    /// Block and dispatch native calls from the browser bridge until exit.
+    /// Run the daemon event loop until the window closes or stop is requested.
     pub fn wait(self: *App) void {
-        if (!self.sandbox_applied) {
-            self.sandbox_applied = true;
-            app_core.sandboxThread(self.allocator, self.io, self.config.appId orelse "app", &self.config, self.working_dir, self.builtin_fs);
-        }
-
-        if (self.bridge) |br| {
-            app_core.serveCalls(br);
-        } else {
-            while (true) time_mod.sleepMs(1000);
-        }
+        const daemon = self.daemon orelse return;
+        daemon.run() catch |err| {
+            log_mod.logger.err("Aerogel loop error: {any}", .{err});
+        };
     }
 
-    /// Start the server/window and block until the browser exits.
+    /// Launch the window and run the daemon event loop until exit.
     pub fn run(self: *App) !void {
         try self.start();
-        self.wait();
+        const daemon = self.daemon orelse return error.NoServer;
+        try daemon.run();
     }
 
     pub fn deinit(self: *App) void {
-        if (self.server) |srv| {
-            srv.stop();
-            if (self.server_future) |*f| {
-                _ = f.await(self.io);
-                self.server_future = null;
-            }
-            srv.deinit();
-            self.server = null;
+        if (self.daemon) |d| {
+            d.deinit();
+            self.daemon = null;
         }
+        self.hosted_app = null;
+        self.files = null;
+        self.builtin_fs = null;
+        self.bridge = null;
+        self.server = null;
+
         if (self.auto_run_child) |*ch| {
             log_mod.logger.info("Terminating auto-run child process...", .{});
             ch.kill(self.io);
         }
         self.auto_run_child = null;
-        if (self.bridge) |br| {
-            br.deinit();
-            self.bridge = null;
-        }
-        if (self.builtin_fs) |b| {
-            b.deinit();
-            self.builtin_fs = null;
-        }
-        if (self.files) |fg| {
-            fg.deinit();
-            self.files = null;
-        }
+
         if (self.native_cap) |*nat| nat.deinit();
         self.native_cap = null;
         if (self.package) |*pkg| pkg.deinit();

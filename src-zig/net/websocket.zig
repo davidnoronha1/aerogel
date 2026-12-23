@@ -21,8 +21,7 @@ fn computeAcceptKey(key: []const u8) [28]u8 {
     return out;
 }
 
-/// A blocking WebSocket: the CDP/BiDi client, and the server side of a
-/// standalone bridge connection.
+/// A blocking WebSocket client used by CDP/BiDi.
 pub const WebSocket = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -106,14 +105,6 @@ pub const WebSocket = struct {
         errdefer self.decoder.deinit(allocator);
         // The server may have sent frames right behind its response.
         try self.decoder.feed(allocator, res_list.items[hend..]);
-        return self;
-    }
-
-    /// Wrap a socket after `std.http.Server` has sent the 101 response.
-    /// `leftover` is whatever the HTTP reader consumed past the request head.
-    pub fn fromUpgraded(allocator: std.mem.Allocator, io: std.Io, sock: Socket, leftover: []const u8) !WebSocket {
-        var self: WebSocket = .{ .allocator = allocator, .io = io, .sock = sock, .is_client = false };
-        try self.decoder.feed(allocator, leftover);
         return self;
     }
 

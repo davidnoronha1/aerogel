@@ -50,11 +50,10 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     try srv.use(null, CatchAll.run);
     try srv.useFirst(null, CatchAll.first);
 
-    var future = try io.concurrent(ServerRunner.run, .{srv});
-    defer {
-        srv.stop();
-        _ = future.await(io);
-    }
+    const EventLoop = @import("event_loop.zig").EventLoop;
+    const loop = try EventLoop.init(alloc, io, srv, br);
+    defer loop.stopAndDestroy();
+    try loop.startThread();
 
     const other = try test_http.exchangeClose(alloc, io, srv.port, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
     defer alloc.free(other);
@@ -100,16 +99,6 @@ test "originMatches: loopback names are one origin, a daemon app's is its own" {
 }
 
 test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, append, 1GiB sparse" {
-    try fileCapabilityScenario(false);
-}
-
-test "file capability HTTP integration on the daemon's non-blocking event loop" {
-    try fileCapabilityScenario(true);
-}
-
-/// The same requests and expectations against standalone mode's blocking
-/// server and against the daemon's event loop (`daemon/http_conn.zig`).
-fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const pfs = platform.fs;
@@ -161,20 +150,10 @@ fn fileCapabilityScenario(comptime via_event_loop: bool) !void {
     const orig = try std.fmt.bufPrint(&orig_buf, "http://localhost:{d}", .{srv.port});
     try srv.setOrigin(orig);
 
-    const http_conn = @import("../daemon/http_conn.zig");
-    const ThreadCtx = struct {
-        fn run(s: *BridgeHttpServer) void {
-            s.run() catch {};
-        }
-    };
-    const loop: ?*http_conn.TestLoop = if (via_event_loop) try http_conn.TestLoop.start(alloc, io, srv) else null;
-    defer if (loop) |l| l.stopAndDestroy();
-    if (loop) |l| try l.run();
-    var srv_future: ?std.Io.Future(void) = if (via_event_loop) null else try io.concurrent(ThreadCtx.run, .{srv});
-    defer if (srv_future) |*f| {
-        srv.stop();
-        _ = f.await(io);
-    };
+    const EventLoop = @import("event_loop.zig").EventLoop;
+    const loop = try EventLoop.init(alloc, io, srv, br);
+    defer loop.stopAndDestroy();
+    try loop.startThread();
 
     // 404 unknown token & traversal
     {
@@ -439,12 +418,6 @@ const LaunchFixture = struct {
     }
 };
 
-const ServerRunner = struct {
-    fn run(s: *BridgeHttpServer) void {
-        s.run() catch {};
-    }
-};
-
 test "served bridge shim carries no launch args, tokens or paths" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -453,11 +426,10 @@ test "served bridge shim carries no launch args, tokens or paths" {
     defer fx.deinit();
     const srv = fx.srv;
 
-    var future = try io.concurrent(ServerRunner.run, .{srv});
-    defer {
-        srv.stop();
-        _ = future.await(io);
-    }
+    const EventLoop = @import("event_loop.zig").EventLoop;
+    const loop = try EventLoop.init(alloc, io, srv, fx.br);
+    defer loop.stopAndDestroy();
+    try loop.startThread();
 
     // The launch really carries the grant, so the absence below is meaningful.
     try std.testing.expect(std.mem.indexOf(u8, fx.br.launch_args_json.?, fx.token) != null);
@@ -489,11 +461,10 @@ test "launchArgs from the CDP-injected shim survive the served shim loading (hea
     defer fx.deinit();
     const srv = fx.srv;
 
-    var future = try io.concurrent(ServerRunner.run, .{srv});
-    defer {
-        srv.stop();
-        _ = future.await(io);
-    }
+    const EventLoop = @import("event_loop.zig").EventLoop;
+    const loop = try EventLoop.init(alloc, io, srv, fx.br);
+    defer loop.stopAndDestroy();
+    try loop.startThread();
 
     var origin_buf: [64]u8 = undefined;
     const origin = try fx.origin(&origin_buf);

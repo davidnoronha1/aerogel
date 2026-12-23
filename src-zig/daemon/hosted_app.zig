@@ -108,6 +108,62 @@ pub fn revokeWindowGrants(app: *DaemonApp, entry: *const TargetEntry) void {
     }
 }
 
+pub const AttachAppParams = struct {
+    app_id: []const u8,
+    origin: []const u8,
+    ws_url: []const u8,
+    working_dir: []const u8,
+    config: Config,
+    native_cap: ?NativeCapability = null,
+    services: app_core.Services,
+};
+
+/// Register an already-constructed app (e.g. from `App` in single-app mode) on
+/// this daemon. The daemon takes ownership of `config`, `native_cap`, and `services`.
+pub fn attachSingleApp(self: *Daemon, params: AttachAppParams) !*DaemonApp {
+    const slug = try origin_mod.sanitizeAppSlug(self.allocator, params.app_id);
+    errdefer self.allocator.free(slug);
+    const config_key = try self.allocator.dupe(u8, slug);
+    errdefer self.allocator.free(config_key);
+    const app_id_owned = try self.allocator.dupe(u8, params.app_id);
+    errdefer self.allocator.free(app_id_owned);
+    const origin_owned = try self.allocator.dupe(u8, params.origin);
+    errdefer self.allocator.free(origin_owned);
+    const ws_url_owned = try self.allocator.dupe(u8, params.ws_url);
+    errdefer self.allocator.free(ws_url_owned);
+    const wd_owned = try self.allocator.dupe(u8, params.working_dir);
+    errdefer self.allocator.free(wd_owned);
+
+    const app = try self.allocator.create(DaemonApp);
+    errdefer self.allocator.destroy(app);
+    app.* = .{
+        .allocator = self.allocator,
+        .io = self.io,
+        .slug = slug,
+        .config_key = config_key,
+        .app_id = app_id_owned,
+        .origin = origin_owned,
+        .ws_url = ws_url_owned,
+        .working_dir = wd_owned,
+        .config = params.config,
+        .native_cap = params.native_cap,
+        .builtin_fs = params.services.builtin_fs,
+        .files = params.services.files,
+        .bridge = params.services.bridge,
+        .sub_server = params.services.server,
+    };
+
+    try self.apps_by_slug.ensureUnusedCapacity(1);
+    try self.apps_by_config.ensureUnusedCapacity(1);
+    self.loop.attachOutbox(app.bridge);
+    try app.startWorker();
+
+    self.apps_by_slug.putAssumeCapacity(app.slug, app);
+    self.apps_by_config.putAssumeCapacity(app.config_key, app);
+    self.single_app = app;
+    return app;
+}
+
 pub fn getOrLoadApp(
     self: *Daemon,
     abs_config_path: []const u8,
@@ -204,7 +260,7 @@ pub fn getOrLoadApp(
         .port = self.http_port,
         .assets = .{ .disk = resolved_app_dir },
         .working_dir = app.working_dir,
-        .ws_handoff = .{ .ctx = self, .callback = Daemon.onWsUpgrade },
+        .ws_handoff = self.loop.wsHandoff(),
     });
     errdefer services.files.deinit();
     errdefer if (services.builtin_fs) |b| b.deinit();
@@ -214,8 +270,7 @@ pub fn getOrLoadApp(
     app.builtin_fs = services.builtin_fs;
     app.bridge = services.bridge;
     app.sub_server = services.server;
-    services.bridge.outbox.notify_ctx = self;
-    services.bridge.outbox.notify_fn = Daemon.onWorkerNotify;
+    self.loop.attachOutbox(services.bridge);
 
     // Reserve first: nothing may fail once the worker thread is running.
     try self.apps_by_slug.ensureUnusedCapacity(1);
@@ -245,8 +300,8 @@ pub fn reapPendingUnloads(self: *Daemon) void {
 
     for (batch) |app| {
         log_mod.logger.info("[daemon:{s}] Unloading native module (unloadOnClose)", .{app.slug});
-        self.closeConnsForBridge(app.bridge);
-        self.http.forgetGrants(app.files);
+        self.loop.closeConnsForBridge(app.bridge);
+        self.loop.engine.forgetGrants(app.files);
         app.deinit();
     }
 }

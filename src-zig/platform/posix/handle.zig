@@ -36,10 +36,6 @@ pub fn close(fd: c.fd_t) void {
     _ = c.close(fd);
 }
 
-pub fn shutdownListener(fd: c.fd_t) void {
-    _ = c.shutdown(fd, c.SHUT.RDWR);
-}
-
 pub fn shutdownWrite(fd: c.fd_t) void {
     _ = c.shutdown(fd, c.SHUT.WR);
 }

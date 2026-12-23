@@ -102,11 +102,7 @@ fn testRouterHandler(
     return dispatchByHost(self.port, &self.apps, req, res);
 }
 
-const TestRouterRun = struct {
-    fn run(s: *BridgeHttpServer) void {
-        s.run() catch {};
-    }
-};
+const ServerEventLoop = @import("../server/event_loop.zig").EventLoop;
 
 fn testHttpRequest(
     alloc: std.mem.Allocator,
@@ -117,7 +113,7 @@ fn testHttpRequest(
 ) ![]u8 {
     const req = try std.fmt.allocPrint(alloc, fmt, args);
     defer alloc.free(req);
-    return test_http.exchange(alloc, io, port, req);
+    return test_http.exchangeClose(alloc, io, port, req);
 }
 
 const RouterHarness = struct {
@@ -126,7 +122,7 @@ const RouterHarness = struct {
     router: *BridgeHttpServer,
     port: u16,
     ctx: *TestRouterCtx,
-    future: std.Io.Future(void),
+    loop: *ServerEventLoop,
 
     fn start(alloc: std.mem.Allocator, io: std.Io) !*RouterHarness {
         const self = try alloc.create(RouterHarness);
@@ -147,14 +143,16 @@ const RouterHarness = struct {
         try router.use(ctx, testRouterHandler);
         try router.addDefaultMiddleware();
 
-        const future = try io.concurrent(TestRouterRun.run, .{router});
+        const loop = try ServerEventLoop.init(alloc, io, router, null);
+        errdefer loop.stopAndDestroy();
+        try loop.startThread();
         self.* = .{
             .alloc = alloc,
             .io = io,
             .router = router,
             .port = port,
             .ctx = ctx,
-            .future = future,
+            .loop = loop,
         };
         return self;
     }
@@ -164,8 +162,7 @@ const RouterHarness = struct {
     }
 
     fn deinit(self: *RouterHarness) void {
-        self.router.stop();
-        _ = self.future.await(self.io);
+        self.loop.stopAndDestroy();
         self.router.deinit();
         self.ctx.apps.deinit();
         self.alloc.destroy(self.ctx);
@@ -464,7 +461,7 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
         .http_server = undefined,
         .http_port = 23456,
         .cdp = undefined,
-        .http = undefined,
+        .loop = undefined,
         .apps_by_slug = std.StringHashMap(*DaemonApp).init(alloc),
         .apps_by_config = std.StringHashMap(*DaemonApp).init(alloc),
         .target_to_slug = std.StringHashMap([]u8).init(alloc),
@@ -481,7 +478,7 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
         d.apps_by_config.deinit();
         d.target_to_slug.deinit();
         alloc.free(d.profile_dir);
-        d.paths.deinit(alloc);
+        d.paths.?.deinit(alloc);
     }
 
     const pw = try alloc.create(PendingWindow);

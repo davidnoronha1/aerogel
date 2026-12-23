@@ -878,61 +878,7 @@ fn responseAllowsReuse(head: []const u8) bool {
 // Test harness: a poll loop around one Engine on its own thread.
 // ---------------------------------------------------------------------------
 
-pub const TestLoop = struct {
-    engine: Engine,
-    wake: platform.event.WakeSignal,
-    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: ?std.Thread = null,
-
-    fn notify(ctx: ?*anyopaque) void {
-        const self: *TestLoop = @ptrCast(@alignCast(ctx.?));
-        self.wake.signal();
-    }
-
-    pub fn start(allocator: std.mem.Allocator, io: std.Io, server: *BridgeHttpServer) !*TestLoop {
-        const self = try allocator.create(TestLoop);
-        errdefer allocator.destroy(self);
-        self.* = .{ .engine = undefined, .wake = try platform.event.WakeSignal.init() };
-        self.engine = try Engine.init(allocator, io, server, self, notify);
-        self.engine.worker.stack_size = worker_mod.test_stack_size;
-        platform.handle.setNonBlocking(self.engine.listenHandle());
-        return self;
-    }
-
-    pub fn run(self: *TestLoop) !void {
-        self.thread = try std.Thread.spawn(.{}, loop, .{self});
-    }
-
-    fn loop(self: *TestLoop) void {
-        const POLL = platform.event.POLL;
-        var fds: std.ArrayList(platform.event.PollFd) = .empty;
-        defer fds.deinit(self.engine.allocator);
-        while (!self.stop.load(.acquire)) {
-            self.engine.sweep();
-            fds.clearRetainingCapacity();
-            fds.append(self.engine.allocator, platform.event.pollFd(self.engine.listenHandle(), POLL.IN)) catch return;
-            fds.append(self.engine.allocator, platform.event.pollFd(self.wake.pollHandle(), POLL.IN)) catch return;
-            self.engine.appendPollFds(&fds, self.engine.allocator) catch return;
-            const n = platform.event.poll(fds.items, 20) catch continue;
-            if (n == 0) continue;
-            if ((fds.items[1].revents & POLL.IN) != 0) {
-                self.wake.drain();
-                self.engine.onWake();
-            }
-            self.engine.processReady(fds.items);
-            if ((fds.items[0].revents & POLL.IN) != 0) self.engine.acceptReady();
-        }
-    }
-
-    pub fn stopAndDestroy(self: *TestLoop) void {
-        const a = self.engine.allocator;
-        self.stop.store(true, .release);
-        if (self.thread) |t| t.join();
-        self.engine.deinit();
-        self.wake.deinit();
-        a.destroy(self);
-    }
-};
+const EventLoop = @import("../server/event_loop.zig").EventLoop;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -949,7 +895,7 @@ const StaticFixture = struct {
     tmp: testing.TmpDir,
     root: [:0]u8,
     srv: *BridgeHttpServer,
-    loop: *TestLoop,
+    loop: *EventLoop,
     port: u16,
 
     fn init(alloc: std.mem.Allocator, io: std.Io) !StaticFixture {
@@ -960,7 +906,8 @@ const StaticFixture = struct {
         const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = root } });
         errdefer srv.deinit();
         try srv.addDefaultMiddleware();
-        const loop = try TestLoop.start(alloc, io, srv);
+        const loop = try EventLoop.init(alloc, io, srv, null);
+        loop.engine.worker.stack_size = worker_mod.test_stack_size;
         return .{ .tmp = tmp, .root = root, .srv = srv, .loop = loop, .port = srv.port };
     }
 
@@ -988,7 +935,7 @@ test "http_conn: sliced file send is byte-identical, for native and small slices
 
     // Odd slice size so slice boundaries never line up with anything.
     fx.loop.engine.slice_bytes = 100_003;
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     const resp = try test_http.exchange(alloc, io, fx.port, "GET /big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n");
     defer alloc.free(resp);
@@ -1017,7 +964,7 @@ test "http_conn: a stalled reader does not block a second request" {
         try f.setLength(io, 256 * 1024 * 1024);
     }
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "small.txt", .data = "hello from window 2" });
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     // Client 1 asks for the huge file and never reads.
     var stalled = try test_http.connect(io, fx.port);
@@ -1047,7 +994,7 @@ test "http_conn: deadlines close slow heads and stalled transfers" {
     }
     fx.loop.engine.header_timeout_ms = 150;
     fx.loop.engine.transfer_timeout_ms = 300;
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     // A head that never completes is closed after the header deadline.
     {
@@ -1087,7 +1034,7 @@ test "http_conn: bad, oversized and body-carrying requests" {
     const io = testing.io;
     var fx = try StaticFixture.init(alloc, io);
     defer fx.deinit(alloc);
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     {
         const r = try test_http.exchange(alloc, io, fx.port, "BAD REQUEST\r\n\r\n");
@@ -1166,10 +1113,11 @@ test "http_conn: streamed chunked PUT with 100-continue saves during a stalled t
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);
-    const loop = try TestLoop.start(alloc, io, srv);
+    const loop = try EventLoop.init(alloc, io, srv, null);
+    loop.engine.worker.stack_size = worker_mod.test_stack_size;
     defer loop.stopAndDestroy();
     loop.engine.worker.idle_exit_ms = 150;
-    try loop.run();
+    try loop.startThread();
     const port = srv.port;
 
     // A reader that never reads holds a 256 MiB grant transfer open.
@@ -1298,7 +1246,7 @@ test "http_conn: keep-alive serves several requests, pipelined ones too, until c
     defer fx.deinit(alloc);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "second" });
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     var s = try test_http.connect(io, fx.port);
     defer s.close(io);
@@ -1336,7 +1284,7 @@ test "http_conn: HTTP/1.0, errors, chunked bodies and idleness end the connectio
     defer fx.deinit(alloc);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
     fx.loop.engine.idle_timeout_ms = 200;
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     // testReadAll returns only at EOF, so each of these proves a close.
     for ([_][]const u8{
@@ -1368,7 +1316,7 @@ test "http_conn: at the cap the longest-idle connection makes room" {
     defer fx.deinit(alloc);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "first" });
     fx.loop.engine.connection_limit = 2;
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     const request = "GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n";
     var old = try test_http.connect(io, fx.port);
@@ -1409,7 +1357,7 @@ test "http_conn: first-time gzip runs on the worker, and twice at once is safe" 
     defer alloc.free(page);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "page.html", .data = page });
     fx.srv.html_injection = try alloc.dupe(u8, "<script>injected()</script>");
-    try fx.loop.run();
+    try fx.loop.startThread();
 
     const request = "GET /a.js HTTP/1.1\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n";
     var one = try test_http.connect(io, fx.port);
@@ -1452,9 +1400,10 @@ test "http_conn: a client vanishing mid-upload leaves the file alone and no temp
     defer srv.deinit();
     var route: GrantRoute = .{ .fg = fg };
     try srv.use(&route, GrantRoute.handle);
-    const loop = try TestLoop.start(alloc, io, srv);
+    const loop = try EventLoop.init(alloc, io, srv, null);
+    loop.engine.worker.stack_size = worker_mod.test_stack_size;
     defer loop.stopAndDestroy();
-    try loop.run();
+    try loop.startThread();
 
     const chunk = try alloc.alloc(u8, 3 * write_chunk_bytes + 5);
     defer alloc.free(chunk);

@@ -14,9 +14,9 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const bridge_wire = @import("../bridge/wire.zig");
 const server_mod = @import("../server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
+const EventLoop = @import("../server/event_loop.zig").EventLoop;
 const wrapper_mod = @import("../browser/wrapper.zig");
 const log_mod = @import("../util/log.zig");
 const socket_mod = @import("../net/socket.zig");
@@ -27,9 +27,6 @@ const idle_mod = @import("idle.zig");
 const socket_util = @import("socket_util.zig");
 const cdp_host_mod = @import("cdp_host.zig");
 const CdpHost = cdp_host_mod.CdpHost;
-const ws_conn_mod = @import("ws_conn.zig");
-const WsConn = ws_conn_mod.WsConn;
-const http_conn = @import("http_conn.zig");
 const apps_mod = @import("hosted_app.zig");
 const launch_mod = @import("launch.zig");
 const windows_mod = @import("windows.zig");
@@ -45,6 +42,10 @@ pub const WORKER_STACK_SIZE: usize = 512 * 1024;
 
 pub const Options = struct {
     socket_path: ?[]const u8 = null,
+    /// When false, no Unix control socket is opened (single-app mode).
+    control_socket: bool = true,
+    /// When true, exit as soon as the last open window closes (no idle wait).
+    exit_on_last_window: bool = false,
     port: u16 = 0,
     idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS,
     profile_dir: ?[]const u8 = null,
@@ -88,24 +89,22 @@ pub const Daemon = struct {
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     options: Options,
-    paths: socket_util.RuntimePaths,
+    paths: ?socket_util.RuntimePaths = null,
     profile_dir: []u8,
     browser_wrapper_argv: ?[][]const u8 = null,
     browser_args_argv: ?[][]const u8 = null,
 
     http_server: *BridgeHttpServer,
     http_port: u16,
-    http_listen_fd: platform.Handle = platform.invalid_handle,
     control_fd: platform.Handle = platform.invalid_handle,
-    /// Wakes the poll loop from native worker threads (eventfd on Linux,
-    /// self-pipe elsewhere; see platform/event.zig).
-    wake: platform.event.WakeSignal = .{},
 
     cdp: CdpHost,
-    /// Non-blocking HTTP connections and the save worker (http_conn.zig).
-    http: http_conn.Engine,
+    /// Shared non-blocking HTTP/WebSocket event loop (server/event_loop.zig).
+    loop: *EventLoop,
 
     // All state below is owned exclusively by the single event-loop thread.
+    /// Set in single-app mode (`App`): handles `localhost:<port>` / `127.0.0.1:<port>`.
+    single_app: ?*DaemonApp = null,
     apps_by_slug: std.StringHashMap(*DaemonApp),
     apps_by_config: std.StringHashMap(*DaemonApp),
     target_to_slug: std.StringHashMap([]u8),
@@ -114,15 +113,15 @@ pub const Daemon = struct {
     pending_windows: std.ArrayList(*PendingWindow) = .empty,
     external_windows: std.ArrayList(ExternalWindow) = .empty,
     helper_pids: std.ArrayList(platform.process.Pid) = .empty,
-    ws_conns: std.ArrayList(*WsConn) = .empty,
-    next_conn_id: u64 = 1,
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
     next_grant_scope: u64 = 1,
     started_at_ms: i64,
+    had_window: bool = false,
     stop_requested: bool = false,
 
+    pub const attachSingleApp = apps_mod.attachSingleApp;
     pub const getOrLoadApp = apps_mod.getOrLoadApp;
     pub const detachApp = apps_mod.detachApp;
     pub const reapPendingUnloads = apps_mod.reapPendingUnloads;
@@ -138,6 +137,7 @@ pub const Daemon = struct {
     pub const advancePendingLaunch = launch_mod.advancePendingLaunch;
     pub const computeWindowIdentity = launch_mod.computeWindowIdentity;
     pub const finishPendingLaunch = launch_mod.finishPendingLaunch;
+    pub const launchAttachedApp = launch_mod.launchAttachedApp;
     pub const handleLaunch = launch_mod.handleLaunch;
     pub const writeBestEffort = windows_mod.writeBestEffort;
     pub const sendClosedAndClose = windows_mod.sendClosedAndClose;
@@ -159,9 +159,20 @@ pub const Daemon = struct {
         const io = process_init.io;
         time_mod.setIo(io);
 
-        var paths = try socket_util.resolveRuntimePaths(allocator, process_init.environ_map, options.socket_path);
-        errdefer paths.deinit(allocator);
-        try socket_util.ensurePrivateDir(allocator, io, paths.dir);
+        var paths: ?socket_util.RuntimePaths = null;
+        errdefer if (paths) |*p| p.deinit(allocator);
+        var control_fd: platform.Handle = platform.invalid_handle;
+        errdefer if (platform.handle.isValid(control_fd)) {
+            platform.handle.close(control_fd);
+            if (paths) |*p| socket_util.unlinkQuiet(allocator, p.socket);
+        };
+
+        if (options.control_socket) {
+            paths = try socket_util.resolveRuntimePaths(allocator, process_init.environ_map, options.socket_path);
+            try socket_util.ensurePrivateDir(allocator, io, paths.?.dir);
+            control_fd = try socket_util.listenControl(allocator, paths.?.socket);
+            platform.handle.setNonBlocking(control_fd);
+        }
 
         const profile_dir = blk: {
             if (options.profile_dir) |pd| break :blk try allocator.dupe(u8, pd);
@@ -174,15 +185,6 @@ pub const Daemon = struct {
 
         const browser_args_argv = try wrapper_mod.parseArgsFromEnv(allocator, process_init.environ_map, options.browser_args);
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
-
-        const control_fd = try socket_util.listenControl(allocator, paths.socket);
-        errdefer {
-            platform.handle.close(control_fd);
-            socket_util.unlinkQuiet(allocator, paths.socket);
-        }
-
-        var wake = try platform.event.WakeSignal.init();
-        errdefer wake.deinit();
 
         // A stable port keeps each app's origin, and so its stored data,
         // across daemon restarts. Derived from the profile the data is in.
@@ -197,13 +199,13 @@ pub const Daemon = struct {
             log_mod.logger.warn("[daemon] Port {d} is taken; using {d}. Pages get new origins and will not see stored data until it is free again.", .{ preferred_port, http_server.port });
         }
 
+        const loop = try EventLoop.init(allocator, io, http_server, null);
+        errdefer loop.stopAndDestroy();
+
         const self = try allocator.create(Daemon);
         errdefer allocator.destroy(self);
 
         const now = time_mod.milliTimestamp();
-        const http_listen_fd = http_server.listener.?.server.socket.handle;
-        platform.handle.setNonBlocking(http_listen_fd);
-        platform.handle.setNonBlocking(control_fd);
 
         self.* = .{
             .allocator = allocator,
@@ -216,11 +218,9 @@ pub const Daemon = struct {
             .browser_args_argv = browser_args_argv,
             .http_server = http_server,
             .http_port = http_server.port,
-            .http_listen_fd = http_listen_fd,
             .control_fd = control_fd,
-            .wake = wake,
             .cdp = undefined,
-            .http = undefined,
+            .loop = loop,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
@@ -238,11 +238,6 @@ pub const Daemon = struct {
             .on_target_info = onTargetInfo,
         });
 
-        self.http = try http_conn.Engine.init(allocator, io, http_server, self, onWorkerNotify);
-        errdefer self.http.deinit();
-        self.http.released_ctx = self;
-        self.http.released_fn = onHttpSocketReleased;
-
         try http_server.use(self, daemonRouterMiddleware);
 
         const server_origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{self.http_port});
@@ -252,56 +247,21 @@ pub const Daemon = struct {
         return self;
     }
 
-    pub fn onWorkerNotify(ctx: ?*anyopaque) void {
-        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
-        self.wake.signal();
-    }
-
-    pub fn onWsUpgrade(
-        ctx: ?*anyopaque,
-        bridge: *BridgeServer,
-        fd: platform.Handle,
-        leftover: []const u8,
-    ) void {
-        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
-        const conn_id = self.next_conn_id;
-        self.next_conn_id += 1;
-        const conn = WsConn.init(self.allocator, conn_id, fd, leftover, bridge) catch {
-            platform.handle.close(fd);
-            return;
-        };
-        self.ws_conns.append(self.allocator, conn) catch {
-            conn.deinit();
-            return;
-        };
-        // The 101 head is still in the HTTP connection's output; frames that
-        // arrived with it are processed in `onHttpSocketReleased`, after it.
-    }
-
-    /// The HTTP connection on `fd` was upgraded to a WebSocket: send the 101
-    /// head first, then process frames that arrived with the request.
-    pub fn onHttpSocketReleased(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
-        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
-        for (self.ws_conns.items) |conn| {
-            if (conn.fd != fd or conn.closed) continue;
-            conn.queueRawEncoded(pending) catch {
-                conn.closed = true;
-                return;
-            };
-            conn.processBufferedFrames();
-            return;
-        }
-        // Not found: `onWsUpgrade` failed and already closed `fd`.
-    }
-
     pub fn run(self: *Daemon) !void {
         global_stop_requested.store(false, .release);
         platform.process.installStopHandler(&global_stop_requested);
 
-        log_mod.logger.info(
-            "Aerogel daemon listening (pid={d}, socket={s}, http=127.0.0.1:{d}, idleTimeoutMs={d}, mode=event-loop)",
-            .{ platform.process.currentPid(), self.paths.socket, self.http_port, self.options.idle_timeout_ms },
-        );
+        if (self.paths) |*p| {
+            log_mod.logger.info(
+                "Aerogel daemon listening (pid={d}, socket={s}, http=127.0.0.1:{d}, idleTimeoutMs={d}, mode=event-loop)",
+                .{ platform.process.currentPid(), p.socket, self.http_port, self.options.idle_timeout_ms },
+            );
+        } else {
+            log_mod.logger.info(
+                "Aerogel listening (pid={d}, http=127.0.0.1:{d}, mode=single-app)",
+                .{ platform.process.currentPid(), self.http_port },
+            );
+        }
 
         const POLL = platform.event.POLL;
         const pollFd = platform.event.pollFd;
@@ -310,24 +270,30 @@ pub const Daemon = struct {
 
         while (!self.stop_requested and !global_stop_requested.load(.acquire)) {
             self.flushBridgeQueues();
-            self.reapClosedWsConns();
             self.reapPendingUnloads();
             self.reapHelperPids();
             self.sweepPendingLaunches();
             self.sweepPendingWindows();
-            self.http.sweep();
+            self.loop.sweep();
 
             const now = time_mod.milliTimestamp();
-            if (self.pending_launches.items.len == 0 and self.pending_windows.items.len == 0 and self.idle_timer.shouldExit(now)) {
-                log_mod.logger.info("Idle timeout reached with no open windows; exiting cleanly", .{});
-                break;
+            if (self.pending_launches.items.len == 0 and self.pending_windows.items.len == 0) {
+                if (self.options.exit_on_last_window) {
+                    if (self.had_window and self.idle_timer.active_windows == 0) {
+                        log_mod.logger.info("Last window closed; exiting cleanly", .{});
+                        break;
+                    }
+                } else if (self.idle_timer.shouldExit(now)) {
+                    log_mod.logger.info("Idle timeout reached with no open windows; exiting cleanly", .{});
+                    break;
+                }
             }
 
             pollfds.clearRetainingCapacity();
-            // Fixed slots: 0=control, 1=http, 2=wake, optional cdp_read_fd.
-            try pollfds.append(self.allocator, pollFd(self.control_fd, POLL.IN));
-            try pollfds.append(self.allocator, pollFd(self.http_listen_fd, POLL.IN));
-            try pollfds.append(self.allocator, pollFd(self.wake.pollHandle(), POLL.IN));
+            // Fixed slots: 0=control (optional), 1=http, 2=wake, optional cdp_read_fd.
+            try pollfds.append(self.allocator, pollFd(self.control_fd, if (platform.handle.isValid(self.control_fd)) POLL.IN else 0));
+            try pollfds.append(self.allocator, pollFd(self.loop.listenHandle(), POLL.IN));
+            try pollfds.append(self.allocator, pollFd(self.loop.wakeHandle(), POLL.IN));
 
             const cdp_idx: ?usize = if (self.cdp.readFd()) |cfd| blk: {
                 const idx = pollfds.items.len;
@@ -335,13 +301,7 @@ pub const Daemon = struct {
                 break :blk idx;
             } else null;
 
-            const ws_start = pollfds.items.len;
-            for (self.ws_conns.items) |conn| {
-                var ev: i16 = POLL.IN;
-                if (conn.hasPendingWrite()) ev |= POLL.OUT;
-                try pollfds.append(self.allocator, pollFd(conn.fd, ev));
-            }
-            try self.http.appendPollFds(&pollfds, self.allocator);
+            try self.loop.appendPollFds(&pollfds);
 
             const pw_start = pollfds.items.len;
             const pw_count = self.pending_windows.items.len;
@@ -370,33 +330,12 @@ pub const Daemon = struct {
 
             // 1. Wake signal (worker thread finished call or enqueued topic message).
             if ((pollfds.items[2].revents & POLL.IN) != 0) {
-                self.wake.drain();
+                self.loop.drainWake();
                 self.flushBridgeQueues();
-                self.http.onWake();
             }
 
-            // 2. WebSocket connections.
-            const ws_count = self.ws_conns.items.len;
-            var wi: usize = 0;
-            while (wi < ws_count and ws_start + wi < pollfds.items.len) : (wi += 1) {
-                const rev = pollfds.items[ws_start + wi].revents;
-                if (rev == 0) continue;
-                const conn = self.ws_conns.items[wi];
-                if ((rev & (POLL.ERR | POLL.HUP | POLL.NVAL)) != 0) {
-                    if ((rev & POLL.IN) != 0) conn.onReadable();
-                    conn.closed = true;
-                    continue;
-                }
-                if ((rev & POLL.IN) != 0) conn.onReadable();
-                if ((rev & POLL.OUT) != 0) conn.flushWritable();
-            }
-
-            // 3. HTTP connections advance one step each (never block), then
-            //    newly queued connections are accepted.
-            self.http.processReady(pollfds.items);
-            if ((pollfds.items[1].revents & POLL.IN) != 0) {
-                self.http.acceptReady();
-            }
+            // 2. WebSocket and HTTP connections.
+            self.loop.processReady(pollfds.items, (pollfds.items[1].revents & POLL.IN) != 0);
 
             // 4. External/pending window control connections.
             self.processPendingWindowPolls(pollfds.items, pw_start, pw_count);
@@ -411,7 +350,7 @@ pub const Daemon = struct {
             }
 
             // 6. Control Unix socket.
-            if ((pollfds.items[0].revents & POLL.IN) != 0) {
+            if (platform.handle.isValid(self.control_fd) and (pollfds.items[0].revents & POLL.IN) != 0) {
                 while (true) {
                     const client_fd = platform.ipc.accept(self.control_fd) orelse break;
                     self.handleControlClient(client_fd);
@@ -428,59 +367,7 @@ pub const Daemon = struct {
 
         var it = self.apps_by_slug.valueIterator();
         while (it.next()) |app_ptr| {
-            const br = app_ptr.*.bridge;
-
-            frames.clearRetainingCapacity();
-            br.outbox.drainFrames(&frames);
-            for (frames.items) |f| {
-                defer self.allocator.free(f.data);
-                for (self.ws_conns.items) |conn| {
-                    if (conn.closed or !conn.authenticated or conn.bridge != br) continue;
-                    if (f.conn_id == 0 or conn.id == f.conn_id) {
-                        conn.queueFrame(.binary, f.data) catch {
-                            conn.closed = true;
-                        };
-                    }
-                }
-            }
-
-            msgs.clearRetainingCapacity();
-            br.outbox.drainMessages(&msgs);
-            for (msgs.items) |m| {
-                defer br.outbox.freeMessage(m);
-                const frame = bridge_wire.encodeMessage(self.allocator, m.topic, m.data) catch continue;
-                defer self.allocator.free(frame);
-                for (self.ws_conns.items) |conn| {
-                    if (conn.closed or !conn.authenticated or conn.bridge != br) continue;
-                    conn.queueFrame(.binary, frame) catch {
-                        conn.closed = true;
-                    };
-                }
-            }
-        }
-    }
-
-    pub fn reapClosedWsConns(self: *Daemon) void {
-        var i: usize = 0;
-        while (i < self.ws_conns.items.len) {
-            if (self.ws_conns.items[i].closed) {
-                const conn = self.ws_conns.swapRemove(i);
-                conn.deinit();
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    pub fn closeConnsForBridge(self: *Daemon, br: *BridgeServer) void {
-        var i: usize = 0;
-        while (i < self.ws_conns.items.len) {
-            if (self.ws_conns.items[i].bridge == br) {
-                const conn = self.ws_conns.swapRemove(i);
-                conn.deinit();
-            } else {
-                i += 1;
-            }
+            self.loop.flushBridge(app_ptr.*.bridge, &frames, &msgs);
         }
     }
 
@@ -492,6 +379,11 @@ pub const Daemon = struct {
     ) anyerror!void {
         _ = next;
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
+        if (self.single_app) |app| {
+            if (origin_mod.routeHostToSlug(req.header("Host"), self.http_port, true) == null) {
+                return app.sub_server.dispatch(req, res);
+            }
+        }
         return dispatchByHost(self.http_port, &self.apps_by_slug, req, res);
     }
 
@@ -599,6 +491,7 @@ pub const Daemon = struct {
         self.failAllPendingWindows("browser_disconnected", "Chromium disconnected while opening window");
         self.closeAllExternalWindows();
         self.idle_timer.onAllWindowsLost(now);
+        if (self.options.exit_on_last_window) self.had_window = true;
     }
 
     pub fn onCdpResponse(ctx: *anyopaque, id: u32, raw_json: []const u8) void {
@@ -780,7 +673,7 @@ pub const Daemon = struct {
             platform.handle.close(self.control_fd);
             self.control_fd = platform.invalid_handle;
         }
-        socket_util.unlinkQuiet(allocator, self.paths.socket);
+        if (self.paths) |*p| socket_util.unlinkQuiet(allocator, p.socket);
 
         self.failAllPendingLaunches("daemon_shutdown", "Daemon shutting down");
         self.pending_launches.deinit(allocator);
@@ -791,10 +684,8 @@ pub const Daemon = struct {
         self.helper_pids.deinit(allocator);
         self.cdp.deinit();
 
-        for (self.ws_conns.items) |conn| conn.deinit();
-        self.ws_conns.deinit(allocator);
-        // Before apps go: finishes an in-flight save and frees upload jobs.
-        self.http.deinit();
+        // Before apps go: closes WebSockets, finishes in-flight saves and frees upload jobs.
+        self.loop.stopAndDestroy();
 
         self.reapPendingUnloads();
 
@@ -820,11 +711,10 @@ pub const Daemon = struct {
         self.target_to_slug.deinit();
 
         self.http_server.deinit();
-        self.wake.deinit();
         if (self.browser_wrapper_argv) |w| wrapper_mod.freeArgv(allocator, w);
         if (self.browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
         allocator.free(self.profile_dir);
-        self.paths.deinit(allocator);
+        if (self.paths) |*p| p.deinit(allocator);
         allocator.destroy(self);
     }
 };

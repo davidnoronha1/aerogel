@@ -15,11 +15,9 @@ const platform = @import("../platform/platform.zig");
 const files_mod = @import("../files/grants.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const WebSocket = @import("../net/websocket.zig").WebSocket;
 const js_api = @import("../browser/js_api.zig");
 
 const arena_retain_limit: usize = 32 * 1024;
-const upload_chunk_bytes: usize = 256 * 1024;
 const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
 const gzip_cache_max_entry_bytes: usize = 2 * 1024 * 1024;
 
@@ -330,8 +328,6 @@ pub const BridgeHttpServer = struct {
     assets: AssetSource,
     allowed_roots: std.array_list.Managed([]const u8),
     listener: ?Listener = null,
-    running: bool = false,
-    tasks: std.Io.Group = .init,
     middlewares: std.array_list.Managed(Middleware),
     defaults_added: bool = false,
     bridge: ?*BridgeServer,
@@ -422,7 +418,6 @@ pub const BridgeHttpServer = struct {
             .assets = owned_assets,
             .allowed_roots = allowed_roots,
             .listener = listener,
-            .running = options.listen,
             .middlewares = std.array_list.Managed(Middleware).init(allocator),
             .bridge = options.bridge,
             .ws_handoff = options.ws_handoff,
@@ -436,7 +431,7 @@ pub const BridgeHttpServer = struct {
         return self;
     }
 
-    /// Update the server origin. Must be called before `run()` starts worker threads.
+    /// Update the server origin. Must be called before `EventLoop.startThread()` starts serving.
     pub fn setOrigin(self: *BridgeHttpServer, new_origin: []const u8) !void {
         const duped = try self.allocator.dupe(u8, new_origin);
         errdefer self.allocator.free(duped);
@@ -460,7 +455,6 @@ pub const BridgeHttpServer = struct {
     }
 
     pub fn deinit(self: *BridgeHttpServer) void {
-        self.stop();
         self.closeListener();
         if (self.shim) |s| s.deinit(self.allocator);
         if (self.html_injection) |h| self.allocator.free(h);
@@ -491,36 +485,11 @@ pub const BridgeHttpServer = struct {
     }
 
     pub fn start(self: *BridgeHttpServer) !void {
-        if (self.running) return;
-        self.closeListener();
+        if (self.listener != null) return;
         const listener = try Listener.bindAndListenWithFallback(self.io, self.port);
         self.listener = listener;
         self.port = listener.port;
-        self.running = true;
         log_mod.logger.info("HTTP server listening on http://127.0.0.1:{d}", .{self.port});
-    }
-
-    pub fn stop(self: *BridgeHttpServer) void {
-        if (!self.running) return;
-        self.running = false;
-        // Wake up accept() if blocked. The shutdown is what works on Linux: the
-        // calling thread may be sandboxed with TCP connect denied (App.wait
-        // applies Landlock to the thread that later runs deinit), and close(2)
-        // does not wake a blocked accept. The connect covers the other OSes.
-        // The handle stays open until deinit/start, so the accept thread never
-        // sees a closed descriptor.
-        if (self.listener) |*l| {
-            platform.handle.shutdownListener(l.server.socket.handle);
-            if (Socket.connect(self.io, "127.0.0.1", self.port)) |sock| {
-                sock.close(self.io);
-            } else |_| {}
-        }
-
-        // Close the pages' WebSockets so that their worker loops terminate.
-        if (self.bridge) |b| b.closeAllConnections();
-
-        // Cancel and await all concurrent tasks in the group
-        self.tasks.cancel(self.io);
     }
 
     // ---------------------------------------------------------------------
@@ -558,35 +527,6 @@ pub const BridgeHttpServer = struct {
         if (self.defaults_added) return;
         try self.use(self, staticMiddleware);
         self.defaults_added = true;
-    }
-
-    pub fn run(self: *BridgeHttpServer) !void {
-        while (self.running) {
-            const listener = if (self.listener) |*l| l else break;
-            const sock = listener.accept(self.io) catch |err| {
-                if (!self.running) break;
-                log_mod.logger.warn("accept error: {any}", .{err});
-                continue;
-            };
-
-            if (!self.running) {
-                sock.close(self.io);
-                break;
-            }
-
-            self.tasks.concurrent(self.io, handleConnectionWorker, .{ self, sock }) catch {
-                self.handleConnection(sock) catch {};
-                continue;
-            };
-        }
-    }
-
-    fn handleConnectionWorker(self: *BridgeHttpServer, sock: Socket) void {
-        if (!self.running) {
-            sock.close(self.io);
-            return;
-        }
-        self.handleConnection(sock) catch {};
     }
 
     fn acquireRequestArena(self: *BridgeHttpServer) std.heap.ArenaAllocator {
@@ -667,132 +607,6 @@ pub const BridgeHttpServer = struct {
         self.gzip_cache_bytes += val.len;
     }
 
-    pub fn handleConnection(self: *BridgeHttpServer, sock: Socket) !void {
-        var close_socket = true;
-        defer {
-            if (close_socket) sock.close(self.io);
-        }
-
-        var read_buf: [16 * 1024]u8 = undefined;
-        var write_buf: [16 * 1024]u8 = undefined;
-        var sock_reader = sock.stream.reader(self.io, &read_buf);
-        var sock_writer = sock.stream.writer(self.io, &write_buf);
-        var http_server = std.http.Server.init(&sock_reader.interface, &sock_writer.interface);
-
-        var http_req = http_server.receiveHead() catch |err| {
-            const reply = switch (err) {
-                error.HttpHeadersOversize => "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                error.HttpConnectionClosing, error.HttpRequestTruncated => return,
-                else => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            };
-            sock.writeAll(self.io, reply) catch {};
-            return;
-        };
-
-        var req_arena_state = self.acquireRequestArena();
-        defer self.releaseRequestArena(&req_arena_state);
-        const req_arena = req_arena_state.allocator();
-
-        const raw_url = http_req.head.target;
-        const method = @tagName(http_req.head.method);
-        log_mod.logger.debug("[HTTP] {s} {s}", .{ method, raw_url });
-
-        const path_end = std.mem.indexOfScalar(u8, raw_url, '?') orelse raw_url.len;
-        const raw_path = raw_url[0..path_end];
-        const query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "";
-        const decoded_path = try decodeUrlPath(req_arena, raw_path);
-
-        // Stream PUT /_aerogel/file/* directly in bounded chunks instead of buffering up to 8 MB.
-        const defer_body = http_req.head.method == .PUT and std.mem.startsWith(u8, decoded_path, files_mod.FilePathPrefix);
-
-        const max_body_len: usize = 8 * 1024 * 1024;
-        if (!defer_body) {
-            if (http_req.head.content_length) |len| {
-                if (len > @as(u64, max_body_len)) {
-                    http_req.respond("", .{
-                        .status = .payload_too_large,
-                        .keep_alive = false,
-                    }) catch {};
-                    return;
-                }
-            }
-        }
-
-        const has_body = http_req.head.transfer_encoding != .none or (http_req.head.content_length orelse 0) > 0;
-        // Copy head_buffer when reading a body now or later (reading may overwrite read_buf).
-        const headers = if ((has_body or defer_body) and http_req.head.method != .HEAD)
-            try req_arena.dupe(u8, http_req.head_buffer)
-        else
-            http_req.head_buffer;
-
-        var body: []const u8 = "";
-        var owned_body: ?[]u8 = null;
-        defer if (owned_body) |b| self.allocator.free(b);
-
-        if (!defer_body and has_body and http_req.head.method != .HEAD) {
-            var body_transfer_buf: [4096]u8 = undefined;
-            const body_reader = http_req.readerExpectContinue(&body_transfer_buf) catch |err| switch (err) {
-                error.HttpExpectationFailed => {
-                    http_req.respond("", .{
-                        .status = .expectation_failed,
-                        .keep_alive = false,
-                    }) catch {};
-                    return;
-                },
-                error.WriteFailed => return error.WriteFailed,
-            };
-            const body_data = body_reader.allocRemaining(self.allocator, .limited(max_body_len)) catch |err| switch (err) {
-                error.StreamTooLong => {
-                    http_req.respond("", .{
-                        .status = .payload_too_large,
-                        .keep_alive = false,
-                    }) catch {};
-                    return;
-                },
-                error.ReadFailed => return error.ReadFailed,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            owned_body = body_data;
-            body = body_data;
-        }
-
-        var req = Request{
-            .server = self,
-            .arena = req_arena,
-            .method = method,
-            .raw_url = raw_url,
-            .path = decoded_path,
-            .query = query,
-            .headers = headers,
-            .body = body,
-            .body_deferred = defer_body,
-            .http = &http_req,
-        };
-        var res = Response{
-            .server = self,
-            .arena = req_arena,
-            .http = &http_req,
-            .sock = sock,
-        };
-
-        self.handle(&req, &res);
-        var gzip: ?*GzipJob = null;
-        defer if (gzip) |job| job.destroy();
-        if (res.deferred == .gzip) {
-            const job = res.deferred.gzip;
-            gzip = job;
-            job.run(self.io);
-            res = .{ .server = self, .arena = req_arena, .http = &http_req, .sock = sock, .gzipped = job };
-            self.handle(&req, &res);
-        }
-        self.finishDeferred(&req, &res) catch |err| {
-            log_mod.logger.debug("[HTTP] transfer failed: {any}", .{err});
-        };
-        if (res.socket_released) {
-            close_socket = false;
-        }
-    }
-
     // ---------------------------------------------------------------------
     // Bridge routes
     // ---------------------------------------------------------------------
@@ -843,6 +657,11 @@ pub const BridgeHttpServer = struct {
             return res.send(403, "text/plain; charset=utf-8", "Forbidden");
         }
 
+        const handoff = self.ws_handoff orelse {
+            log_mod.logger.warn("Rejected bridge WebSocket upgrade without ws_handoff configured", .{});
+            return res.send(501, "text/plain; charset=utf-8", "WebSocket handoff not configured");
+        };
+
         log_mod.logger.debug("[HTTP] 101 Switching Protocols: WebSocket connected on {s}", .{req.raw_url});
         var std_ws = try res.http.respondWebSocket(.{ .key = key });
         try std_ws.flush();
@@ -850,10 +669,7 @@ pub const BridgeHttpServer = struct {
         res.socket_released = true;
 
         const leftover = std_ws.input.buffered();
-        if (self.ws_handoff) |h| return h.callback(h.ctx, bridge, res.sock.stream.socket.handle, leftover);
-        var ws = try WebSocket.fromUpgraded(self.allocator, self.io, res.sock, leftover);
-        defer ws.deinit();
-        try bridge.handleWebSocketConnection(&ws);
+        handoff.callback(handoff.ctx, bridge, res.sock.stream.socket.handle, leftover);
     }
 
     fn pageOriginAllowed(self: *const BridgeHttpServer, origin: ?[]const u8, strict: bool) bool {
@@ -1216,48 +1032,6 @@ pub const BridgeHttpServer = struct {
             res.send(404, "text/plain; charset=utf-8", "Not Found") catch {};
         }
     }
-
-    /// Standalone mode: finish `res.deferred` on this thread.
-    fn finishDeferred(self: *BridgeHttpServer, req: *Request, res: *Response) !void {
-        const out = req.http.server.out;
-        switch (res.deferred) {
-            .none => {},
-            .gzip => unreachable, // run and replayed by the caller
-            .file => |f| {
-                const file: std.Io.File = .{ .handle = f.handle, .flags = .{ .nonblocking = false } };
-                defer file.close(self.io);
-                var buf: [16 * 1024]u8 = undefined;
-                var reader = file.reader(self.io, &buf);
-                try reader.seekTo(f.offset);
-                const sent = try out.sendFileAll(&reader, .limited64(f.length));
-                if (sent != f.length) return error.UnexpectedEof;
-                try out.flush();
-            },
-            .upload => |up| {
-                defer up.destroy();
-                const scratch = try self.allocator.alloc(u8, upload_chunk_bytes);
-                defer self.allocator.free(scratch);
-                if (up.needsWorker()) up.runBlocking(scratch);
-                if (up.stage == .receive) {
-                    if (!req.body_deferred) {
-                        up.writeBody(req.body);
-                    } else if (req.http.head.transfer_encoding != .none or (req.http.head.content_length orelse 0) > 0) {
-                        var transfer_buf: [16 * 1024]u8 = undefined;
-                        const body = try req.http.readerExpectContinue(&transfer_buf);
-                        while (up.stage == .receive) {
-                            const n = try body.readSliceShort(scratch);
-                            if (n == 0) break;
-                            up.writeBody(scratch[0..n]);
-                        }
-                    }
-                    up.finishBody();
-                    up.runBlocking(scratch);
-                }
-                try up.writeResponse(out, false);
-                try out.flush();
-            },
-        }
-    }
 };
 
 test {
@@ -1331,42 +1105,26 @@ test "bridge_http_server: injectShim inserts the configured markup after <head>"
     try std.testing.expect(std.mem.indexOf(u8, injected, "<head><script src=\"/x.js\"></script><title>") != null);
 }
 
-test "bridge_http_server: stop wakes accept from a thread sandboxed against TCP connect" {
-    // Regression: standalone App.deinit runs on the Landlocked main thread, so
-    // the loopback wake-up connect was denied and the process never exited.
+test "bridge_http_server: EventLoop stops cleanly from a thread sandboxed against TCP connect" {
+    // Regression: App.deinit runs on the Landlocked main thread, so waking the
+    // server loop must not rely on a loopback TCP connect.
     if (platform.sandbox.abiVersion() < 4) return error.SkipZigTest;
     const io = std.testing.io;
     const server = try BridgeHttpServer.init(std.testing.allocator, io, .{ .origin = "http://localhost", .assets = .{ .disk = "." } });
     defer server.deinit();
 
-    const Ctx = struct {
-        server: *BridgeHttpServer,
-        returned: std.atomic.Value(bool) = .init(false),
-        fn serve(ctx: *@This()) void {
-            ctx.server.run() catch {};
-            ctx.returned.store(true, .release);
-        }
-        fn stopSandboxed(ctx: *@This()) void {
+    const EventLoop = @import("event_loop.zig").EventLoop;
+    const loop = try EventLoop.init(std.testing.allocator, io, server, null);
+    try loop.startThread();
+
+    const Stopper = struct {
+        fn run(l: *EventLoop) void {
+            defer l.stopAndDestroy();
             _ = platform.sandbox.apply(.{ .read_paths = &.{"/"} }) catch return;
-            ctx.server.stop();
         }
     };
-    var ctx: Ctx = .{ .server = server };
-    const serving = try std.Thread.spawn(.{}, Ctx.serve, .{&ctx});
-    const time = @import("../util/time.zig");
-    time.setIo(io);
-    time.sleepMs(50); // let it block in accept
-    const stopper = try std.Thread.spawn(.{}, Ctx.stopSandboxed, .{&ctx});
+    const stopper = try std.Thread.spawn(.{}, Stopper.run, .{loop});
     stopper.join();
-    var waited_ms: u32 = 0;
-    while (!ctx.returned.load(.acquire) and waited_ms < 2000) : (waited_ms += 10) time.sleepMs(10);
-    const woke = ctx.returned.load(.acquire);
-    // Unstick a failed run from this (unsandboxed) thread so the test can end.
-    if (!woke) {
-        if (Socket.connect(io, "127.0.0.1", server.port)) |sock| sock.close(io) else |_| {}
-    }
-    serving.join();
-    try std.testing.expect(woke);
 }
 
 test "bridge_http_server: default middleware is the file server only" {

@@ -80,7 +80,7 @@ pub const Config = struct {
     port: u16 = 8080,
     appDirectory: ?[]const u8 = null,
     launchBrowser: bool = true,
-    browser: []const u8 = "auto", // auto|chrome|firefox — validated
+    browser: []const u8 = "auto", // auto|chrome — validated
     loadLibrary: ?[]const []const u8 = null,
     package: ?[]const u8 = null,
     performInstallOnFirstRun: bool = false,
@@ -291,8 +291,7 @@ pub const Config = struct {
 
     pub fn validate(self: *const Config) !void {
         if (!std.mem.eql(u8, self.browser, "auto") and
-            !std.mem.eql(u8, self.browser, "chrome") and
-            !std.mem.eql(u8, self.browser, "firefox"))
+            !std.mem.eql(u8, self.browser, "chrome"))
         {
             return error.InvalidBrowser;
         }
@@ -395,7 +394,7 @@ test "config: launch.grantArgFiles defaults to none and merges variants" {
 test "config round-trip json" {
     const alloc = std.testing.allocator;
     var cfg = try Config.fromSlice(alloc, null,
-        \\{"appId":"rt","port":9000,"browser":"firefox","autoRun":"bun run dev"}
+        \\{"appId":"rt","port":9000,"browser":"chrome","autoRun":"bun run dev"}
     , null, null);
     defer cfg.deinit();
     try std.testing.expectEqualStrings("bun run dev", cfg.autoRun.?);
@@ -417,8 +416,8 @@ test "config variants merged" {
         \\    "package": {
         \\      "appDirectory": "./dist"
         \\    },
-        \\    "firefox": {
-        \\      "browser": "firefox",
+        \\    "chrome": {
+        \\      "browser": "chrome",
         \\      "port": 3001
         \\    }
         \\  }
@@ -440,12 +439,12 @@ test "config variants merged" {
         try std.testing.expectEqualStrings("auto", cfg.browser);
         try std.testing.expectEqual(@as(u16, 3000), cfg.port);
     }
-    // Firefox variant
+    // Chrome variant
     {
-        var cfg = try Config.fromSlice(alloc, null, json, null, "firefox");
+        var cfg = try Config.fromSlice(alloc, null, json, null, "chrome");
         defer cfg.deinit();
         try std.testing.expectEqualStrings(".", cfg.appDirectory.?);
-        try std.testing.expectEqualStrings("firefox", cfg.browser);
+        try std.testing.expectEqualStrings("chrome", cfg.browser);
         try std.testing.expectEqual(@as(u16, 3001), cfg.port);
     }
 }

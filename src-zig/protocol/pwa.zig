@@ -1,5 +1,4 @@
 const std = @import("std");
-const browser_flags = @import("../browser/flags.zig");
 const cdp = @import("cdp.zig");
 const CdpSession = cdp.CdpSession;
 const log_mod = @import("../util/log.zig");
@@ -213,14 +212,6 @@ pub fn formatWindowIdentity(allocator: std.mem.Allocator, app_id: []const u8) ![
     return std.fmt.allocPrint(allocator, "chrome-{s}-Default", .{app_id});
 }
 
-/// The manifest id a page URL installs under: its origin plus "/" (what our installs use).
-pub fn manifestIdForUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
-    const parsed = std.Uri.parse(url) catch return error.InvalidUrl;
-    const host = if (parsed.host) |h| h.percent_encoded else return error.InvalidUrl;
-    if (parsed.port) |p| return std.fmt.allocPrint(allocator, "{s}://{s}:{d}/", .{ parsed.scheme, host, p });
-    return std.fmt.allocPrint(allocator, "{s}://{s}/", .{ parsed.scheme, host });
-}
-
 /// Chromium's app id can be computed (`appIdFromManifestId`), but that hash is a Chromium
 /// internal, so installs also learn the id: the app directory Chromium creates under "Manifest
 /// Resources" is the new one. Learned ids are recorded per manifest id in `aerogel-web-apps.tsv`
@@ -295,91 +286,6 @@ pub fn findInstalledAppId(allocator: std.mem.Allocator, io: std.Io, profile_dir:
         return app_id;
     }
     return null;
-}
-
-/// Perform a silent headless installation of the PWA in Chromium's profile, returning the registered App ID.
-/// Deliberately runs the browser directly without `AEROGEL_BROWSER_WRAPPER`: this short-lived
-/// `--headless=new` run creates no visible window, writes manifest state to disk, and exits.
-pub fn performHeadlessInstall(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    browser_path: []const u8,
-    profile_dir: []const u8,
-    url: []const u8,
-) ![]const u8 {
-    log_mod.logger.info("Performing silent headless PWA installation for {s}", .{url});
-
-    const udir_arg = try std.fmt.allocPrint(allocator, "--user-data-dir={s}", .{profile_dir});
-    defer allocator.free(udir_arg);
-
-    const argv = [_][]const u8{ browser_path, udir_arg } ++ browser_flags.headless_install ++ [_][]const u8{url};
-
-    var spawned = try platform.spawnBrowserWithPipes(allocator, &argv);
-    defer {
-        spawned.kill();
-        _ = spawned.wait() catch {};
-    }
-
-    var session = cdp.CdpSession.initPipe(allocator, spawned.read_fd, spawned.write_fd);
-    defer session.close();
-
-    // Derive manifestId and installUrl
-    const origin = blk: {
-        const parsed = std.Uri.parse(url) catch return error.InvalidUrl;
-        const scheme = parsed.scheme;
-        const host = if (parsed.host) |h| h.percent_encoded else return error.InvalidUrl;
-        const port = parsed.port;
-        var buf: [256]u8 = undefined;
-        const origin_slice = if (port) |p|
-            std.fmt.bufPrint(&buf, "{s}://{s}:{d}", .{ scheme, host, p }) catch return error.BufferTooSmall
-        else
-            std.fmt.bufPrint(&buf, "{s}://{s}", .{ scheme, host }) catch return error.BufferTooSmall;
-        break :blk try allocator.dupe(u8, origin_slice);
-    };
-    defer allocator.free(origin);
-
-    const manifest_id = try resolveManifestId(allocator, origin, "/");
-    defer allocator.free(manifest_id);
-
-    const install_url = try std.fmt.allocPrint(allocator, "{s}/", .{std.mem.trimEnd(u8, origin, "/")});
-    defer allocator.free(install_url);
-
-    // Wait for page to load manifest
-    time_mod.sleepMs(600);
-
-    const before = try listAppDirs(allocator, io, profile_dir);
-    var installed = false;
-    var attempt: usize = 0;
-    while (attempt < 8) : (attempt += 1) {
-        install(&session, manifest_id, install_url) catch |err| {
-            log_mod.logger.warn("Headless PWA install attempt {d} failed: {any}", .{ attempt + 1, err });
-            time_mod.sleepMs(350);
-            continue;
-        };
-        installed = true;
-        log_mod.logger.info("Headless PWA install: succeeded on attempt {d}", .{attempt + 1});
-        break;
-    }
-
-    if (!installed) return error.PwaInstallFailed;
-
-    // Set standalone display mode
-    changeAppUserSettings(&session, manifest_id, .standalone, null) catch {};
-
-    // Wait a brief moment for Chromium to write Manifest Resources to disk
-    time_mod.sleepMs(300);
-
-    spawned.kill();
-    _ = spawned.wait() catch {};
-
-    // The app directory that appeared during this install is the app's id.
-    if (try awaitNewAppId(allocator, io, profile_dir, before)) |app_id| {
-        try recordAppId(allocator, io, profile_dir, manifest_id, app_id);
-        log_mod.logger.info("PWA installed successfully with App ID: {s}", .{app_id});
-        return app_id;
-    }
-
-    return error.AppIdNotFound;
 }
 
 // ============================================================

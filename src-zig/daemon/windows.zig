@@ -334,7 +334,8 @@ pub fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const
     log_mod.logger.info("[daemon] Opening external app window: {s} --user-data-dir={s} --app={s}", .{
         browser_path, self.profile_dir, pw.url,
     });
-    const pid = platform.process.spawnBackground(a, browser_path, &argv, self.paths.log) catch |err| {
+    const log_path = if (self.paths) |*p| p.log else "/dev/null";
+    const pid = platform.process.spawnBackground(a, browser_path, &argv, log_path) catch |err| {
         self.failPendingWindow(pw, "window_open_failed", @errorName(err));
         return;
     };

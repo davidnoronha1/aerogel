@@ -500,7 +500,7 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
-        \\  --variant, -v <name>   config variant to use (e.g. package, firefox, macos, windows)
+        \\  --variant, -v <name>   config variant to use (e.g. package, macos, windows)
         \\  --workingDir <dir>     working directory
         \\  --browserPrefix <str>  custom browser launch prefix
         \\  --browser-wrapper <cmd> run the browser through this argv wrapper (overrides AEROGEL_BROWSER_WRAPPER)
@@ -525,7 +525,6 @@ test {
     _ = @import("net/websocket.zig");
     _ = @import("net/ws_frame.zig");
     _ = @import("protocol/cdp.zig");
-    _ = @import("protocol/bidi.zig");
     _ = @import("protocol/pwa.zig");
     _ = @import("bridge/bridge.zig");
     _ = @import("browser/js_api.zig");

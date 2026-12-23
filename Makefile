@@ -1,4 +1,4 @@
-.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode run-firefox package package-diskspace test clean
+.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode package package-diskspace test clean
 
 all: build
 
@@ -29,9 +29,6 @@ run-demo: run-bridge-demo
 
 run-gsnode: build-native
 	zig build run -- --workingDir gsnode --config aerogel.cfg.json
-
-run-firefox: build-native
-	zig build run -- --workingDir diskspace --config aerogel.cfg.json --variant firefox
 
 package: build-prod
 	$(MAKE) -C demos/bridge_demo build

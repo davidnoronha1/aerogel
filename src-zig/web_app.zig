@@ -18,6 +18,7 @@
 const std = @import("std");
 const browser_flags = @import("browser/flags.zig");
 const server_mod = @import("server/bridge_http_server.zig");
+const EventLoop = @import("server/event_loop.zig").EventLoop;
 const pwa = @import("protocol/pwa.zig");
 const pwa_install = @import("pwa_install.zig");
 const platform = @import("platform/platform.zig");
@@ -63,11 +64,9 @@ fn serveWindow(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, wanted
     }
     const url = try std.fmt.allocPrint(allocator, "http://localhost:{d}/", .{srv.port});
 
-    var serving = try io.concurrent(serveThread, .{srv});
-    defer {
-        srv.stop();
-        _ = serving.await(io);
-    }
+    const loop = try EventLoop.init(allocator, io, srv, null);
+    defer loop.stopAndDestroy();
+    try loop.startThread();
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/SingletonLock", .{profile});
     const log_path = try std.fmt.allocPrint(allocator, "{s}/aerogel-app.log", .{profile});
@@ -85,10 +84,6 @@ fn serveWindow(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, wanted
     };
     while (platform.process.isAlive(holder)) time_mod.sleepMs(500);
     log_mod.logger.info("browser closed; stopping the app server", .{});
-}
-
-fn serveThread(srv: *server_mod.BridgeHttpServer) void {
-    srv.run() catch |err| log_mod.logger.err("aerogel app server: {any}", .{err});
 }
 
 const OpenFileOptions = struct {

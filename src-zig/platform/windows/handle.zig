@@ -42,7 +42,3 @@ pub fn pipe() error{ PipeFailed, Unsupported }![2]windows.HANDLE {
     return error.Unsupported;
 }
 
-/// No-op: on Windows the caller's loopback connect wakes `accept`.
-pub fn shutdownListener(h: windows.HANDLE) void {
-    _ = h;
-}

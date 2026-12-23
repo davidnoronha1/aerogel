@@ -11,6 +11,7 @@ const pwa = @import("protocol/pwa.zig");
 const cdp = @import("protocol/cdp.zig");
 const platform = @import("platform/platform.zig");
 const server_mod = @import("server/bridge_http_server.zig");
+const EventLoop = @import("server/event_loop.zig").EventLoop;
 const log_mod = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
 
@@ -54,11 +55,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
             log_mod.logger.err("port {d} is in use; refusing to install under a different origin", .{opts.port});
             return error.PortInUse;
         }
-        var serving = try io.concurrent(serveThread, .{srv});
-        defer {
-            srv.stop();
-            _ = serving.await(io);
-        }
+        const loop = try EventLoop.init(allocator, io, srv, null);
+        defer loop.stopAndDestroy();
+        try loop.startThread();
         return installApp(allocator, io, environ, browser, udir_arg, url, manifest_id, origin, profile);
     }
 
@@ -72,10 +71,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process
     defer session.close();
     try pwa.uninstall(&session, manifest_id);
     log_mod.logger.info("uninstalled {s}", .{manifest_id});
-}
-
-fn serveThread(srv: *server_mod.BridgeHttpServer) void {
-    srv.run() catch |err| log_mod.logger.err("install-pwa server: {any}", .{err});
 }
 
 fn installApp(

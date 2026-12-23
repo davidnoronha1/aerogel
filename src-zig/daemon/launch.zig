@@ -162,6 +162,7 @@ pub fn failPendingLaunch(self: *Daemon, pl: *PendingLaunch, code: []const u8, ms
     if (platform.handle.isValid(pl.client_fd)) {
         self.writeError(pl.client_fd, code, msg);
     }
+    if (self.options.exit_on_last_window) self.had_window = true;
     pl.deinit();
 }
 
@@ -602,6 +603,7 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
     grants_transferred = true;
     self.target_to_slug.put(map_tid, map_slug) catch {};
     self.idle_timer.onWindowOpened();
+    self.had_window = true;
 
     log_mod.logger.info("[daemon:{s}] Opened window targetId={s} pwa={} origin={s} windowIdentity={s}", .{
         app.slug, tid, pl.used_pwa, app.origin, owned_win_id orelse "(none)",
@@ -762,16 +764,57 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
         return false;
     };
 
+    if (startPendingLaunch(self, a, app, app_url, shim_source, req.instanceKey, grant_scope, fd)) |err| {
+        self.writeError(fd, err.code, err.msg);
+        return false;
+    }
+    scope_owned = true;
+    return true;
+}
+
+const StartLaunchErr = struct { code: []const u8, msg: []const u8 };
+
+/// Open a window (PWA or standard) for an already-attached app without a
+/// control-socket client (used by `App` in single-app mode).
+pub fn launchAttachedApp(self: *Daemon, app: *DaemonApp) !void {
+    try self.ensureBrowserAlive();
+
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const app_url = try std.fmt.allocPrint(a, "{s}/", .{app.origin});
+    const shim_source = try js_api.buildJSApiSourceWithLaunch(
+        self.allocator,
+        app.ws_url,
+        app.origin,
+        &app.bridge.secret,
+        app.bridge.launch_args_json,
+    );
+    if (startPendingLaunch(self, a, app, app_url, shim_source, null, 0, platform.invalid_handle) != null) {
+        return error.WindowOpenFailed;
+    }
+}
+
+fn startPendingLaunch(
+    self: *Daemon,
+    a: std.mem.Allocator,
+    app: *DaemonApp,
+    app_url: []const u8,
+    shim_source: []u8,
+    instance_key: ?[]const u8,
+    grant_scope: u64,
+    fd: platform.Handle,
+) ?StartLaunchErr {
     const pl = PendingLaunch.create(self.allocator, app, app_url, shim_source) catch {
         self.allocator.free(shim_source);
-        self.writeError(fd, "oom", "OutOfMemory");
-        return false;
+        return .{ .code = "oom", .msg = "OutOfMemory" };
     };
     // Until the launch is queued, `fd` stays the caller's: `pl` does not have it.
     var queued = false;
     defer if (!queued) pl.deinit();
 
-    if (req.instanceKey) |ik| {
+    if (instance_key) |ik| {
         if (ik.len > 0) pl.instance_key = self.allocator.dupe(u8, ik) catch null;
     }
     pl.grant_scope = grant_scope;
@@ -797,15 +840,12 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
     };
 
     pl.pending_cdp_id = send_res catch |err| {
-        self.writeError(fd, "window_open_failed", @errorName(err));
-        return false;
+        return .{ .code = "window_open_failed", .msg = @errorName(err) };
     };
     self.pending_launches.append(self.allocator, pl) catch {
-        self.writeError(fd, "oom", "OutOfMemory");
-        return false;
+        return .{ .code = "oom", .msg = "OutOfMemory" };
     };
     pl.client_fd = fd;
     queued = true;
-    scope_owned = true;
-    return true;
+    return null;
 }

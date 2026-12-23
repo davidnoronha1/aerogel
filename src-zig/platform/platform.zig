@@ -54,7 +54,6 @@ pub const invalid_handle = handle.invalid;
 pub const BrowserEngine = browser.BrowserEngine;
 pub const BrowserInfo = browser.BrowserInfo;
 pub const findBrowser = browser.findBrowser;
-pub const resolveFirefoxProfileDir = browser.resolveFirefoxProfileDir;
 
 pub const SpawnedBrowser = process.SpawnedBrowser;
 pub const spawnBrowserWithPipes = process.spawnBrowserWithPipes;
