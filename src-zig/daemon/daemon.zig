@@ -313,17 +313,23 @@ pub const Daemon = struct {
                 try pollfds.append(self.allocator, pollFd(ew.fd, POLL.IN));
             }
 
-            const timeout_ms: i32 = blk: {
+            const tasks_at = pollfds.items.len;
+            try self.loop.tasks.append(&pollfds);
+
+            const idle_ms: i32 = blk: {
                 if (self.pending_launches.items.len > 0 or self.pending_windows.items.len > 0) break :blk 50;
                 const rem = self.idle_timer.remainingMs(now) orelse break :blk 200;
                 break :blk @intCast(@min(@as(u64, 200), @max(@as(u64, 1), rem)));
             };
 
-            const prc = platform.event.poll(pollfds.items, timeout_ms) catch |err| {
+            const prc = platform.event.poll(pollfds.items, self.loop.tasks.timeout(idle_ms)) catch |err| {
                 if (err == error.Interrupted) continue;
                 break;
             };
-            if (prc == 0) continue;
+            if (prc == 0) {
+                self.loop.tasks.dispatch(pollfds.items[tasks_at..]);
+                continue;
+            }
 
             // 1. Wake signal (worker thread finished call or enqueued topic message).
             if ((pollfds.items[2].revents & POLL.IN) != 0) {
@@ -353,6 +359,9 @@ pub const Daemon = struct {
                     self.handleControlClient(client_fd);
                 }
             }
+
+            // 7. What native code has scheduled.
+            self.loop.tasks.dispatch(pollfds.items[tasks_at..]);
         }
     }
 

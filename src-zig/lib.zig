@@ -35,6 +35,7 @@ const config_mod = @import("config.zig");
 const server_mod = @import("server/bridge_http_server.zig");
 const sandbox_mod = @import("security/sandbox.zig");
 const client_mod = @import("daemon/client.zig");
+const tasks_mod = @import("server/tasks.zig");
 
 pub const AEROGEL_VERSION = @import("banner.zig").version;
 
@@ -46,6 +47,16 @@ pub const AEROGEL_VERSION = @import("banner.zig").version;
 /// native library loading, and default installer hooks.
 pub const App = app_mod.App;
 pub const Options = app_mod.Options;
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+/// Run native work on a poll loop: the app's (`App.tasks()`) or one of your own.
+pub const Tasks = tasks_mod.Tasks;
+pub const Source = tasks_mod.Source;
+/// What a `Source` waits on.
+pub const PollFd = @import("platform/platform.zig").event.PollFd;
 
 // ---------------------------------------------------------------------------
 // Configuration

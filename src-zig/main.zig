@@ -422,6 +422,7 @@ test {
     _ = @import("web_app.zig");
     _ = @import("lib.zig");
     _ = @import("server/bridge_http_server.zig");
+    _ = @import("server/tasks.zig");
     _ = @import("installer.zig");
     _ = @import("security/sandbox.zig");
     _ = @import("files/builtin_fs.zig");

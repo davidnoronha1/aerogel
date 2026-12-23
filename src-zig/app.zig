@@ -27,6 +27,7 @@ const DaemonApp = @import("daemon/hosted_app.zig").DaemonApp;
 const FileGrants = files_mod.FileGrants;
 
 const Config = config_mod.Config;
+const Tasks = @import("server/tasks.zig").Tasks;
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -389,6 +390,23 @@ pub const App = struct {
             log_mod.logger.info("Host ready (no browser launch requested)", .{});
         }
         self.started = true;
+    }
+
+    /// The app's own loop, for native code to schedule work on. It runs inside
+    /// `run` or `wait`. Null without a server.
+    pub fn tasks(self: *App) ?*Tasks {
+        const daemon = self.daemon orelse return null;
+        return &daemon.loop.tasks;
+    }
+
+    /// Make `run` or `wait` return. From any thread.
+    pub fn requestStop(self: *App) void {
+        const daemon = self.daemon orelse return;
+        daemon.loop.tasks.post(daemon, stopDaemon) catch {};
+    }
+
+    fn stopDaemon(daemon: *Daemon) void {
+        daemon.stop_requested = true;
     }
 
     /// Run the daemon event loop until the window closes or stop is requested.

@@ -11,12 +11,15 @@ const BridgeServer = bridge_mod.BridgeServer;
 const ws_conn_mod = @import("../bridge/ws_conn.zig");
 const WsConn = ws_conn_mod.WsConn;
 const http_conn = @import("../daemon/http_conn.zig");
+const Tasks = @import("tasks.zig").Tasks;
 
 pub const EventLoop = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     bridge: ?*BridgeServer = null,
     engine: http_conn.Engine,
+    /// What native code has scheduled on this loop.
+    tasks: Tasks,
     wake: platform.event.WakeSignal,
     ws_conns: std.ArrayList(*WsConn) = .empty,
     next_conn_id: u64 = 1,
@@ -41,8 +44,11 @@ pub const EventLoop = struct {
             .bridge = bridge_opt,
             .engine = undefined,
             .wake = try platform.event.WakeSignal.init(),
+            .tasks = undefined,
         };
         errdefer self.wake.deinit();
+        self.tasks = try .init(allocator, io);
+        errdefer self.tasks.deinit();
 
         self.engine = try http_conn.Engine.init(allocator, io, server, self, notify);
         errdefer self.engine.deinit();
@@ -172,18 +178,24 @@ pub const EventLoop = struct {
             fds.append(self.allocator, platform.event.pollFd(self.engine.listenHandle(), POLL.IN)) catch return;
             fds.append(self.allocator, platform.event.pollFd(self.wake.pollHandle(), POLL.IN)) catch return;
             self.appendPollFds(&fds) catch return;
+            const tasks_at = fds.items.len;
+            self.tasks.append(&fds) catch return;
 
-            const n = platform.event.poll(fds.items, 20) catch |err| {
+            const n = platform.event.poll(fds.items, self.tasks.timeout(20)) catch |err| {
                 if (err == error.Interrupted) continue;
                 return;
             };
-            if (n == 0) continue;
+            if (n == 0) {
+                self.tasks.dispatch(fds.items[tasks_at..]);
+                continue;
+            }
 
             if ((fds.items[1].revents & POLL.IN) != 0) {
                 self.drainWake();
                 if (self.bridge) |br| self.flushBridge(br, &frames, &msgs);
             }
             self.processReady(fds.items, (fds.items[0].revents & POLL.IN) != 0);
+            self.tasks.dispatch(fds.items[tasks_at..]);
         }
     }
 
@@ -203,6 +215,7 @@ pub const EventLoop = struct {
         for (self.ws_conns.items) |conn| conn.deinit();
         self.ws_conns.deinit(self.allocator);
         self.engine.deinit();
+        self.tasks.deinit();
         self.wake.deinit();
         self.allocator.destroy(self);
     }
