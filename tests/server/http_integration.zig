@@ -2,14 +2,14 @@
 //! served JS shim.
 
 const std = @import("std");
-const platform = @import("../platform/platform.zig");
-const bridge_mod = @import("../bridge/bridge.zig");
+const platform = @import("../../src-zig/platform/platform.zig");
+const bridge_mod = @import("../../src-zig/bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const server_mod = @import("bridge_http_server.zig");
+const server_mod = @import("../../src-zig/server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
-const js_api = @import("../browser/js_api.zig");
-const files_mod = @import("../files/grants.zig");
-const test_http = @import("../util/test_http.zig");
+const js_api = @import("../../src-zig/browser/js_api.zig");
+const files_mod = @import("../../src-zig/files/grants.zig");
+const test_http = @import("../support/http.zig");
 
 test "bridge_http_server: injects the bridge token into HTML" {
     const alloc = std.testing.allocator;
@@ -49,7 +49,7 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     try srv.use(null, CatchAll.run);
     try srv.useFirst(null, CatchAll.first);
 
-    const EventLoop = @import("event_loop.zig").EventLoop;
+    const EventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
     const loop = try EventLoop.init(alloc, io, srv, br);
     defer loop.stopAndDestroy();
     try loop.startThread();
@@ -157,7 +157,7 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
     const orig = try std.fmt.bufPrint(&orig_buf, "http://localhost:{d}", .{srv.port});
     try srv.setOrigin(orig);
 
-    const EventLoop = @import("event_loop.zig").EventLoop;
+    const EventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
     const loop = try EventLoop.init(alloc, io, srv, br);
     defer loop.stopAndDestroy();
     try loop.startThread();
@@ -412,7 +412,7 @@ test "served bridge shim carries no launch args, tokens or paths" {
     defer fx.deinit();
     const srv = fx.srv;
 
-    const EventLoop = @import("event_loop.zig").EventLoop;
+    const EventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
     const loop = try EventLoop.init(alloc, io, srv, fx.br);
     defer loop.stopAndDestroy();
     try loop.startThread();
@@ -445,7 +445,7 @@ test "launchArgs from the CDP-injected shim survive the served shim loading (hea
     defer fx.deinit();
     const srv = fx.srv;
 
-    const EventLoop = @import("event_loop.zig").EventLoop;
+    const EventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
     const loop = try EventLoop.init(alloc, io, srv, fx.br);
     defer loop.stopAndDestroy();
     try loop.startThread();

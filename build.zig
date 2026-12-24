@@ -1,9 +1,9 @@
 const std = @import("std");
 
-/// A module of the host program (`src-zig/main.zig`), which embeds the page runtime.
+/// A module of the host program or its tests, which embed the page runtime.
 fn hostModule(b: *std.Build, options: std.Build.Module.CreateOptions) *std.Build.Module {
     var opts = options;
-    opts.root_source_file = b.path("src-zig/main.zig");
+    opts.root_source_file = options.root_source_file orelse b.path("src-zig/main.zig");
     const mod = b.createModule(opts);
     mod.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
@@ -224,6 +224,7 @@ pub fn build(b: *std.Build) void {
 
     // Tests (runs with libc)
     const test_mod = hostModule(b, .{
+        .root_source_file = b.path("test.zig"),
         .target = target,
         .optimize = .Debug,
         .link_libc = true,
@@ -240,7 +241,7 @@ pub fn build(b: *std.Build) void {
 
     // Runtime unit tests
     const runtime_test_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/aerogel.zig"),
+        .root_source_file = b.path("test_runtime.zig"),
         .target = target,
         .optimize = .Debug,
         .link_libc = true,

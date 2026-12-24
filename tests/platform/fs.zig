@@ -3,9 +3,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const fs = @import("fs.zig");
-const handle = @import("handle.zig");
-const process = @import("process.zig");
+const fs = @import("../../src-zig/platform/fs.zig");
+const handle = @import("../../src-zig/platform/handle.zig");
+const process = @import("../../src-zig/platform/process.zig");
 
 const skip_non_posix = builtin.os.tag == .windows;
 

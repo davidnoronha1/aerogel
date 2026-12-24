@@ -293,10 +293,3 @@ pub const BridgeServer = struct {
         return caller.isAllowed(self.builtin, &self.permissions, name);
     }
 };
-
-test {
-    _ = wire;
-    _ = queue_mod;
-    _ = caller;
-    _ = @import("bridge_test.zig");
-}

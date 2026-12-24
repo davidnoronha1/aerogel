@@ -36,10 +36,3 @@ pub fn resolveConfigPath(
     if (std.Io.Dir.cwd().access(io, config_path, .{})) |_| return config_path else |_| {}
     return std.fs.path.join(allocator, &.{ wd, config_path });
 }
-
-test "commandLine: joins arguments, quoting only those with spaces" {
-    const alloc = std.testing.allocator;
-    const line = try commandLine(alloc, &.{ "/usr/bin/aerogel", "--config", "/home/me/My Apps/app.json" });
-    defer alloc.free(line);
-    try std.testing.expectEqualStrings("/usr/bin/aerogel --config \"/home/me/My Apps/app.json\"", line);
-}

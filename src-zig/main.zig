@@ -402,37 +402,3 @@ fn printUsage() void {
         \\
     , .{});
 }
-
-test {
-    _ = cli_args;
-    _ = @import("config.zig");
-    _ = @import("util/mime.zig");
-    _ = @import("util/ignore.zig");
-    _ = @import("platform/platform.zig");
-    _ = @import("util/path.zig");
-    _ = @import("packager/package.zig");
-    _ = @import("net/socket.zig");
-    _ = @import("net/ws_frame.zig");
-    _ = @import("protocol/cdp.zig");
-    _ = @import("protocol/pwa.zig");
-    _ = @import("bridge/bridge.zig");
-    _ = @import("browser/js_api.zig");
-    _ = @import("browser/wrapper.zig");
-    _ = @import("app.zig");
-    _ = @import("web_app.zig");
-    _ = @import("lib.zig");
-    _ = @import("server/bridge_http_server.zig");
-    _ = @import("server/tasks.zig");
-    _ = @import("installer.zig");
-    _ = @import("security/sandbox.zig");
-    _ = @import("files/builtin_fs.zig");
-    _ = @import("daemon/protocol.zig");
-    _ = @import("daemon/origin.zig");
-    _ = @import("daemon/idle.zig");
-    _ = @import("daemon/socket_util.zig");
-    _ = @import("daemon/window_url.zig");
-    _ = @import("daemon/client.zig");
-    _ = @import("daemon/daemon.zig");
-    _ = @import("daemon/http_conn.zig");
-    _ = @import("daemon/worker.zig");
-}

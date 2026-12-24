@@ -1,0 +1,42 @@
+const builtin = @import("builtin");
+
+test {
+    _ = @import("tests/bridge/caller.zig");
+    _ = @import("tests/bridge/integration.zig");
+    _ = @import("tests/browser/js_api.zig");
+    _ = @import("tests/browser/wrapper.zig");
+    _ = @import("tests/cli_args.zig");
+    _ = @import("tests/config.zig");
+    _ = @import("tests/daemon/client.zig");
+    _ = @import("tests/daemon/http_conn.zig");
+    _ = @import("tests/daemon/idle.zig");
+    _ = @import("tests/daemon/integration.zig");
+    _ = @import("tests/daemon/origin.zig");
+    _ = @import("tests/daemon/protocol.zig");
+    _ = @import("tests/daemon/socket_util.zig");
+    _ = @import("tests/daemon/window_url.zig");
+    _ = @import("tests/daemon/worker.zig");
+    _ = @import("tests/files/builtin_fs.zig");
+    _ = @import("tests/files/grants.zig");
+    _ = @import("tests/installer.zig");
+    _ = @import("tests/net/socket.zig");
+    _ = @import("tests/net/ws_frame.zig");
+    _ = @import("tests/platform/dynlib.zig");
+    _ = @import("tests/platform/event.zig");
+    _ = @import("tests/platform/fs.zig");
+    _ = @import("tests/platform/handle.zig");
+    _ = @import("tests/platform/ipc.zig");
+    if (builtin.os.tag == .linux) _ = @import("tests/platform/linux/sandbox.zig");
+    if (builtin.os.tag != .windows) _ = @import("tests/platform/posix/process.zig");
+    _ = @import("tests/platform/process.zig");
+    _ = @import("tests/platform/random.zig");
+    _ = @import("tests/platform/shortcuts.zig");
+    _ = @import("tests/protocol/cdp.zig");
+    _ = @import("tests/protocol/pwa.zig");
+    _ = @import("tests/server/bridge_http_server.zig");
+    _ = @import("tests/server/http_integration.zig");
+    _ = @import("tests/server/tasks.zig");
+    _ = @import("tests/util/ignore.zig");
+    _ = @import("tests/util/path.zig");
+    _ = @import("tests/web_app.zig");
+}

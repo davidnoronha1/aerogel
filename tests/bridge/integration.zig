@@ -2,13 +2,13 @@
 //! `fs_*` permission rules.
 
 const std = @import("std");
-const builtin_fs_mod = @import("../files/builtin_fs.zig");
-const host_api = @import("host_api.zig");
-const manifest_mod = @import("manifest.zig");
-const caller = @import("caller.zig");
-const BridgeServer = @import("bridge.zig").BridgeServer;
-const FileGrants = @import("../files/grants.zig").FileGrants;
-const PermissionsConfig = @import("../config.zig").PermissionsConfig;
+const builtin_fs_mod = @import("../../src-zig/files/builtin_fs.zig");
+const host_api = @import("../../src-zig/bridge/host_api.zig");
+const manifest_mod = @import("../../src-zig/bridge/manifest.zig");
+const caller = @import("../../src-zig/bridge/caller.zig");
+const BridgeServer = @import("../../src-zig/bridge/bridge.zig").BridgeServer;
+const FileGrants = @import("../../src-zig/files/grants.zig").FileGrants;
+const PermissionsConfig = @import("../../src-zig/config.zig").PermissionsConfig;
 
 test "bridge: manifest filtering based on permissions" {
     const alloc = std.testing.allocator;

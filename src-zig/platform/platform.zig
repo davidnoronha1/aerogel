@@ -37,17 +37,3 @@ pub const random = @import("random.zig");
 /// A pollable OS handle: an fd on POSIX, a HANDLE/SOCKET on Windows.
 pub const Handle = handle.Handle;
 pub const invalid_handle = handle.invalid;
-
-test {
-    _ = handle;
-    _ = event;
-    _ = fs;
-    _ = ipc;
-    _ = process;
-    _ = browser;
-    _ = dynlib;
-    _ = sandbox;
-    _ = shortcuts;
-    _ = random;
-    _ = @import("tests.zig");
-}

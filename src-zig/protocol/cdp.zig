@@ -152,24 +152,3 @@ pub const EvaluateParams = struct {
     userGesture: bool = true,
     awaitPromise: bool = false,
 };
-
-test "cdp: pipe send and receive" {
-    const alloc = std.testing.allocator;
-    const pipe1 = try platform.handle.pipe();
-    const pipe2 = try platform.handle.pipe();
-
-    var sess = CdpSession.initPipe(alloc, pipe2[0], pipe1[1]);
-    defer sess.close();
-    defer {
-        platform.handle.close(pipe1[0]);
-        platform.handle.close(pipe2[1]);
-    }
-
-    // Write mock response to pipe2[1]
-    const mock_resp = "{\"id\":1,\"result\":{}}\x00";
-    try platform.handle.writeAll(pipe2[1], mock_resp);
-
-    const resp = try sess.send(EmptyParams, EmptyResult, "PWA.install", null, .{});
-    defer resp.deinit();
-    try std.testing.expect(resp.value.id.? == 1);
-}

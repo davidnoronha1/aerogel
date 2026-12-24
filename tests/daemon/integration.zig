@@ -1,26 +1,26 @@
 //! Tests of the daemon's routing, grants and window bookkeeping.
 
 const std = @import("std");
-const platform = @import("../platform/platform.zig");
-const bridge_mod = @import("../bridge/bridge.zig");
+const platform = @import("../../src-zig/platform/platform.zig");
+const bridge_mod = @import("../../src-zig/bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
-const server_mod = @import("../server/bridge_http_server.zig");
+const server_mod = @import("../../src-zig/server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
-const launch_args = @import("launch_args.zig");
-const files_mod = @import("../files/grants.zig");
+const launch_args = @import("../../src-zig/daemon/launch_args.zig");
+const files_mod = @import("../../src-zig/files/grants.zig");
 const FileGrants = files_mod.FileGrants;
-const protocol = @import("protocol.zig");
-const origin_mod = @import("origin.zig");
-const idle_mod = @import("idle.zig");
-const apps_mod = @import("hosted_app.zig");
+const protocol = @import("../../src-zig/daemon/protocol.zig");
+const origin_mod = @import("../../src-zig/daemon/origin.zig");
+const idle_mod = @import("../../src-zig/daemon/idle.zig");
+const apps_mod = @import("../../src-zig/daemon/hosted_app.zig");
 const TargetEntry = apps_mod.TargetEntry;
 const DaemonApp = apps_mod.DaemonApp;
 const revokeWindowGrants = apps_mod.revokeWindowGrants;
-const launch_mod = @import("launch.zig");
+const launch_mod = @import("../../src-zig/daemon/launch.zig");
 const appendConfiguredLaunchFiles = launch_mod.appendConfiguredLaunchFiles;
-const windows_mod = @import("windows.zig");
+const windows_mod = @import("../../src-zig/daemon/windows.zig");
 const PendingWindow = windows_mod.PendingWindow;
-const daemon_mod = @import("daemon.zig");
+const daemon_mod = @import("../../src-zig/daemon/daemon.zig");
 const dispatchByHost = daemon_mod.dispatchByHost;
 const Daemon = daemon_mod.Daemon;
 
@@ -89,7 +89,7 @@ const TestRouterCtx = struct {
     apps: std.StringHashMap(*DaemonApp),
 };
 
-const test_http = @import("../util/test_http.zig");
+const test_http = @import("../support/http.zig");
 
 fn testRouterHandler(
     ctx: ?*anyopaque,
@@ -102,7 +102,7 @@ fn testRouterHandler(
     return dispatchByHost(self.port, &self.apps, req, res);
 }
 
-const ServerEventLoop = @import("../server/event_loop.zig").EventLoop;
+const ServerEventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
 
 /// A request for a file grant, addressed to `app`'s own origin.
 fn fileRequest(

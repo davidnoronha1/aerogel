@@ -703,11 +703,3 @@ pub const Daemon = struct {
         allocator.destroy(self);
     }
 };
-
-// ---------------------------------------------------------------------------
-// Unit tests: per-app file-grant registries, window scoping, launch-arg grants
-// ---------------------------------------------------------------------------
-
-test {
-    _ = @import("daemon_test.zig");
-}
