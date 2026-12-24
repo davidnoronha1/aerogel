@@ -305,6 +305,7 @@ aerogel/
 │   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
 │   ├── security/         # Sandbox config (Landlock backend lives in platform/)
 │   └── platform/         # The only OS-specific code: fs, ipc, event, process, dynlib, sandbox… (docs/platform.md)
+├── wlproxy/              # md-layer-proxy: Chromium windows as Wayland panels (Linux only)
 ├── runtime/              # Zero-copy ABI headers and client-side bridge runtime
 │   ├── aerogel.h         # Flat memory arena allocator (C) and struct wire descriptors
 │   ├── aerogel.zig       # Pure-Zig SDK: arena, reflection, comptime exportLibrary

@@ -1,4 +1,4 @@
-.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode package package-diskspace test clean watch
+.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode package package-diskspace test test-live-proxy clean watch
 
 all: build
 
@@ -58,3 +58,7 @@ clean:
 		demos/bridge_demo/native/libnative.so demos/bridge_demo/native/libnative.dylib demos/bridge_demo/native/native.dll \
 		demos/bridge_demo/js_dist demos/bridge_demo/dist demos/bridge_demo/js/aerogel-types.ts \
 		diskspace/native/libnative.* gsnode/native/libnative.*
+
+# Needs a Wayland session with niri and Chromium; the windows open in a niri of their own.
+test-live-proxy: build
+	python3 wlproxy/tests/run_live.py zig-out/bin/md-layer-proxy 360x260

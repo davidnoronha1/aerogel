@@ -67,6 +67,6 @@ The lower-level `aerogel.DesktopWindow.init` remains available for a custom serv
 
 ## Startup and lifetime
 
-Install a compatible `md-layer-proxy` alongside the executable, on PATH or in `~/.local/bin`. Override discovery with `AEROGEL_LAYER_PROXY` or the `proxy` option. Use the same executable for every app sharing the daemon. With `allow_fallback`, a missing proxy or absent WAYLAND_DISPLAY gives an ordinary window. A rejected registration or a mismatched running wrapper still fails explicitly.
+On Linux `zig build` also builds [`md-layer-proxy`](../wlproxy/README.md). Install it alongside the executable, on PATH or in `~/.local/bin`. Override discovery with `AEROGEL_LAYER_PROXY` or the `proxy` option. Use the same executable for every app sharing the daemon. With `allow_fallback`, a missing proxy or absent WAYLAND_DISPLAY gives an ordinary window. A rejected registration or a mismatched running wrapper still fails explicitly.
 
 On Linux the first desktop app starts the daemon browser through the wrapper with software rendering. The daemon registers each rule at `$XDG_RUNTIME_DIR/aerogel/layer.sock` before opening its URL. It waits up to three seconds for acknowledgement and releases the registration on failure or close. Runtime popout messages are one-way. Reopen a window to apply a different role or base size. A browser flag or wrapper binary change requires restarting the shared daemon, which closes its windows. Installed PWAs use a separate launch path.

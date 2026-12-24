@@ -33,6 +33,35 @@ fn nativeLibStep(
     return step;
 }
 
+/// Installs md-layer-proxy. Returns the step that runs its tests.
+fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
+    const recording = b.createModule(.{ .root_source_file = b.path("wlproxy/tools/recording.zig") });
+    const exe = b.addExecutable(.{
+        .name = "md-layer-proxy",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wlproxy/src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .link_libc = false,
+        }),
+    });
+    exe.root_module.addImport("recording", recording);
+    b.installArtifact(exe);
+
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("wlproxy/test.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = false,
+    });
+    test_mod.addImport("recording", recording);
+    test_mod.addAnonymousImport("fixture_c2s", .{ .root_source_file = b.path("wlproxy/testdata/chromium-c2s.bin") });
+    test_mod.addAnonymousImport("fixture_s2c", .{ .root_source_file = b.path("wlproxy/testdata/chromium-s2c.bin") });
+    const run = b.addRunArtifact(b.addTest(.{ .name = "md-layer-proxy-tests", .root_module = test_mod }));
+    return &run.step;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -222,6 +251,9 @@ pub fn build(b: *std.Build) void {
     all_native_step.dependOn(gsnode_step);
     all_native_step.dependOn(bridge_demo_step);
 
+    // md-layer-proxy, which shows Chromium windows as Wayland panels. A program of its own.
+    const proxy_test: ?*std.Build.Step = if (target_os == .linux) addLayerProxy(b, target) else null;
+
     // Tests (runs with libc)
     const test_mod = hostModule(b, .{
         .root_source_file = b.path("test.zig"),
@@ -235,6 +267,7 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
+    if (proxy_test) |step| test_step.dependOn(step);
     // Tests only analyse what they reach; building the program too catches
     // compile errors in the rest (the daemon loop, the CLI).
     test_step.dependOn(&exe_debug.step);
