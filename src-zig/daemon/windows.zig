@@ -7,6 +7,7 @@ const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
 const window_url = @import("window_url.zig");
 const cdp = @import("../protocol/cdp.zig");
+const singleton = @import("../browser/singleton.zig");
 const daemon_mod = @import("daemon.zig");
 const Daemon = daemon_mod.Daemon;
 
@@ -291,18 +292,21 @@ pub fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const
         self.failPendingWindow(pw, "oom", "OutOfMemory");
         return;
     };
-    // Spawn the browser directly (NOT through the wrapper) so it hands the
-    // URL off to the already-running daemon browser and exits.
+    // The running browser opens the window. If it can't be reached directly, a second browser
+    // process (NOT through the wrapper) hands it the URL and exits.
     const argv = [_][]const u8{ browser_path, udir_arg, app_arg };
     log_mod.logger.info("[daemon] Opening external app window: {s} --user-data-dir={s} --app={s}", .{
         browser_path, self.profile_dir, pw.url,
     });
-    const log_path = if (self.paths) |*p| p.log else "/dev/null";
-    const pid = platform.process.spawnBackground(a, browser_path, &argv, log_path) catch |err| {
-        self.failPendingWindow(pw, "window_open_failed", @errorName(err));
-        return;
+    singleton.openInRunning(a, self.io, self.profile_dir, &argv) catch |handoff_err| {
+        log_mod.logger.debug("[daemon] No direct handoff ({t}), starting a browser process", .{handoff_err});
+        const log_path = if (self.paths) |*p| p.log else "/dev/null";
+        const pid = platform.process.spawnBackground(a, browser_path, &argv, log_path) catch |err| {
+            self.failPendingWindow(pw, "window_open_failed", @errorName(err));
+            return;
+        };
+        self.helper_pids.append(self.allocator, pid) catch {};
     };
-    self.helper_pids.append(self.allocator, pid) catch {};
 
     pw.stage = .waiting_target;
     pw.pending_cdp_id = 0;

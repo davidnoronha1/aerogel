@@ -4,6 +4,7 @@ test {
     _ = @import("tests/bridge/caller.zig");
     _ = @import("tests/bridge/integration.zig");
     _ = @import("tests/browser/js_api.zig");
+    _ = @import("tests/browser/singleton.zig");
     _ = @import("tests/browser/wrapper.zig");
     _ = @import("tests/cli_args.zig");
     _ = @import("tests/config.zig");
