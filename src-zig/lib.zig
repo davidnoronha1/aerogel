@@ -95,7 +95,7 @@ pub const builtin_fs = @import("files/builtin_fs.zig");
 pub const client = client_mod;
 pub const DesktopWindow = @import("desktop.zig");
 
-/// Port and program lookup for launchers.
+/// Port, program, and desktop icon helpers for launchers.
 pub const utils = struct {
     /// The absolute path of a program, given the value of `$PATH` and a name.
     pub const findProgram = @import("platform/platform.zig").process.findProgram;
@@ -103,4 +103,6 @@ pub const utils = struct {
     pub const spawnDetached = @import("platform/platform.zig").process.spawnDetached;
     /// A port that was free a moment ago, for one-off servers.
     pub const freePort = @import("net/socket.zig").findFreePort;
+    /// Desktop and theme icon lookup encoded as `data:` URLs.
+    pub const icons = @import("util/icons.zig");
 };
