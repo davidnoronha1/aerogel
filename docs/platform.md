@@ -81,6 +81,9 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | shortcuts | `createShortcut`, `deleteShortcut`, `shortcutExists` | XDG `.desktop` | `.app` bundle (macOS) | Start Menu `.bat` | — |
 | random | `fill`, `hex16` | getrandom (falls back to `/dev/urandom`) | arc4random_buf where libc has it | RtlGenRandom (unverified) | `/dev/urandom` |
 
+"libc" is `std.posix.system`: in a Linux build without libc (`zig build nolibc`) the
+same code makes the system calls itself. `canonicalize` then asks `/proc/self/fd`.
+
 "Unsupported" means the function compiles and returns `error.Unsupported`
 (or `UnsupportedOs`). It never does something partial or unsafe. The sandbox
 never pretends: where there is no backend, `security/sandbox.zig` logs a

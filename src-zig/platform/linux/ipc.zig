@@ -2,7 +2,7 @@
 //! and `$XDG_RUNTIME_DIR` / `/tmp/aerogel-<uid>` for the runtime dir.
 
 const std = @import("std");
-const c = std.c;
+const linux = std.os.linux;
 const posix = @import("../posix/ipc.zig");
 const process = @import("../process.zig");
 
@@ -21,17 +21,16 @@ pub fn defaultRuntimeDir(allocator: std.mem.Allocator, environ: *const std.proce
     return std.fmt.allocPrint(allocator, "/tmp/aerogel-{d}", .{process.effectiveUserId()});
 }
 
-pub fn peerIsSameUser(fd: c.fd_t) bool {
+pub fn peerIsSameUser(fd: linux.fd_t) bool {
     const ucred = extern struct {
-        pid: c.pid_t,
-        uid: c.uid_t,
-        gid: c.gid_t,
+        pid: linux.pid_t,
+        uid: linux.uid_t,
+        gid: linux.gid_t,
     };
     var cred: ucred = undefined;
-    var len: c.socklen_t = @sizeOf(ucred);
-    const SO_PEERCRED: u32 = 17;
-    if (c.getsockopt(fd, c.SOL.SOCKET, SO_PEERCRED, @ptrCast(&cred), &len) != 0) {
+    var len: linux.socklen_t = @sizeOf(ucred);
+    if (linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len) != 0) {
         return false;
     }
-    return cred.uid == c.geteuid();
+    return cred.uid == linux.geteuid();
 }

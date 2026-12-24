@@ -1,13 +1,15 @@
 //! Generic POSIX filesystem backend (macOS, BSD; Linux reuses most of it).
 //!
-//! Everything here uses only portable libc calls. `sendFileSliceGeneric` and
+//! Everything here uses only portable libc calls (on Linux without libc, the
+//! system calls of the same names). `sendFileSliceGeneric` and
 //! `copyRangeGeneric` are the pread+write fallbacks every backend can use.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const c = std.c;
+const c = std.posix.system;
 const fs = @import("../fs.zig");
 const handle = @import("../handle.zig");
+const ok = @import("handle.zig").ok;
 
 pub const supports_private_dirs = true;
 
@@ -27,10 +29,11 @@ fn mapOpenErr(e: std.posix.E) fs.OpenError {
 fn openRaw(path: [*:0]const u8, flags: c.O, mode: c.mode_t) fs.OpenError!c.fd_t {
     while (true) {
         const rc = c.open(path, flags, mode);
-        if (rc >= 0) return rc;
-        const e = std.posix.errno(rc);
-        if (e == .INTR) continue;
-        return mapOpenErr(e);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => |e| return mapOpenErr(e),
+        }
     }
 }
 
@@ -70,7 +73,8 @@ pub fn lstat(path: [*:0]const u8) fs.StatError!fs.Stat {
 }
 
 pub fn makeDir(path: [*:0]const u8, mode: u32) fs.OpenError!void {
-    if (c.mkdir(path, @intCast(mode)) != 0) return mapOpenErr(std.posix.errno(-1));
+    const rc = c.mkdir(path, @intCast(mode));
+    if (!ok(rc)) return mapOpenErr(std.posix.errno(rc));
 }
 
 fn fromC(st: c.Stat) fs.Stat {
@@ -113,9 +117,11 @@ pub fn isWritable(path: [*:0]const u8) bool {
 pub fn pread(fd: c.fd_t, buf: []u8, offset: u64) fs.ReadError!usize {
     while (true) {
         const rc = c.pread(fd, buf.ptr, buf.len, @intCast(offset));
-        if (rc >= 0) return @intCast(rc);
-        if (std.posix.errno(rc) == .INTR) continue;
-        return error.ReadFailed;
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => return error.ReadFailed,
+        }
     }
 }
 
@@ -165,22 +171,19 @@ pub fn fdPath(fd: c.fd_t, out: *fs.PathBuf) error{ PathFailed, Unsupported }![]c
 }
 
 pub fn readDirNames(allocator: std.mem.Allocator, dir: c.fd_t) error{ ListFailed, OutOfMemory, Unsupported }![][]u8 {
-    // fdopendir takes ownership of `dir`: closedir closes it, and a failed
-    // call must close it here.
-    const d = c.fdopendir(dir) orelse {
-        _ = c.close(dir);
-        return error.ListFailed;
-    };
-    defer _ = c.closedir(d);
+    // Takes ownership of `dir`.
+    defer _ = c.close(dir);
+    const io = std.Io.Threaded.global_single_threaded.io();
     var names = std.array_list.Managed([]u8).init(allocator);
     errdefer {
         for (names.items) |n| allocator.free(n);
         names.deinit();
     }
-    while (c.readdir(d)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        try names.append(try allocator.dupe(u8, name));
+    var it = (std.Io.Dir{ .handle = dir }).iterate();
+    while (it.next(io) catch return error.ListFailed) |entry| {
+        const name = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name);
+        try names.append(name);
     }
     return names.toOwnedSlice();
 }

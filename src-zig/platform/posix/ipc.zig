@@ -1,8 +1,10 @@
 //! Generic POSIX IPC: AF_UNIX stream sockets, getpeereid, flock.
 
 const std = @import("std");
-const c = std.c;
+const builtin = @import("builtin");
+const c = std.posix.system;
 const posix_handle = @import("handle.zig");
+const ok = posix_handle.ok;
 const process = @import("../process.zig");
 
 const sockaddr_un = c.sockaddr.un;
@@ -38,12 +40,13 @@ fn fillSockaddrUn(path: []const u8) !sockaddr_un {
 
 fn streamSocket() !c.fd_t {
     if (@hasDecl(c.SOCK, "CLOEXEC")) {
-        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-        if (fd < 0) return error.SocketCreateFailed;
-        return fd;
+        const rc = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+        if (!ok(rc)) return error.SocketCreateFailed;
+        return @intCast(rc);
     }
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-    if (fd < 0) return error.SocketCreateFailed;
+    const rc = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (!ok(rc)) return error.SocketCreateFailed;
+    const fd: c.fd_t = @intCast(rc);
     posix_handle.setCloseOnExec(fd);
     return fd;
 }
@@ -63,9 +66,9 @@ pub fn listen(allocator: std.mem.Allocator, path: []const u8) !c.fd_t {
     errdefer _ = c.close(fd);
 
     const addr = try fillSockaddrUn(path);
-    const old_umask = c.umask(0o177);
+    const old_umask = umask(0o177);
     const bind_rc = c.bind(fd, @ptrCast(&addr), @sizeOf(sockaddr_un));
-    _ = c.umask(old_umask);
+    _ = umask(old_umask);
     if (bind_rc != 0) return error.BindFailed;
 
     if (c.chmod(z.ptr, 0o600) != 0) return error.ChmodFailed;
@@ -74,16 +77,22 @@ pub fn listen(allocator: std.mem.Allocator, path: []const u8) !c.fd_t {
     return fd;
 }
 
+fn umask(mode: c.mode_t) c.mode_t {
+    if (builtin.link_libc) return c.umask(mode);
+    return @intCast(c.syscall1(.umask, mode)); // std has no wrapper for it.
+}
+
 const loopback_backlog = 128;
 
 fn tcpSocket(family: c_uint) !c.fd_t {
-    const fd = c.socket(family, c.SOCK.STREAM, 0);
-    if (fd < 0) return error.AddressFamilyUnsupported;
+    const rc = c.socket(family, c.SOCK.STREAM, 0);
+    if (!ok(rc)) return error.AddressFamilyUnsupported;
+    const fd: c.fd_t = @intCast(rc);
     posix_handle.setCloseOnExec(fd);
     return fd;
 }
 
-fn bindError(rc: c_int) error{ AddressInUse, AccessDenied, AddressUnavailable } {
+fn bindError(rc: anytype) error{ AddressInUse, AccessDenied, AddressUnavailable } {
     return switch (std.posix.errno(rc)) {
         .ADDRINUSE => error.AddressInUse,
         .ACCES => error.AccessDenied,
@@ -97,7 +106,7 @@ pub fn listenLoopback(port: u16) !@import("../ipc.zig").LoopbackListener {
         const fd = try tcpSocket(c.AF.INET);
         errdefer _ = c.close(fd);
         const one: c_int = 1;
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int));
         var addr: c.sockaddr.in = .{
             .port = std.mem.nativeToBig(u16, port),
             .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
@@ -156,13 +165,16 @@ pub fn connect(path: []const u8) !c.fd_t {
 
 pub fn accept(listener: c.fd_t) ?c.fd_t {
     while (true) {
-        const fd = c.accept(listener, null, null);
-        if (fd >= 0) {
-            posix_handle.setCloseOnExec(fd);
-            return fd;
+        const rc = c.accept(listener, null, null);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const fd: c.fd_t = @intCast(rc);
+                posix_handle.setCloseOnExec(fd);
+                return fd;
+            },
+            .INTR => continue,
+            else => return null,
         }
-        if (std.posix.errno(fd) == .INTR) continue;
-        return null;
     }
 }
 
@@ -182,11 +194,12 @@ pub fn removeEndpoint(allocator: std.mem.Allocator, path: []const u8) void {
 pub fn lockAcquire(allocator: std.mem.Allocator, path: []const u8) !c.fd_t {
     const z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(z);
-    const fd = c.open(z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600));
-    if (fd < 0) return error.LockOpenFailed;
+    const opened = c.open(z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0o600));
+    if (!ok(opened)) return error.LockOpenFailed;
+    const fd: c.fd_t = @intCast(opened);
     errdefer _ = c.close(fd);
     while (true) {
-        const rc = c.flock(fd, c.LOCK.EX);
+        const rc = c.flock(fd, std.posix.LOCK.EX);
         if (rc == 0) return fd;
         if (std.posix.errno(rc) == .INTR) continue;
         return error.LockFailed;
@@ -194,6 +207,6 @@ pub fn lockAcquire(allocator: std.mem.Allocator, path: []const u8) !c.fd_t {
 }
 
 pub fn lockRelease(fd: c.fd_t) void {
-    _ = c.flock(fd, c.LOCK.UN);
+    _ = c.flock(fd, std.posix.LOCK.UN);
     _ = c.close(fd);
 }

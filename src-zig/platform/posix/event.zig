@@ -2,7 +2,7 @@
 //! Used by macOS/BSD, and by Linux for `poll` (Linux has its own eventfd wake).
 
 const std = @import("std");
-const c = std.c;
+const c = std.posix.system;
 const handle = @import("../handle.zig");
 const event = @import("../event.zig");
 const posix_handle = @import("handle.zig");
@@ -23,11 +23,11 @@ pub fn pollFd(h: c.fd_t, events: i16) event.PollFd {
 
 pub fn poll(fds: []event.PollFd, timeout_ms: i32) event.PollError!usize {
     const rc = c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
-    if (rc < 0) {
-        if (std.posix.errno(rc) == .INTR) return error.Interrupted;
-        return error.PollFailed;
-    }
-    return @intCast(rc);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .INTR => error.Interrupted,
+        else => error.PollFailed,
+    };
 }
 
 /// Self-pipe: both ends non-blocking and close-on-exec.
