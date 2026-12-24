@@ -33,10 +33,12 @@ fn nativeLibStep(
     return step;
 }
 
-/// Installs md-layer-proxy. Returns the step that runs its tests.
+/// Installs md-layer-proxy, and exposes its Wayland code as `dep.module("wayland")`. Returns the step that runs its tests.
 fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
     const recording = b.createModule(.{ .root_source_file = b.path("wlproxy/tools/recording.zig") });
     const layer = b.createModule(.{ .root_source_file = b.path("src-zig/protocol/layer.zig") });
+    const wayland = b.addModule("wayland", .{ .root_source_file = b.path("wlproxy/src/wayland.zig") });
+    wayland.addImport("layer", layer);
     const exe = b.addExecutable(.{
         .name = "md-layer-proxy",
         .root_module = b.createModule(.{

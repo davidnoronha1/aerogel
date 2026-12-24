@@ -2,6 +2,7 @@
 //!
 //! Opcodes, argument orders, and enum values verified against upstream XML:
 //!   - wayland.xml                     (wayland 1.26.0)
+//!   - viewporter.xml                  (wayland-protocols 1.49, v1)
 //!   - xdg-shell.xml                   (wayland-protocols 1.49, v7)
 //!   - xdg-decoration-unstable-v1.xml  (wayland-protocols 1.49, v2)
 //!   - wlr-layer-shell-unstable-v1.xml (wlroots/wlr-protocols master, v5)
@@ -35,6 +36,23 @@ pub fn parseHeader(bytes: []const u8) Error!Header {
         .size = size,
     };
 }
+
+pub const Message = struct { header: Header, bytes: []const u8 };
+
+/// The whole messages at the start of `buf`. After the last one, `pos` is where a partial one starts.
+pub const Messages = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    pub fn next(self: *Messages) Error!?Message {
+        const rest = self.buf[self.pos..];
+        if (rest.len < header_size) return null;
+        const header = try parseHeader(rest);
+        if (rest.len < header.size) return null;
+        self.pos += header.size;
+        return .{ .header = header, .bytes = rest[0..header.size] };
+    }
+};
 
 /// Safe reader over a single message's payload (bytes after the 8-byte header).
 pub const Reader = struct {
@@ -138,6 +156,7 @@ pub const wl_display = struct {
     pub const req_sync: u16 = 0; // (callback: new_id<wl_callback>)
     pub const req_get_registry: u16 = 1; // (registry: new_id<wl_registry>)
     // events
+    pub const ev_error: u16 = 0; // (object_id: object, code: uint, message: string)
     pub const ev_delete_id: u16 = 1; // (id: uint)
 };
 
@@ -149,17 +168,26 @@ pub const wl_registry = struct {
     pub const ev_global_remove: u16 = 1; // (name: uint)
 };
 
+pub const wl_callback = struct {
+    // events
+    pub const ev_done: u16 = 0; // (callback_data: uint)
+};
+
 pub const wl_compositor = struct {
     // requests
+    pub const req_create_surface: u16 = 0; // (id: new_id<wl_surface>)
     pub const req_create_region: u16 = 1; // (id: new_id<wl_region>)
 };
 
 pub const wl_surface = struct {
     // requests
+    pub const req_destroy: u16 = 0;
     pub const req_attach: u16 = 1; // (buffer: object<wl_buffer>?, x: int, y: int)
+    pub const req_frame: u16 = 3; // (callback: new_id<wl_callback>)
     pub const req_set_opaque_region: u16 = 4; // (region: object<wl_region>?)
     pub const req_set_input_region: u16 = 5; // (region: object<wl_region>?)
     pub const req_commit: u16 = 6;
+    pub const req_damage_buffer: u16 = 9; // (since v4) (x: int, y: int, width: int, height: int)
 };
 
 pub const wl_region = struct {
@@ -172,6 +200,8 @@ pub const wl_region = struct {
 pub const wl_shm = struct {
     // requests
     pub const req_create_pool: u16 = 0; // (id: new_id<wl_shm_pool>, fd, size: int)
+    // enum format
+    pub const format_xrgb8888: u32 = 1;
 };
 
 pub const wl_shm_pool = struct {
@@ -184,11 +214,20 @@ pub const wl_shm_pool = struct {
 pub const wl_buffer = struct {
     // requests
     pub const req_destroy: u16 = 0;
+    // events
+    pub const ev_release: u16 = 0;
 };
 
 pub const wl_output = struct {
+    // requests
+    pub const req_release: u16 = 0; // (since v3)
     // events
+    pub const ev_geometry: u16 = 0; // (x, y, physical_width, physical_height, subpixel: int, make, model: string, transform: int)
+    pub const ev_mode: u16 = 1; // (flags: uint, width: int, height: int, refresh: int)
+    pub const ev_done: u16 = 2; // (since v2)
     pub const ev_name: u16 = 4; // (since v4) (name: string)
+    // enum mode (bitfield)
+    pub const mode_current: u32 = 1;
 };
 
 pub const wl_seat = struct {
@@ -208,6 +247,18 @@ pub const wl_keyboard = struct {
     // events
     pub const ev_enter: u16 = 1; // (serial: uint, surface: object, keys: array)
     pub const ev_leave: u16 = 2; // (serial: uint, surface: object)
+};
+
+/// viewporter.xml (wayland-protocols 1.49, v1)
+pub const wp_viewporter = struct {
+    // requests
+    pub const req_get_viewport: u16 = 1; // (id: new_id<wp_viewport>, surface: object<wl_surface>)
+};
+
+pub const wp_viewport = struct {
+    // requests
+    pub const req_destroy: u16 = 0;
+    pub const req_set_destination: u16 = 2; // (width: int, height: int)
 };
 
 /// xdg-shell.xml (wayland-protocols 1.49, v7)

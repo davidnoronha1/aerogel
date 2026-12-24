@@ -4,6 +4,7 @@ const wire = @import("../src/wire.zig");
 const config_mod = @import("../src/config.zig");
 const translator_mod = @import("../src/translator.zig");
 const io = @import("../src/io.zig");
+const socket = @import("../src/socket.zig");
 
 /// Handle a control message the way the proxy's loop does, for one client.
 fn command(cfg: *config_mod.Config, t: ?*translator_mod.Translator, text: []const u8, can_reply: bool, out: ?*std.ArrayList(u8)) !void {
@@ -980,7 +981,7 @@ test "SCM_RIGHTS descriptor order over socketpair" {
         _ = linux.close(f);
     };
 
-    const sr = io.sendWithFds(sv[0], "hello", &send_fds);
+    const sr = socket.sendWithFds(sv[0], "hello", &send_fds);
     switch (sr) {
         .sent => |s| {
             try std.testing.expectEqual(@as(usize, 5), s.nbytes);
@@ -991,7 +992,7 @@ test "SCM_RIGHTS descriptor order over socketpair" {
 
     var rbuf: [64]u8 = undefined;
     var rfds: [8]linux.fd_t = undefined;
-    const rr = io.recvWithFds(sv[1], &rbuf, &rfds);
+    const rr = socket.recvWithFds(sv[1], &rbuf, &rfds);
     switch (rr) {
         .data => |d| {
             try std.testing.expectEqualStrings("hello", rbuf[0..d.nbytes]);

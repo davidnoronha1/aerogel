@@ -30,7 +30,8 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
   `platform.*` function (add one, with a generic fallback, if it's missing). Keep
   `zig build -Dtarget=x86_64-macos|aarch64-macos|x86_64-windows|x86_64-freebsd` compiling.
 - `wlproxy/` — `md-layer-proxy`, a separate Linux-only program that shows Chromium windows as
-  layer-shell panels. The rule above doesn't apply to it. `desktop.zig` speaks its control
+  layer-shell panels. The rule above doesn't apply to it. `src/wayland.zig` exports its wire format
+  and socket code as the package's `wayland` module, for small Wayland clients. `desktop.zig` speaks its control
   protocol; `tests/desktop.zig` checks the two against each other.
 - `docs/daemon.md` — shared daemon mode architecture, control socket protocol, origin isolation, lifecycle, and launcher client API.
 - `docs/bridge.md` — deep-dive design doc for the data-plane rewrite (read

@@ -292,18 +292,13 @@ pub const Translator = struct {
         if (buffered) try partial.appendSlice(self.alloc, data);
         const src: []const u8 = if (buffered) partial.items else data;
 
-        var off: usize = 0;
-        while (src.len - off >= wire.header_size) {
-            const hdr = try wire.parseHeader(src[off..]);
-            if (src.len - off < hdr.size) break;
-            try @call(.auto, handle, .{ self, src[off .. off + hdr.size], hdr } ++ args);
-            off += hdr.size;
-        }
+        var messages: wire.Messages = .{ .buf = src };
+        while (try messages.next()) |m| try @call(.auto, handle, .{ self, m.bytes, m.header } ++ args);
 
         if (buffered) {
-            partial.replaceRangeAssumeCapacity(0, off, &.{});
+            partial.replaceRangeAssumeCapacity(0, messages.pos, &.{});
         } else {
-            try partial.appendSlice(self.alloc, src[off..]);
+            try partial.appendSlice(self.alloc, src[messages.pos..]);
         }
     }
 

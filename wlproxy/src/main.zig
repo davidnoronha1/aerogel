@@ -12,6 +12,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const config_mod = @import("config.zig");
 const io = @import("io.zig");
+const socket = @import("socket.zig");
 
 const usage =
     \\Usage: md-layer-proxy [--config FILE | --control PATH] [--log] -- COMMAND ARGS...
@@ -189,13 +190,10 @@ pub fn main(init: std.process.Init.Minimal) void {
     };
 
     var upstream_path_buf: [256]u8 = undefined;
-    const upstream_path = if (std.mem.startsWith(u8, orig_display, "/"))
-        orig_display
-    else
-        std.fmt.bufPrint(&upstream_path_buf, "{s}/{s}", .{ runtime_dir, orig_display }) catch {
-            io.logStderr("upstream WAYLAND_DISPLAY path too long");
-            linux.exit(1);
-        };
+    const upstream_path = socket.displayPath(&upstream_path_buf, runtime_dir, orig_display) catch {
+        io.logStderr("upstream WAYLAND_DISPLAY path too long");
+        linux.exit(1);
+    };
 
     if (control_path != null and config_path != null) {
         io.logStderr("choose --control or --config");
