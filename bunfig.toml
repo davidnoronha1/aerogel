@@ -1,0 +1,3 @@
+# One node_modules for all the workspaces, so that ui/ resolves the same packages from every app.
+[install]
+linker = "hoisted"

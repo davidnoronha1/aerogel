@@ -1,0 +1,15 @@
+{
+  "name": "aerogel-apps",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "ui",
+    "diskspace",
+    "gsnode"
+  ],
+  "scripts": {
+    "dev:ui": "bun --cwd ui run dev",
+    "build": "bun --cwd diskspace run build && bun --cwd gsnode run build",
+    "typecheck": "bun --cwd ui run typecheck && bun --cwd diskspace run typecheck && bun --cwd gsnode run typecheck"
+  }
+}

@@ -307,6 +307,7 @@ aerogel/
 │   ├── aerogel.zig       # Pure-Zig SDK: arena, reflection, comptime exportLibrary
 │   ├── aerogel_export.h  # RPC export dispatcher macros (C)
 │   └── aerogel.js        # JavaScript runtime with JIT accessor compiler and frame decoder
+├── ui/                   # @aerogel/ui: Preact components and design tokens for microapp frontends
 ├── diskspace/            # DiskSpace microapp (Preact Canvas + C libarchive engine)
 ├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
 └── demos/
