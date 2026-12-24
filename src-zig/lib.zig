@@ -60,6 +60,16 @@ pub const Source = tasks_mod.Source;
 pub const PollFd = @import("platform/platform.zig").event.PollFd;
 
 // ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+/// A native feature for `Options.capabilities`: pages call its commands and
+/// follow its channels.
+pub const Capability = @import("capability.zig").Capability;
+/// What a capability's `start` receives.
+pub const CapabilityHost = @import("capability.zig").Host;
+
+// ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 

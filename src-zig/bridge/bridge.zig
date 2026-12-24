@@ -20,6 +20,7 @@ const queue_mod = @import("call_queue.zig");
 const host_api = @import("host_api.zig");
 const manifest_mod = @import("manifest.zig");
 const caller = @import("caller.zig");
+const Capabilities = @import("../capability.zig").Capabilities;
 
 pub const Peer = queue_mod.Peer;
 pub const NativeCallRequest = queue_mod.NativeCallRequest;
@@ -46,6 +47,9 @@ pub const BridgeServer = struct {
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
     /// follow the native library's, see `caller.listFunctions`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
+    /// Compiled-in capabilities (borrowed; the app owns them). Their function
+    /// ids follow the built-in ones.
+    capabilities: ?*Capabilities = null,
     /// Borrowed from the owning App until bridge shutdown. Only set for opted-in widgets.
     popout_window: ?*const DesktopWindow = null,
     secret: [32]u8,
@@ -163,6 +167,18 @@ pub const BridgeServer = struct {
             return false;
         }
 
+        if (self.capabilities) |capabilities| {
+            const first = caller.functionCount(self.native, self.builtin);
+            if (fn_id >= first) {
+                self.callCapability(capabilities, fn_id - first, payload) catch |err| {
+                    self.sendError(peer, token, @errorName(err));
+                    return false;
+                };
+                self.sendAck(peer, token);
+                return false;
+            }
+        }
+
         const target = caller.resolve(self.native, self.builtin, fn_id) catch |err| {
             self.sendError(peer, token, switch (err) {
                 error.NoCapabilities => "No native capabilities loaded",
@@ -202,6 +218,18 @@ pub const BridgeServer = struct {
             return false;
         };
         return true;
+    }
+
+    fn callCapability(self: *BridgeServer, capabilities: *Capabilities, index: usize, json: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const function = capabilities.function(index) orelse return error.UnknownFunction;
+        const name = try function.name(arena.allocator());
+        if (!self.functionAllowed(name)) {
+            log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{name});
+            return error.PermissionDenied;
+        }
+        try function.call(arena.allocator(), json);
     }
 
     /// Who receives messages sent by pages. The manifest tells the page, which

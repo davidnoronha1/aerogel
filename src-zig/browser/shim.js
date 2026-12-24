@@ -28,12 +28,45 @@
   const _pending = new Map();
   const _messageHandlers = new Map();
   const _launchHandlers = new Set();
+  // The latest value native code published on each channel, and the open `Channel`s by name.
+  const _latest = new Map();
+  const _channels = new Map();
   let _tok = 0;
 
   // Libraries written in C name a missing type "void"; Zig ones leave it empty.
   const isVoid = (type) => !type || type === "void";
   const toBytes = (data) =>
     !data ? new Uint8Array(0) : data instanceof Uint8Array ? data : new Uint8Array(data);
+
+  // Like BroadcastChannel, for what native code publishes. A new one first gets the latest value.
+  class Channel extends EventTarget {
+    #onmessage = null;
+    constructor(name) {
+      super();
+      this.name = String(name);
+      if (!_channels.has(this.name)) _channels.set(this.name, new Set());
+      _channels.get(this.name).add(this);
+      // Once the caller has had the chance to listen.
+      if (_latest.has(this.name)) queueMicrotask(() => _deliver(this));
+    }
+    get onmessage() { return this.#onmessage; }
+    set onmessage(cb) {
+      this.removeEventListener("message", this.#onmessage);
+      this.#onmessage = typeof cb === "function" ? cb : null;
+      this.addEventListener("message", this.#onmessage);
+    }
+    close() { _channels.get(this.name).delete(this); }
+  }
+
+  function _deliver(channel) {
+    if (!_channels.get(channel.name).has(channel)) return;
+    channel.dispatchEvent(new MessageEvent("message", { data: _latest.get(channel.name), origin: _origin }));
+  }
+
+  function _publish(changed) {
+    for (const [name, value] of Object.entries(changed)) _latest.set(name, value);
+    for (const name of Object.keys(changed)) for (const channel of [...(_channels.get(name) ?? [])]) _deliver(channel);
+  }
 
   function _nextToken() {
     _tok = (_tok + 1) >>> 0 || 1;
@@ -86,6 +119,7 @@
           for (const cb of _launchHandlers) { try { cb(parsed); } catch(e){ console.error(e); } }
         } catch (e) { console.error("[🦆] invalid launch payload", e); }
       }
+      if (topic === "_aerogel/channels") return _publish(JSON.parse(new TextDecoder().decode(data)));
       const handlers = _messageHandlers.get(topic);
       if (handlers) for (const cb of handlers) { try { cb(data); } catch(e){ console.error(e); } }
       return;
@@ -123,6 +157,7 @@
             _schema = AEROGEL.compileSchema(_manifest.messages || [], _origin);
             _ws = ws;
             settled = true;
+            _publish(_manifest.channels);
             console.log(
               `%c🦆 aerogel ready`,
               "font-weight:bold;color:#FF7F50",
@@ -192,6 +227,10 @@
       await readyPromise;
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);
+      if (fn.inputType === "json") {
+        const reply = await bridgeApi.callFn(name, new TextEncoder().encode(JSON.stringify(input ?? {})));
+        return reply.length ? JSON.parse(new TextDecoder().decode(reply)) : undefined;
+      }
       if (!_schema) throw new Error(`[🦆] '${name}' needs a message schema; none was published`);
       const arena = isVoid(fn.inputType)
         ? _schema.empty()
@@ -224,6 +263,7 @@
       set.add(cb);
       return () => set.delete(cb);
     },
+    Channel,
     fileUrl(token) {
       return AEROGEL.fileUrl(_origin, token);
     },

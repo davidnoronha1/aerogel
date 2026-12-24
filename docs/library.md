@@ -147,6 +147,7 @@ Useful `options` fields:
 | `auto_run_override` | Overrides `config.autoRun` (`""` clears it) |
 | `allow_embedded_package` | Detect an attached self-extracting package (default `true`) |
 | `assets` | Files compiled into the program (`.{ .path = "index.html", .bytes = @embedFile(...) }`), served instead of `config.appDirectory` |
+| `capabilities` | Native features compiled into the program, see [Capabilities](#5-capabilities) |
 | `default_installer` | Wire built-in installer/uninstaller bridge hooks (default `true`) |
 
 ---
@@ -246,7 +247,56 @@ All of these can be called from any thread. Before freeing what was handed to a 
 `app.runInDaemonWindow(init, options)` opens the app in a window of the shared daemon and serves it
 until that closes.
 
-## 5. Packaging & Installer Hooks
+## 5. Capabilities
+
+A capability is a native feature compiled into the program. `App.init` starts it, connects it to the
+pages, and `app.deinit()` stops it, so the program needs no HTTP routes or message handling for it:
+
+```zig
+var lamp: Lamp = .{};
+const app = try aerogel.App.init(init, .{
+    .config = config,
+    .capabilities = &.{.init("lamp", &lamp)},
+});
+```
+
+```zig
+const Lamp = struct {
+    host: aerogel.CapabilityHost = undefined,
+
+    pub const Command = union(enum) { level: struct { percent: i32 }, off };
+
+    pub fn start(self: *Lamp, host: aerogel.CapabilityHost) !void {
+        self.host = host; // allocator, io, environ_map, loop
+        host.publish("level", 10);
+    }
+    pub fn stop(self: *Lamp) void { ... }
+
+    pub fn run(self: *Lamp, command: Command) !void {
+        switch (command) {
+            .level => |l| self.host.publish("level", l.percent),
+            .off => self.host.publish("level", 0),
+        }
+    }
+};
+```
+
+```js
+await aerogel.call("lamp.level", { percent: 40 });
+
+const level = new aerogel.Channel("lamp.level"); // works like a BroadcastChannel
+level.onmessage = (event) => show(event.data);   // or addEventListener("message", ...)
+level.close();
+```
+
+- Each field of `Command` is a function. Its input is JSON. The call resolves without a value, or is
+  rejected with the name of the error `run` returned. `permissions.functions` applies to these names too.
+- `run` is called on the app's loop, so it must not wait for long. Hand slow work to `host.loop.worker()`.
+- `host.publish` works from any thread. aerogel keeps the latest value of each channel: a new or
+  reloaded page gets all of them at once, and later only those that changed.
+- `Command` and `run` can be left out. A capability that fails to start is logged and left out.
+
+## 6. Packaging & Installer Hooks
 
 `App` detects a self-extracting package appended to its own executable
 automatically. Package the consumer binary with `aerogel-tool` (built from the

@@ -31,6 +31,7 @@ const Config = config_mod.Config;
 const Tasks = @import("server/tasks.zig").Tasks;
 const client = @import("daemon/client.zig");
 const DesktopWindow = @import("desktop.zig");
+const capability_mod = @import("capability.zig");
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -50,6 +51,9 @@ pub const Options = struct {
     allow_embedded_package: bool = true,
     /// Wire the built-in shortcut installer/uninstaller handlers to the bridge.
     default_installer: bool = true,
+    /// Native features compiled into this program, started here and stopped by
+    /// `App.deinit()`.
+    capabilities: []const capability_mod.Capability = &.{},
     /// Files compiled into this program, which the file server then serves
     /// instead of `config.appDirectory`. They must outlive the app.
     assets: ?[]const server_mod.Asset = null,
@@ -78,6 +82,7 @@ pub const App = struct {
     builtin_fs: ?*builtin_fs_mod.BuiltinFs = null,
     bridge: ?*BridgeServer = null,
     server: ?*BridgeHttpServer = null,
+    capabilities: ?*capability_mod.Capabilities = null,
     auto_run_child: ?std.process.Child = null,
     install_target_config: ?*Config = null,
 
@@ -296,6 +301,15 @@ pub const App = struct {
         self.builtin_fs = hosted.builtin_fs;
         self.bridge = hosted.bridge;
         self.server = hosted.sub_server;
+
+        if (options.capabilities.len > 0) {
+            self.capabilities = try .start(allocator, io, options.capabilities, .{
+                .environ_map = self.environ_map,
+                .loop = &daemon.loop.tasks,
+                .outbox = &hosted.bridge.outbox,
+            });
+            hosted.bridge.capabilities = self.capabilities;
+        }
 
         log_mod.logger.info("Starting app {s} on port {d} (daemon single-app mode)", .{
             label,
@@ -523,6 +537,12 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        // First: they use the loop and the bridge.
+        if (self.capabilities) |capabilities| {
+            if (self.bridge) |bridge| bridge.capabilities = null;
+            capabilities.stop();
+            self.capabilities = null;
+        }
         if (self.daemon) |d| {
             d.deinit();
             self.daemon = null;

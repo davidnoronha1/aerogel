@@ -6,6 +6,7 @@ test {
     _ = @import("tests/browser/js_api.zig");
     _ = @import("tests/browser/singleton.zig");
     _ = @import("tests/browser/wrapper.zig");
+    _ = @import("tests/capability.zig");
     _ = @import("tests/cli_args.zig");
     _ = @import("tests/desktop.zig");
     if (builtin.os.tag == .linux) _ = @import("src-zig/platform/linux/window.zig");

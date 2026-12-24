@@ -39,6 +39,16 @@ pub const Manifest = struct {
     popoutHeight: ?u31 = null,
     functions: []const FunctionManifest,
     messages: []const MessageManifest,
+    /// The latest value of every channel, by name.
+    channels: RawJson,
+};
+
+const RawJson = struct {
+    text: []const u8,
+
+    pub fn jsonStringify(self: RawJson, json: anytype) !void {
+        try json.print("{s}", .{self.text});
+    }
 };
 
 /// The JSON sent to a page after it authenticates: the functions it may call and
@@ -61,6 +71,22 @@ pub fn build(self: *BridgeServer) ![]u8 {
             .outputType = f.outputType,
             .async = f.is_async,
         });
+    }
+
+    if (self.capabilities) |capabilities| {
+        const first = fns_list.len;
+        var i: usize = 0;
+        while (capabilities.function(i)) |function| : (i += 1) {
+            const name = try function.name(arena_alloc);
+            if (!self.functionAllowed(name)) continue;
+            try fn_manifests.append(.{
+                .id = @intCast(first + i),
+                .name = name,
+                .inputType = "json",
+                .outputType = "",
+                .async = false,
+            });
+        }
     }
 
     if (self.native) |nat| {
@@ -89,6 +115,7 @@ pub fn build(self: *BridgeServer) ![]u8 {
         .popoutHeight = if (self.popout_window) |w| w.popoutHeight() else null,
         .functions = fn_manifests.items,
         .messages = msg_manifests.items,
+        .channels = if (self.capabilities) |c| .{ .text = try c.channels.all(arena_alloc) } else .{ .text = "{}" },
     };
 
     return std.json.Stringify.valueAlloc(self.allocator, manifest, .{});

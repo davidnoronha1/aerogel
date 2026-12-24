@@ -50,6 +50,11 @@ pub fn checkBuiltinCollisions(native: ?*const NativeCapability) !void {
     }
 }
 
+/// How many ids `listFunctions` gives out. Those after them are capabilities'.
+pub fn functionCount(native: ?*const NativeCapability, builtin: ?*const BuiltinFs) usize {
+    return nativeFunctionCount(native) + if (builtin != null) builtin_fs_mod.function_names.len else 0;
+}
+
 pub fn nativeFunctionCount(native: ?*const NativeCapability) usize {
     const nat = native orelse return 0;
     return nat.functions.items.len + nat.async_functions.items.len;
