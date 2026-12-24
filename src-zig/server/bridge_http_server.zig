@@ -30,9 +30,25 @@ const GzipCacheEntry = struct {
     gz: []u8,
 };
 
+/// A file compiled into the program. `path` is like `index.html` or `img/a.png`.
+pub const Asset = struct { path: []const u8, bytes: []const u8 };
+
 pub const AssetSource = union(enum) {
     disk: []const u8,
     package: *PackageReader,
+    embedded: []const Asset,
+
+    /// The file at `path`, from a source that holds its files in memory.
+    fn find(self: AssetSource, path: []const u8) ?[]const u8 {
+        switch (self) {
+            .disk => return null,
+            .package => |package| return if (package.find(path)) |entry| entry.content else null,
+            .embedded => |assets| {
+                for (assets) |asset| if (std.mem.eql(u8, asset.path, path)) return asset.bytes;
+                return null;
+            },
+        }
+    }
 };
 
 /// Takes over upgraded WebSockets, so that they do not block the calling thread.
@@ -313,6 +329,9 @@ pub const BridgeHttpServer = struct {
     /// Markup inserted right after `<head>` of every served HTML page: the
     /// bridge's token and shim. Owned.
     html_injection: ?[]u8,
+    /// If set, HTML pages, which carry the bridge's token, are only served to
+    /// requests with `?k=<page_token>`.
+    page_token: ?[32]u8 = null,
     arena_lock: std.Io.Mutex = .init,
     cached_arena: ?std.heap.ArenaAllocator = null,
     gzip_cache_lock: std.Io.Mutex = .init,
@@ -328,11 +347,11 @@ pub const BridgeHttpServer = struct {
 
         const owned_assets: AssetSource = switch (options.assets) {
             .disk => |d| .{ .disk = try std.fs.path.resolve(allocator, &.{ cwd_path, d }) },
-            .package => |p| .{ .package = p },
+            .package, .embedded => options.assets,
         };
         errdefer switch (owned_assets) {
             .disk => |d| allocator.free(d),
-            .package => {},
+            .package, .embedded => {},
         };
 
         const owned_origin = try allocator.dupe(u8, options.origin);
@@ -367,7 +386,7 @@ pub const BridgeHttpServer = struct {
                     try allowed_roots.append(abs_p);
                 }
             },
-            .package => {},
+            .package, .embedded => {},
         }
 
         if (options.allowed_paths) |paths| {
@@ -419,7 +438,7 @@ pub const BridgeHttpServer = struct {
     pub fn isPathAllowed(self: *const BridgeHttpServer, abs_target: []const u8) bool {
         switch (self.assets) {
             .disk => |abs_d| if (isUnderRoot(abs_target, abs_d)) return true,
-            .package => {},
+            .package, .embedded => {},
         }
         for (self.allowed_roots.items) |root| {
             if (isUnderRoot(abs_target, root)) return true;
@@ -440,7 +459,7 @@ pub const BridgeHttpServer = struct {
         self.allocator.free(self.origin);
         switch (self.assets) {
             .disk => |d| self.allocator.free(d),
-            .package => {},
+            .package, .embedded => {},
         }
         for (self.allowed_roots.items) |r| {
             self.allocator.free(r);
@@ -687,6 +706,17 @@ pub const BridgeHttpServer = struct {
         return true;
     }
 
+    fn mayOpenPage(self: *const BridgeHttpServer, req: *const Request) bool {
+        const token = self.page_token orelse return true;
+        var params = std.mem.tokenizeScalar(u8, req.query, '&');
+        while (params.next()) |param| {
+            if (!std.mem.startsWith(u8, param, "k=")) continue;
+            const given = param["k=".len..];
+            return given.len == token.len and std.crypto.timing_safe.eql([32]u8, token, given[0..32].*);
+        }
+        return false;
+    }
+
     /// File-server middleware: serves static assets from the configured source.
     fn staticMiddleware(ctx: ?*anyopaque, req: *Request, res: *Response, next: *const Next) anyerror!void {
         const self: *BridgeHttpServer = @ptrCast(@alignCast(ctx.?));
@@ -716,11 +746,11 @@ pub const BridgeHttpServer = struct {
         }
 
         switch (self.assets) {
-            .package => |pkg| {
-                if (pkg.find(rel_path)) |entry| {
-                    const data = entry.content;
+            .package, .embedded => {
+                if (self.assets.find(rel_path)) |data| {
                     const content_type = mime.getMimeType(std.fs.path.extension(rel_path));
                     if (is_html or std.mem.eql(u8, content_type, "text/html")) {
+                        if (!self.mayOpenPage(req)) return res.send(403, "text/plain; charset=utf-8", "Forbidden");
                         try self.sendHtml(res, req.raw_url, "embedded", data, accept_gzip, is_head);
                     } else {
                         log_mod.logger.debug("[HTTP] 200 OK: {s} -> embedded:{s} ({s}, {d} bytes)", .{ req.raw_url, rel_path, content_type, data.len });
@@ -824,6 +854,10 @@ pub const BridgeHttpServer = struct {
     fn tryServeDiskHtml(self: *BridgeHttpServer, req: *Request, res: *Response, abs_path: []const u8, accept_gzip: bool, is_head: bool) !bool {
         var file = std.Io.Dir.cwd().openFile(self.io, abs_path, .{}) catch return false;
         defer file.close(self.io);
+        if (!self.mayOpenPage(req)) {
+            try res.send(403, "text/plain; charset=utf-8", "Forbidden");
+            return true;
+        }
         const st = file.stat(self.io) catch return false;
         if (st.size > 10 * 1024 * 1024) return false;
         var compress = accept_gzip and !is_head and st.size > 256 and st.size <= gzip_cache_max_entry_bytes;

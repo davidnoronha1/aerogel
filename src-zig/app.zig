@@ -48,6 +48,9 @@ pub const Options = struct {
     allow_embedded_package: bool = true,
     /// Wire the built-in shortcut installer/uninstaller handlers to the bridge.
     default_installer: bool = true,
+    /// Files compiled into this program, which the file server then serves
+    /// instead of `config.appDirectory`. They must outlive the app.
+    assets: ?[]const server_mod.Asset = null,
 };
 
 pub const App = struct {
@@ -244,7 +247,9 @@ pub const App = struct {
         }
         var asset_src: server_mod.AssetSource = .{ .disk = resolved_base_dir };
         if (self.config.fileServer) {
-            if (self.package) |*p| asset_src = .{ .package = p };
+            if (self.package) |*p| {
+                asset_src = .{ .package = p };
+            } else if (options.assets) |files| asset_src = .{ .embedded = files };
         }
 
         const services = try app_core.createServices(allocator, io, .{

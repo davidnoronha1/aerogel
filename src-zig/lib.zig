@@ -81,6 +81,7 @@ pub const Response = server_mod.Response;
 pub const Middleware = server_mod.Middleware;
 pub const Next = server_mod.Next;
 pub const AssetSource = server_mod.AssetSource;
+pub const Asset = server_mod.Asset;
 pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
 
 // ---------------------------------------------------------------------------

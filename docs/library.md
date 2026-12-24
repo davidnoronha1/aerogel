@@ -146,6 +146,7 @@ Useful `options` fields:
 | `working_dir` | Working directory for assets/config resolution |
 | `auto_run_override` | Overrides `config.autoRun` (`""` clears it) |
 | `allow_embedded_package` | Detect an attached self-extracting package (default `true`) |
+| `assets` | Files compiled into the program (`.{ .path = "index.html", .bytes = @embedFile(...) }`), served instead of `config.appDirectory` |
 | `default_installer` | Wire built-in installer/uninstaller bridge hooks (default `true`) |
 
 ---

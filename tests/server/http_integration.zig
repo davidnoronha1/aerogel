@@ -95,6 +95,59 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     }
 }
 
+test "bridge_http_server: embedded files, and pages that need the token" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "index.html", .data = "<html><head></head>page</html>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.js", .data = "script" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+
+    const right = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const wrong = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    for ([_]server_mod.AssetSource{
+        .{ .disk = dir },
+        .{ .embedded = &.{
+            .{ .path = "index.html", .bytes = "<html><head></head>page</html>" },
+            .{ .path = "app.js", .bytes = "script" },
+        } },
+    }) |assets| {
+        const br = try BridgeServer.init(alloc, io, null, null);
+        defer br.deinit();
+        const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = assets, .bridge = br });
+        defer srv.deinit();
+        try srv.addDefaultMiddleware();
+        srv.page_token = right.*;
+
+        const EventLoop = @import("../../src-zig/server/event_loop.zig").EventLoop;
+        const loop = try EventLoop.init(alloc, io, srv, br);
+        defer loop.stopAndDestroy();
+        try loop.startThread();
+
+        for ([_][]const u8{ "/", "/index.html", "/?k=", "/?k=" ++ wrong, "/?x=" ++ right, "/?k=" ++ right ++ "a" }) |path| {
+            const refused = try test_http.fetch(alloc, io, srv.port, .{ .path = path });
+            defer refused.deinit(alloc);
+            try std.testing.expectEqual(.forbidden, refused.status);
+            try std.testing.expect(std.mem.indexOf(u8, refused.body, &br.secret) == null);
+        }
+        const page = try test_http.fetch(alloc, io, srv.port, .{ .path = "/?x=1&k=" ++ right });
+        defer page.deinit(alloc);
+        try std.testing.expectEqual(.ok, page.status);
+        try std.testing.expect(std.mem.indexOf(u8, page.body, &br.secret) != null);
+        // Other files hold no secret.
+        const script = try test_http.fetch(alloc, io, srv.port, .{ .path = "/app.js" });
+        defer script.deinit(alloc);
+        try std.testing.expectEqualStrings("script", script.body);
+        if (assets == .embedded) {
+            const missing = try test_http.fetch(alloc, io, srv.port, .{ .path = "/build.zig" });
+            defer missing.deinit(alloc);
+            try std.testing.expectEqual(.not_found, missing.status);
+        }
+    }
+}
+
 test "originMatches: loopback names are one origin, a daemon app's is its own" {
     const matches = files_mod.originMatches;
     try std.testing.expect(matches("http://localhost:80", "http://127.0.0.1:80"));
