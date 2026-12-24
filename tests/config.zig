@@ -27,27 +27,36 @@ test "config defaults" {
     try std.testing.expectEqualStrings("auto", cfg.browser);
 }
 
-test "config: launch.grantArgFiles defaults to none and merges variants" {
+test "config: launch policy defaults and merges variants" {
     const alloc = std.testing.allocator;
     {
         var cfg = try Config.fromSlice(alloc, null, "{}", null, null);
         defer cfg.deinit();
         try std.testing.expectEqual(LaunchGrantArgFiles.none, cfg.launch.grantArgFiles);
+        try std.testing.expect(!cfg.launch.requireDaemon);
+        try std.testing.expect(!cfg.launch.preferLayerProxy);
     }
     {
         const json =
-            \\{"appId":"demo","launch":{"grantArgFiles":"read"},"variants":{"rw":{"launch":{"grantArgFiles":"read_write"}}}}
+            \\{"appId":"demo","launch":{"grantArgFiles":"read","requireDaemon":true,"preferLayerProxy":true},
+            \\ "variants":{"rw":{"launch":{"grantArgFiles":"read_write","preferLayerProxy":false}}}}
         ;
         var cfg = try Config.fromSlice(alloc, null, json, null, null);
         defer cfg.deinit();
         try std.testing.expectEqual(LaunchGrantArgFiles.read, cfg.launch.grantArgFiles);
+        try std.testing.expect(cfg.launch.requireDaemon);
+        try std.testing.expect(cfg.launch.preferLayerProxy);
         const out = try cfg.toJson(alloc);
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, "\"grantArgFiles\": \"read\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"requireDaemon\": true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"preferLayerProxy\": true") != null);
 
         var rw = try Config.fromSlice(alloc, null, json, null, "rw");
         defer rw.deinit();
         try std.testing.expectEqual(LaunchGrantArgFiles.read_write, rw.launch.grantArgFiles);
+        try std.testing.expect(rw.launch.requireDaemon);
+        try std.testing.expect(!rw.launch.preferLayerProxy);
     }
 }
 

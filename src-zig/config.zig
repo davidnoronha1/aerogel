@@ -46,10 +46,16 @@ pub const LaunchGrantArgFiles = enum {
 
 pub const LaunchDisk = struct {
     grantArgFiles: ?LaunchGrantArgFiles = null,
+    requireDaemon: ?bool = null,
+    preferLayerProxy: ?bool = null,
 };
 
 pub const LaunchConfig = struct {
     grantArgFiles: LaunchGrantArgFiles = .none,
+    /// Fail rather than starting a standalone browser when the daemon is unavailable.
+    requireDaemon: bool = false,
+    /// Use md-layer-proxy when autostarting on Wayland, if available.
+    preferLayerProxy: bool = false,
 };
 
 pub const PermissionsConfig = struct {
@@ -312,6 +318,8 @@ pub const Config = struct {
                     applyPermissionsDisk(&c.permissions, val);
                 } else if (comptime std.mem.eql(u8, name, "launch")) {
                     if (val.grantArgFiles) |g| c.launch.grantArgFiles = g;
+                    if (val.requireDaemon) |v| c.launch.requireDaemon = v;
+                    if (val.preferLayerProxy) |v| c.launch.preferLayerProxy = v;
                 } else {
                     @field(c, name) = val;
                 }
@@ -359,8 +367,13 @@ pub const Config = struct {
                     };
                 }
             } else if (comptime std.mem.eql(u8, name, "launch")) {
-                if (self.launch.grantArgFiles != .none) {
-                    d.launch = .{ .grantArgFiles = self.launch.grantArgFiles };
+                const launch = self.launch;
+                if (launch.grantArgFiles != .none or launch.requireDaemon or launch.preferLayerProxy) {
+                    d.launch = .{
+                        .grantArgFiles = if (launch.grantArgFiles == .none) null else launch.grantArgFiles,
+                        .requireDaemon = if (launch.requireDaemon) true else null,
+                        .preferLayerProxy = if (launch.preferLayerProxy) true else null,
+                    };
                 }
             } else {
                 @field(d, name) = @field(self, name);

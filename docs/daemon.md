@@ -134,8 +134,18 @@ aerogel daemon close --target <id> [--socket <path>]
 aerogel daemon shutdown [--socket <path>]
 
 # Launch an app through the daemon (autostarts daemon if needed)
-aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+aerogel launch [--config <path>] [--app-dir <dir>] [--variant <name>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--daemon-only | --no-daemon] [-- <argv...>]
 ```
+
+Use `--app-dir` to load `aerogel.cfg.json` (or `config.json`) from an app's directory.
+Use `--config` with it if the config lives elsewhere. Relative paths for files passed with
+`--file` or `--file-rw` resolve against the caller's working directory.
+
+Apps can set `"launch": { "requireDaemon": true, "preferLayerProxy": true }` in their config.
+`requireDaemon` disallows a standalone launch, as does `--daemon-only` for a single invocation.
+`preferLayerProxy` uses `md-layer-proxy` when starting a daemon on Wayland and the proxy is
+available. It reuses an existing daemon with its current wrapper. Explicit browser wrapper
+and browser argument overrides take precedence.
 
 ### Zig client API (`aerogel.client`)
 
@@ -156,7 +166,7 @@ pub fn main(init: std.process.Init) !void {
 
 When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/aerogel/daemon.lock` (`platform.ipc.InstanceLock`, `flock`), re-checks the socket (avoiding races when two launchers start simultaneously), spawns `aerogel daemon` detached (`platform.process.spawnBackground`: `setsid`, stdout/stderr redirected to `daemon.log`), waits for `ping`, and sends `launch`.
 
-**Fallback to standalone** happens **only** if:
+Standalone fallback must be enabled and one of the following conditions must hold:
 - `AEROGEL_NO_DAEMON=1` (or `true`) is set,
 - `--no-daemon` / `options.no_daemon = true` is passed,
 - the app's `aerogel.cfg.json` sets `"daemon": false`, or

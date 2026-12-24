@@ -25,6 +25,8 @@ const launch_args = @import("launch_args.zig");
 const wrapper_mod = @import("../browser/wrapper.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
+const config_mod = @import("../config.zig");
+const DesktopWindow = @import("../desktop.zig");
 
 // ---------------------------------------------------------------------------
 // Launch options and results
@@ -208,17 +210,6 @@ fn wireFiles(arena: std.mem.Allocator, resolved: []const LaunchFileResult) ![]pr
 // ---------------------------------------------------------------------------
 // Control socket commands
 // ---------------------------------------------------------------------------
-
-fn configDisablesDaemon(allocator: std.mem.Allocator, io: std.Io, config_path: ?[]const u8) bool {
-    const p = config_path orelse return false;
-    const data = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(256 * 1024)) catch return false;
-    defer allocator.free(data);
-    const Probe = struct { daemon: ?bool = null };
-    const parsed = std.json.parseFromSlice(Probe, allocator, data, .{ .ignore_unknown_fields = true }) catch return false;
-    defer parsed.deinit();
-    if (parsed.value.daemon) |d| return !d;
-    return false;
-}
 
 /// Connect to the daemon, refusing one run by another user.
 fn connectDaemon(socket_path: []const u8) !platform.Handle {
@@ -430,14 +421,15 @@ fn spawnDaemonDetached(
 }
 
 fn ensureDaemonRunning(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environ: *const std.process.Environ.Map,
+    init: std.process.Init,
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
     requested: Requested,
     wait: protocol.Wait,
+    prefer_layer_proxy: bool,
 ) !void {
+    const allocator = init.gpa;
+    const io = init.io;
     // Fast path: daemon already accepting pings.
     if (try daemonAnswers(allocator, paths.socket, requested, wait)) return;
 
@@ -448,7 +440,15 @@ fn ensureDaemonRunning(
     // Re-check under lock in case another launcher spawned the daemon while we waited.
     if (try daemonAnswers(allocator, paths.socket, requested, wait)) return;
 
-    try spawnDaemonDetached(allocator, io, environ, paths, options, requested);
+    // This preference applies only to autostart. A running daemon can use
+    // any wrapper unless the caller explicitly requested one.
+    const startup = if (prefer_layer_proxy and requested.raw_wrapper == null) blk: {
+        const desktop = try DesktopWindow.init(init, .{ .name = "aerogel" });
+        const proxy = desktop.browser_wrapper orelse break :blk null;
+        break :blk try Requested.init(init, proxy, requested.raw_args orelse "--disable-gpu");
+    } else null;
+    defer if (startup) |s| s.deinit(allocator);
+    try spawnDaemonDetached(allocator, io, init.environ_map, paths, options, startup orelse requested);
 
     const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(options.wait_timeout_ms));
     while (time_mod.milliTimestamp() < deadline) {
@@ -561,12 +561,20 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     else
         try std.process.currentPathAlloc(io, scratch);
 
-    const abs_cfg: ?[]const u8 = if (options.config_path) |cp| try protocol.absolutePath(scratch, abs_cwd, cp) else null;
     const abs_dir: ?[]const u8 = if (options.app_dir) |d| try protocol.absolutePath(scratch, abs_cwd, d) else null;
+    const abs_cfg: ?[]const u8 = if (options.config_path) |cp|
+        try protocol.absolutePath(scratch, abs_cwd, cp)
+    else if (abs_dir) |dir|
+        try config_mod.pathIn(scratch, dir, config_mod.findDefaultName(io, dir) orelse return error.ConfigNotFound)
+    else
+        null;
+    var config: config_mod.Config = if (abs_cfg) |path| try .fromFile(scratch, io, path, options.variant) else .{};
+    defer config.deinit();
 
-    const disabled = options.no_daemon or env_no_daemon or configDisablesDaemon(allocator, io, abs_cfg);
+    const fallback = options.fallback_standalone and !config.launch.requireDaemon;
+    const disabled = options.no_daemon or env_no_daemon or !config.daemon;
     if (disabled) {
-        if (!shouldFallbackStandalone(true, false, options.fallback_standalone)) return error.DaemonDisabled;
+        if (!shouldFallbackStandalone(true, false, fallback)) return error.DaemonDisabled;
         return runStandaloneFallback(init, options);
     }
 
@@ -576,9 +584,9 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
 
-    ensureDaemonRunning(allocator, io, init.environ_map, &paths, options, requested, .{}) catch |err| {
+    ensureDaemonRunning(init, &paths, options, requested, .{}, config.launch.preferLayerProxy) catch |err| {
         if (err == error.DaemonBrowserWrapperMismatch or err == error.DaemonVersionMismatch) return err;
-        if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
+        if (!shouldFallbackStandalone(false, false, fallback)) return err;
         log_mod.logger.warn("Aerogel daemon unavailable ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
     };
@@ -604,7 +612,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     defer allocator.free(req_line);
 
     const fd = platform.ipc.connect(paths.socket) catch |err| {
-        if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
+        if (!shouldFallbackStandalone(false, false, fallback)) return err;
         log_mod.logger.warn("Could not connect to aerogel daemon ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
     };
@@ -612,7 +620,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     if (!platform.ipc.peerIsSameUser(fd)) return error.DaemonPeerUidMismatch;
 
     platform.handle.writeAll(fd, req_line) catch |err| {
-        if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
+        if (!shouldFallbackStandalone(false, false, fallback)) return err;
         log_mod.logger.warn("Failed sending launch request to daemon ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
     };
@@ -718,9 +726,7 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
     defer paths.deinit(allocator);
 
     try ensureDaemonRunning(
-        allocator,
-        io,
-        init.environ_map,
+        init,
         &paths,
         .{
             .socket_path = options.socket_path,
@@ -733,6 +739,7 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
         },
         requested,
         .{ .stop_flag = options.stop_flag },
+        false,
     );
 
     const req_line = try protocol.encodeRequest(allocator, .window, .{ .url = options.url, .desktop = options.desktop });

@@ -321,8 +321,8 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             opts.config_path = v;
         } else if (cli_args.value(args_iter, a, &.{ "--variant", "-v" })) |v| {
             opts.variant = v;
-        } else if (cli_args.value(args_iter, a, &.{ "--workingDir", "--appDir" })) |v| {
-            opts.app_dir = v;
+        } else if (cli_args.value(args_iter, a, &.{ "--app-dir", "--workingDir", "--appDir" })) |v| {
+            opts.app_dir = v orelse return error.MissingAppDirectory;
         } else if (cli_args.value(args_iter, a, &.{"--socket"})) |v| {
             opts.socket_path = v;
         } else if (cli_args.value(args_iter, a, &.{"--instance-key"})) |v| {
@@ -339,6 +339,8 @@ fn runLaunchCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             opts.browser_args = v orelse return error.MissingBrowserArgsArgument;
         } else if (std.mem.eql(u8, a, "--no-daemon")) {
             opts.no_daemon = true;
+        } else if (std.mem.eql(u8, a, "--daemon-only")) {
+            opts.fallback_standalone = false;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             printUsage();
             return;
@@ -386,7 +388,7 @@ fn printUsage() void {
         \\Usage:
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
         \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
-        \\  aerogel launch --config <path> [--variant <name>] [--workingDir <dir>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--no-daemon] [-- <argv...>]
+        \\  aerogel launch [--config <path>] [--app-dir <dir>] [--variant <name>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--daemon-only | --no-daemon] [-- <argv...>]
         \\
         \\Options:
         \\  --config, -c <path>    config file (json)
