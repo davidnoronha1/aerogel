@@ -4,8 +4,8 @@
 //! only): current pid, child exit check, wait and terminate on a process
 //! HANDLE. Not implemented (returns error.UnsupportedOs): spawning the browser
 //! with CDP pipes (needs STARTUPINFO handle inheritance for fds 3/4, which
-//! Chromium reads via `--remote-debugging-io-pipes`) and detached daemon spawn
-//! (CreateProcessW + DETACHED_PROCESS). No stop handler is installed.
+//! Chromium reads via `--remote-debugging-io-pipes`) and detached daemon and
+//! program spawn (CreateProcessW + DETACHED_PROCESS). No stop handler is installed.
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -65,6 +65,12 @@ pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv:
     _ = exe_path;
     _ = argv;
     _ = log_path;
+    return error.UnsupportedOs;
+}
+
+pub fn spawnDetached(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    _ = allocator;
+    _ = argv;
     return error.UnsupportedOs;
 }
 

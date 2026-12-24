@@ -70,6 +70,7 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | ipc | `defaultRuntimeDir` | `$XDG_RUNTIME_DIR/aerogel`, else `/tmp/aerogel-<uid>` | same, plus `$TMPDIR/aerogel-<uid>` (per-user on macOS) | `%LOCALAPPDATA%\aerogel\run` | — |
 | process | `spawnBrowserWithPipes` (CDP on fds 3/4) | fork + dup2 + execve | same | `UnsupportedOs` | — |
 | process | `spawnBackground` | fork + setsid + execve, output to log | same | `UnsupportedOs` (DETACHED_PROCESS planned) | — |
+| process | `spawnDetached` (a program from `$PATH`, nothing to reap) | double fork + setsid + execve | same | `UnsupportedOs` | — |
 | process | `hasExited`, `waitExit`, `terminate`, `forceKill` | waitpid(WNOHANG), SIGTERM, SIGKILL | same | WaitForSingleObject, TerminateProcess (unverified) | — |
 | process | `ExitWaiter` (one thread that blocks until the child exits, then calls back; reaps it) | waitpid(0) on a 1 MiB thread | same | WaitForSingleObject on a thread (unverified) | — |
 | process | `installStopHandler` | sigaction INT/TERM | same | not installed | — |

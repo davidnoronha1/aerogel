@@ -168,6 +168,35 @@ fn cArgv(arena: std.mem.Allocator, argv: []const []const u8) ![:null]?[*:0]const
     return c_argv;
 }
 
+pub fn spawnDetached(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Looked up here, where a missing program can still be reported.
+    const env = currentEnviron();
+    const path = (std.process.Environ{ .block = env }).getPosix("PATH");
+    const program = try process.findProgram(a, std.Io.Threaded.global_single_threaded.io(), path, argv[0]);
+    const bin_z = try a.dupeSentinel(u8, program, 0);
+    const c_argv = try cArgv(a, argv);
+
+    const pid = c.fork();
+    if (!handle.ok(pid)) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.setsid();
+        // The program is a grandchild, so init reaps it.
+        const grandchild = c.fork();
+        if (grandchild != 0) exitChild(if (handle.ok(grandchild)) 0 else 1);
+        redirect("/dev/null", .{ .ACCMODE = .RDWR }, &.{ 0, 1, 2 });
+        _ = c.execve(bin_z.ptr, c_argv.ptr, env.slice.ptr);
+        exitChild(127);
+    }
+
+    var status: c_int = 0;
+    while (std.posix.errno(c.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+    if (status != 0) return error.ForkFailed;
+}
+
 var stop_flag: ?*std.atomic.Value(bool) = null;
 
 fn handleStopSignal(_: c.SIG) callconv(.c) void {

@@ -5,6 +5,7 @@
 //! |------------------|------------------------------------|-------------------------------|
 //! | browser + pipes  | fork + dup2 onto fds 3/4 + execve  | unsupported (UnsupportedOs)   |
 //! | detached spawn   | fork + setsid + execve             | unsupported (DETACHED_PROCESS planned) |
+//! | detached program | double fork + setsid + execve      | unsupported (UnsupportedOs)   |
 //! | exit / kill      | waitpid(WNOHANG) / SIGTERM/SIGKILL | WaitForSingleObject / TerminateProcess (unverified) |
 //! | stop signal      | sigaction(SIGINT, SIGTERM)         | not installed (unverified)    |
 
@@ -82,6 +83,13 @@ pub fn spawnBrowserWithPipes(allocator: std.mem.Allocator, argv: []const []const
 /// reap it with `hasExited` (a launcher that exits at once leaves it to init).
 pub fn spawnBackground(allocator: std.mem.Allocator, exe_path: []const u8, argv: []const []const u8, log_path: []const u8) !Pid {
     return impl.spawnBackground(allocator, exe_path, argv, log_path);
+}
+
+/// Start the program `argv[0]`, looked up on `$PATH`, on its own: no shell, no input or output, a new
+/// session, and nothing to reap. Fails with `findProgram`'s errors if it can't be found.
+pub fn spawnDetached(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    if (argv.len == 0) return error.EmptyArgv;
+    return impl.spawnDetached(allocator, argv);
 }
 
 /// Set `flag` when the user asks the process to stop (SIGINT/SIGTERM).
