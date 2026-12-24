@@ -528,7 +528,9 @@ pub const Daemon = struct {
             return;
         }
 
-        const line_opt = protocol.readLineFd(self.allocator, fd, protocol.MAX_MESSAGE_BYTES, null) catch |err| {
+        // Clients send their request at once. This is on the loop that serves every app, so
+        // one that sends nothing must not hold it up for long.
+        const line_opt = protocol.readLineFd(self.allocator, fd, protocol.MAX_MESSAGE_BYTES, .{ .timeout_ms = 500 }) catch |err| {
             self.writeError(fd, "read_error", @errorName(err));
             return;
         };

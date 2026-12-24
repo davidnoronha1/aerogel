@@ -237,11 +237,11 @@ fn parseReply(allocator: std.mem.Allocator, line_opt: ?[]u8) !std.json.Parsed(pr
     });
 }
 
-fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8) !std.json.Parsed(protocol.ClientResponse) {
+fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8, wait: protocol.Wait) !std.json.Parsed(protocol.ClientResponse) {
     const fd = try connectDaemon(socket_path);
     defer platform.handle.close(fd);
     try platform.handle.writeAll(fd, req_line);
-    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, null));
+    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, wait));
 }
 
 /// Send one request line to the daemon at the default or overridden socket.
@@ -253,7 +253,7 @@ fn request(
 ) !std.json.Parsed(protocol.ClientResponse) {
     var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
     defer paths.deinit(allocator);
-    return sendRawRequest(allocator, paths.socket, req_line);
+    return sendRawRequest(allocator, paths.socket, req_line, .{});
 }
 
 pub fn ping(
@@ -358,8 +358,10 @@ const Requested = struct {
 };
 
 /// Whether a daemon answers on `socket_path`. One with a different wrapper is an error.
-fn daemonAnswers(allocator: std.mem.Allocator, socket_path: []const u8, requested: Requested) !bool {
-    const resp = sendRawRequest(allocator, socket_path, ping_line) catch return false;
+fn daemonAnswers(allocator: std.mem.Allocator, socket_path: []const u8, requested: Requested, wait: protocol.Wait) !bool {
+    const resp = sendRawRequest(allocator, socket_path, ping_line, wait) catch |err| {
+        return if (err == error.Stopped) err else false;
+    };
     defer resp.deinit();
     try checkDaemonWrapper(allocator, requested.explicit_wrapper, requested.wrapper_argv, resp.value.browserWrapper);
     return true;
@@ -435,22 +437,24 @@ fn ensureDaemonRunning(
     paths: *const socket_util.RuntimePaths,
     options: LaunchOptions,
     requested: Requested,
+    wait: protocol.Wait,
 ) !void {
     // Fast path: daemon already accepting pings.
-    if (try daemonAnswers(allocator, paths.socket, requested)) return;
+    if (try daemonAnswers(allocator, paths.socket, requested, wait)) return;
 
     try platform.fs.ensurePrivateDir(allocator, io, paths.dir);
     var lock = try platform.ipc.InstanceLock.acquire(allocator, paths.lock);
     defer lock.release();
 
     // Re-check under lock in case another launcher spawned the daemon while we waited.
-    if (try daemonAnswers(allocator, paths.socket, requested)) return;
+    if (try daemonAnswers(allocator, paths.socket, requested, wait)) return;
 
     try spawnDaemonDetached(allocator, io, environ, paths, options, requested);
 
     const deadline = time_mod.milliTimestamp() + @as(i64, @intCast(options.wait_timeout_ms));
     while (time_mod.milliTimestamp() < deadline) {
-        if (try daemonAnswers(allocator, paths.socket, requested)) return;
+        if (wait.stop_flag) |flag| if (flag.load(.acquire)) return error.Stopped;
+        if (try daemonAnswers(allocator, paths.socket, requested, wait)) return;
         time_mod.sleepMs(15);
     }
     return error.DaemonStartTimeout;
@@ -573,7 +577,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     var paths = try socket_util.resolveRuntimePaths(allocator, init.environ_map, options.socket_path);
     defer paths.deinit(allocator);
 
-    ensureDaemonRunning(allocator, io, init.environ_map, &paths, options, requested) catch |err| {
+    ensureDaemonRunning(allocator, io, init.environ_map, &paths, options, requested, .{}) catch |err| {
         if (err == error.DaemonBrowserWrapperMismatch) return err;
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Aerogel daemon unavailable ({any}); falling back to standalone", .{err});
@@ -617,7 +621,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
 
     // From here on, the daemon has accepted the launch request. NEVER fall back
     // to standalone (doing so would open a duplicate browser/window).
-    const resp = try parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, null));
+    const resp = try parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, .{}));
     defer resp.deinit();
 
     if (!resp.value.ok) {
@@ -691,6 +695,20 @@ pub const WindowExitReason = enum {
 /// wrapper mismatch check) and block until the daemon reports `{"event":"closed"}`,
 /// the connection drops, or `options.stop_flag` is set.
 pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitReason {
+    return openAndWait(init, options) catch |err| {
+        if (err == error.Stopped) return .stopped;
+        switch (err) {
+            error.DaemonBrowserWrapperMismatch => log_mod.logger.err("An aerogel daemon is already running without the matching md-layer-proxy wrapper. Save other windows before running 'aerogel-prod daemon shutdown'", .{}),
+            error.DaemonStartTimeout => log_mod.logger.err("Timed out waiting for the aerogel daemon to start (check AEROGEL_DAEMON)", .{}),
+            error.DaemonBinaryNotFound => log_mod.logger.err("aerogel daemon binary not found (set AEROGEL_DAEMON or add aerogel-prod to PATH)", .{}),
+            error.DaemonWindowFailed => {}, // The daemon's own message is logged already.
+            else => log_mod.logger.err("Could not open the window: {t}", .{err}),
+        }
+        return err;
+    };
+}
+
+fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason {
     const allocator = init.gpa;
     const io = init.io;
     time_mod.setIo(io);
@@ -716,6 +734,7 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
             .fallback_standalone = false,
         },
         requested,
+        .{ .stop_flag = options.stop_flag },
     );
 
     const req_line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "window", .url = options.url });
@@ -725,10 +744,7 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
     defer platform.handle.close(fd);
     try platform.handle.writeAll(fd, req_line);
 
-    const open_line = protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
-        if (err == error.Stopped) return .stopped;
-        return err;
-    };
+    const open_line = try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, .{ .stop_flag = options.stop_flag });
     const resp = try parseReply(allocator, open_line);
     defer resp.deinit();
 
@@ -743,7 +759,7 @@ pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitRea
     // Keep the control connection open until the daemon sends {"event":"closed"},
     // disconnects, or stop_flag is set (closing fd tells the daemon to close the window).
     while (true) {
-        const line = (protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, options.stop_flag) catch |err| {
+        const line = (protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, .{ .stop_flag = options.stop_flag }) catch |err| {
             if (err == error.Stopped) return .stopped;
             return .disconnected;
         }) orelse return .disconnected;

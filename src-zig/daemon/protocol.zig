@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
+const time_mod = @import("../util/time.zig");
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
@@ -312,22 +313,31 @@ pub fn collectEnvSubset(
     return entries.toOwnedSlice(allocator);
 }
 
+/// What ends a wait for the other side; by default nothing does.
+pub const Wait = struct {
+    /// Setting it ends the wait with `error.Stopped`.
+    stop_flag: ?*const std.atomic.Value(bool) = null,
+    /// After this long for the whole line, `error.TimedOut`.
+    timeout_ms: ?i64 = null,
+};
+
 /// Read a single `\n`-terminated line from a handle up to `max_bytes`; null at
-/// end of stream. With a `stop_flag`, polls so that setting it ends the wait
-/// with `error.Stopped`.
+/// end of stream.
 pub fn readLineFd(
     allocator: std.mem.Allocator,
     fd: platform.Handle,
     max_bytes: usize,
-    stop_flag: ?*const std.atomic.Value(bool),
+    wait: Wait,
 ) !?[]u8 {
+    const deadline = if (wait.timeout_ms) |ms| time_mod.milliTimestamp() + ms else null;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     var chunk: [1]u8 = undefined;
     while (buf.items.len < max_bytes) {
-        if (stop_flag) |sf| {
-            if (sf.load(.acquire)) return error.Stopped;
+        if (wait.stop_flag != null or deadline != null) {
+            if (wait.stop_flag) |flag| if (flag.load(.acquire)) return error.Stopped;
+            if (deadline) |at| if (time_mod.milliTimestamp() >= at) return error.TimedOut;
             var pfd = [_]platform.event.PollFd{platform.event.pollFd(fd, platform.event.POLL.IN)};
             const ready = platform.event.poll(&pfd, 100) catch |err| {
                 if (err == error.Interrupted) continue;

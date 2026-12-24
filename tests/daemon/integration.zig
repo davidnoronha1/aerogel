@@ -518,7 +518,13 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
     try std.testing.expectEqual(@as(usize, 1), d.idle_timer.active_windows);
     try std.testing.expect(!d.idle_timer.shouldExit(100_000));
 
-    const open_line = (try protocol.readLineFd(alloc, client_fd, 4096, null)).?;
+    // A side that sends nothing holds nobody up for good.
+    const stopped: std.atomic.Value(bool) = .init(true);
+    @import("../../src-zig/util/time.zig").setIo(std.testing.io);
+    try std.testing.expectError(error.TimedOut, protocol.readLineFd(alloc, server_fd, 4096, .{ .timeout_ms = 1 }));
+    try std.testing.expectError(error.Stopped, protocol.readLineFd(alloc, server_fd, 4096, .{ .stop_flag = &stopped }));
+
+    const open_line = (try protocol.readLineFd(alloc, client_fd, 4096, .{})).?;
     defer alloc.free(open_line);
     const open_parsed = try std.json.parseFromSlice(protocol.ClientResponse, alloc, open_line, .{ .ignore_unknown_fields = true });
     defer open_parsed.deinit();
@@ -530,8 +536,8 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
     try std.testing.expectEqual(@as(usize, 0), d.external_windows.items.len);
     try std.testing.expectEqual(@as(usize, 0), d.idle_timer.active_windows);
 
-    const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096, null)).?;
+    const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096, .{})).?;
     defer alloc.free(closed_line);
     try std.testing.expectEqualStrings("{\"event\":\"closed\"}", closed_line);
-    try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096, null));
+    try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096, .{}));
 }
