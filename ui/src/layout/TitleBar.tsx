@@ -1,6 +1,7 @@
+import { Flex, IconButton, Text } from "@radix-ui/themes";
+import { X } from "lucide-preact";
 import type { ComponentChildren } from "preact";
 import { cx } from "../cx";
-import { Button } from "../primitives/Button";
 import styles from "./TitleBar.module.css";
 
 export interface TitleBarProps {
@@ -22,28 +23,30 @@ export function TitleBar({ title, titleId, subtitle, subtitleId, start, children
   return (
     <header class={cx(styles.bar, extra)}>
       {start}
-      <div class={styles.title}>
-        <span id={titleId} class={styles.main} title={title}>
+      <Flex align="baseline" gap="2" flexGrow="1" minWidth="0">
+        <Text id={titleId} size="2" weight="bold" truncate title={title}>
           {title}
-        </span>
+        </Text>
         {subtitle && (
-          <span id={subtitleId} class={styles.sub}>
+          <Text id={subtitleId} size="1" color="gray" wrap="nowrap">
             {subtitle}
-          </span>
+          </Text>
         )}
-      </div>
-      <div class={styles.controls}>
+      </Flex>
+      <Flex wrap="wrap" align="center" gap="2">
         {children}
-        <Button
-          variant="ghost"
-          class={styles.close}
+        <IconButton
+          variant="soft"
+          color="gray"
+          size="1"
+          className={styles.close}
           title="Close window"
           aria-label="Close window"
           onClick={onClose || (() => window.close())}
         >
-          ✕
-        </Button>
-      </div>
+          <X size={14} />
+        </IconButton>
+      </Flex>
     </header>
   );
 }

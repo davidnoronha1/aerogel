@@ -1,64 +1,64 @@
-.branch {
-  display: flex;
-  flex-direction: column;
-}
-
 .row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 25px;
-  padding: 3px 8px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.1s ease, color 0.1s ease;
+  border-radius: var(--radius-2);
+  color: var(--gray-12);
+  font-size: var(--font-size-1);
 }
 
 .row:hover {
-  background: var(--surface-hover);
-  color: var(--text);
+  background: var(--gray-a3);
 }
 
-.selected {
-  background: var(--surface-hover);
-  color: var(--text);
-  font-weight: 500;
-  box-shadow: inset 2px 0 0 var(--accent);
+.row.selected {
+  background: var(--accent-a4);
 }
 
-.chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
+.row button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.row .toggle {
+  display: grid;
+  place-items: center;
   flex: none;
-  font-size: 9px;
-  color: var(--subtle);
-  transition: transform 0.15s ease;
+  width: 20px;
+  height: 24px;
+  color: var(--gray-11);
 }
 
-.chevronOpen {
+.toggle[aria-expanded="true"] svg {
   transform: rotate(90deg);
 }
 
-.children {
-  padding-left: 8px;
-  margin-left: 8px;
-  border-left: 1px solid var(--border);
+.row .main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding-right: 8px;
+  text-align: left;
 }
 
 .label {
   flex: 1;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.badge {
+  color: var(--gray-11);
+}
+
+.children {
+  margin-left: 9px;
+  padding-left: 5px;
+  border-left: 1px solid var(--gray-a5);
 }

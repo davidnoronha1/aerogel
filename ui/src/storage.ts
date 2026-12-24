@@ -1,34 +1,4 @@
-// IndexedDB and File System Access helpers shared by the web apps.
-
-/**
- * One object store of the database `name` (`options` as for createObjectStore). Returns
- * run(mode, fn), which makes the request fn(store) in its own transaction and resolves with the
- * request's result once the transaction is complete.
- */
-export function idbStore(name: string, store: string, options?: IDBObjectStoreParameters) {
-  const open = () =>
-    new Promise<IDBDatabase>((resolve, reject) => {
-      const req = indexedDB.open(name, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore(store, options);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-  return async <T = unknown>(mode: IDBTransactionMode, fn: (os: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
-    const db = await open();
-    return new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(store, mode);
-      const req = fn(tx.objectStore(store));
-      tx.oncomplete = () => {
-        db.close();
-        resolve(req.result);
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
-    });
-  };
-}
+// File System Access helpers shared by the web apps.
 
 interface PermissionCapableHandle {
   queryPermission(descriptor: { mode: "read" | "readwrite" }): Promise<PermissionState>;

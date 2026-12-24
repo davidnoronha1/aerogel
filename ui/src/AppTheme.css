@@ -1,0 +1,13 @@
+/* Radix Themes is drawn for a font like this, and not every computer has one. Inlined, because some
+   programs embed only their stylesheet. Other scripts use the system's fonts. */
+@font-face {
+  font-family: "Inter Variable";
+  font-weight: 100 900;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?inline") format("woff2");
+}
+.radix-themes {
+  --default-font-family: "Inter Variable", system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+}
+body {
+  margin: 0;
+}

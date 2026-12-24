@@ -19,9 +19,10 @@ call into a native (C/Zig) library. `diskspace`, `gsnode`, and `bridge_demo`
 - `diskspace/`, `gsnode/`, `demos/bridge_demo/` — individual microapps. Each has its own
   `native/` (C or Zig sources) and a TypeScript frontend: Preact in `diskspace` (Vite) and
   `bridge_demo` (`bun build`), Preact with `@xyflow/react` in `gsnode` (Vite).
-- `ui/` — `@aerogel/ui`, the Preact components for microapp frontends. Each component imports its own
-  `*.module.css` and the design tokens come with the package, so an app imports at most `base.css`
-  (the page reset, in its entry file). `ui`, `diskspace` and `gsnode` are one bun workspace: run
+- `ui/` — `@aerogel/ui`: `AppTheme` (Radix Themes, set up the same for every app; wrap the page in it
+  once) and the few components Radix has no equivalent for. Apps use `@radix-ui/themes` and
+  `lucide-preact` directly; what little CSS is left goes in the component's own `*.module.css`.
+  `ui`, `diskspace` and `gsnode` are one bun workspace: run
   `bun install` in the repo root. Nothing in this repo may import from outside it.
 - `src-zig/platform/` — the single platform layer (see `docs/platform.md`). **Rule: OS-specific
   code goes only in `src-zig/platform/`.** Everywhere else, no `std.os.linux`, `std.os.windows`,

@@ -4,10 +4,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./theme": "./src/AppTheme.tsx",
     "./signals": "./src/signals.ts",
-    "./storage": "./src/storage.ts",
-    "./tokens.css": "./src/tokens.css",
-    "./base.css": "./src/base.css"
+    "./storage": "./src/storage.ts"
   },
   "sideEffects": [
     "./src/index.ts",
@@ -19,11 +18,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
     "@preact/signals": "^2.9.0",
-    "@radix-ui/react-dialog": "^1.1.15",
-    "@radix-ui/react-popover": "^1.1.15",
-    "@radix-ui/react-select": "^2.2.6",
-    "@radix-ui/react-switch": "^1.2.6",
+    "@radix-ui/themes": "^3.3.0",
+    "lucide-preact": "^1.96.0",
     "preact": "^11.3.0",
     "react": "npm:@preact/compat@^18.3.2",
     "react-dom": "npm:@preact/compat@^18.3.2"

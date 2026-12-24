@@ -1,6 +1,5 @@
+import { Card, Flex, Heading, Separator, Text } from "@radix-ui/themes";
 import type { ComponentChildren } from "preact";
-import { cx } from "../cx";
-import styles from "./StartCard.module.css";
 
 export interface StartCardProps {
   title: string;
@@ -15,7 +14,7 @@ export interface StartCardProps {
   class?: string;
 }
 
-/** Shared entry/start screen card pattern used by diskspace, md-wallpaper, and md-pdf. */
+/** The start screen of an app: what it is, how to open something, and what was open recently. */
 export function StartCard({
   title,
   titleId,
@@ -29,25 +28,38 @@ export function StartCard({
   class: extra,
 }: StartCardProps) {
   return (
-    <section class={cx(styles.card, extra)} aria-labelledby={titleId}>
-      <div class={styles.header}>
-        {icon}
-        <div>
-          <h1 id={titleId} class={styles.title}>
-            {title}
-          </h1>
-          {subtitle && <p class={styles.subtitle}>{subtitle}</p>}
-        </div>
-      </div>
-      {actions && <div class={styles.actions}>{actions}</div>}
-      {children}
-      {recents && (
-        <div class={styles.recents}>
-          <h2 class={styles.recentsTitle}>{recentsTitle}</h2>
-          {recents}
-        </div>
-      )}
-      {error}
-    </section>
+    <Card size="4" className={extra} style={{ width: "min(520px, 92vw)" }}>
+      <Flex direction="column" gap="4">
+        <Flex align="center" gap="3">
+          {icon}
+          <div>
+            <Heading as="h1" size="6" id={titleId}>
+              {title}
+            </Heading>
+            {subtitle && (
+              <Text size="2" color="gray">
+                {subtitle}
+              </Text>
+            )}
+          </div>
+        </Flex>
+        {actions && (
+          <Flex wrap="wrap" align="center" gap="2">
+            {actions}
+          </Flex>
+        )}
+        {children}
+        {recents && (
+          <>
+            <Separator size="4" />
+            <Heading as="h2" size="2" color="gray">
+              {recentsTitle}
+            </Heading>
+            {recents}
+          </>
+        )}
+        {error}
+      </Flex>
+    </Card>
   );
 }
