@@ -2,6 +2,7 @@
 //!
 //! Opcodes, argument orders, and enum values verified against upstream XML:
 //!   - wayland.xml                     (wayland 1.26.0)
+//!   - linux-dmabuf-v1.xml             (wayland-protocols 1.49, v6)
 //!   - viewporter.xml                  (wayland-protocols 1.49, v1)
 //!   - xdg-shell.xml                   (wayland-protocols 1.49, v7)
 //!   - xdg-decoration-unstable-v1.xml  (wayland-protocols 1.49, v2)
@@ -247,6 +248,22 @@ pub const wl_keyboard = struct {
     // events
     pub const ev_enter: u16 = 1; // (serial: uint, surface: object, keys: array)
     pub const ev_leave: u16 = 2; // (serial: uint, surface: object)
+};
+
+/// linux-dmabuf-v1.xml (wayland-protocols 1.49, v6)
+pub const zwp_linux_dmabuf_v1 = struct {
+    // requests
+    pub const req_create_params: u16 = 1; // (params_id: new_id<zwp_linux_buffer_params_v1>)
+};
+
+pub const zwp_linux_buffer_params_v1 = struct {
+    // requests
+    pub const req_destroy: u16 = 0;
+    pub const req_add: u16 = 1; // (fd, plane_idx, offset, stride, modifier_hi, modifier_lo: uint)
+    pub const req_create: u16 = 2; // (width: int, height: int, format: uint, flags: uint)
+    // events
+    pub const ev_created: u16 = 0; // (buffer: new_id<wl_buffer>)
+    pub const ev_failed: u16 = 1;
 };
 
 /// viewporter.xml (wayland-protocols 1.49, v1)
