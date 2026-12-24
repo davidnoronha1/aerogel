@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const findProgram = @import("process.zig").findProgram;
 
 /// Path of an installed Chromium-family browser, or null. Allocated from
 /// `allocator` except on macOS (static).
@@ -53,22 +54,13 @@ fn findChromeMac(io: std.Io) ?[]const u8 {
 
 fn findChromeLinux(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !?[]const u8 {
     const binaries = [_][]const u8{ "google-chrome", "microsoft-edge", "brave-browser", "chromium", "chromium-browser", "google-chrome-stable" };
-    const search_paths = [_][]const u8{ "/usr/bin/", "/usr/local/bin/", "/snap/bin/", "/var/lib/flatpak/exports/bin/", "/opt/google/chrome/" };
-    for (binaries) |b| {
-        for (search_paths) |p| {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const full = std.fmt.bufPrint(&buf, "{s}{s}", .{ p, b }) catch continue;
-            if (exists(io, full)) return try allocator.dupe(u8, full);
-        }
-    }
-    if (environ.get("PATH")) |path_env| {
-        var it = std.mem.splitScalar(u8, path_env, ':');
-        while (it.next()) |dir| {
-            for (binaries) |bin| {
-                var buf: [std.fs.max_path_bytes]u8 = undefined;
-                const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, bin }) catch continue;
-                if (exists(io, full)) return try allocator.dupe(u8, full);
-            }
+    const usual = "/usr/bin:/usr/local/bin:/snap/bin:/var/lib/flatpak/exports/bin:/opt/google/chrome";
+    for ([_]?[]const u8{ usual, environ.get("PATH") }) |path| {
+        for (binaries) |name| {
+            return findProgram(allocator, io, path, name) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
         }
     }
     return null;

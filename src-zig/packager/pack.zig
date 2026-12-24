@@ -150,7 +150,7 @@ fn tryUpxCompress(
     bin_path: []const u8,
     bin_data: []const u8,
 ) !?[]u8 {
-    const upx_path = (platform.process.findExecutable(allocator, io, environ_map, "upx") catch null) orelse {
+    const upx_path = platform.process.findInstalledProgram(allocator, io, if (environ_map) |env| env.get("PATH") else null, "upx") catch {
         log_mod.logger.warn("UPX was not detected in PATH — binary compression skipped (install UPX for smaller single-file binaries: https://upx.github.io)", .{});
         return null;
     };

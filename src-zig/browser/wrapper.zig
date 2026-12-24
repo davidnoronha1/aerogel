@@ -136,24 +136,6 @@ pub fn freeArgv(allocator: std.mem.Allocator, argv: []const []const u8) void {
     allocator.free(argv);
 }
 
-fn isDirectory(io: std.Io, path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
-    dir.close(io);
-    return true;
-}
-
-fn checkExecutablePath(io: std.Io, path: []const u8) ResolveError!void {
-    std.Io.Dir.accessAbsolute(io, path, .{}) catch {
-        return error.BrowserWrapperNotFound;
-    };
-    if (isDirectory(io, path)) {
-        return error.BrowserWrapperNotExecutable;
-    }
-    std.Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch {
-        return error.BrowserWrapperNotExecutable;
-    };
-}
-
 /// Resolve the wrapper executable (`argv[0]`) to an absolute, existing,
 /// executable file path. Paths containing a separator are resolved relative to
 /// the current working directory; bare names are searched in `$PATH` only.
@@ -163,61 +145,17 @@ pub fn resolveExecutable(
     environ: *const std.process.Environ.Map,
     exe: []const u8,
 ) ResolveError![]u8 {
-    if (exe.len == 0) return error.BrowserWrapperNotFound;
-
-    const has_sep = std.mem.indexOfAny(u8, exe, &.{ '/', std.fs.path.sep }) != null;
-    if (has_sep) {
-        const abs = if (std.fs.path.isAbsolute(exe))
-            try allocator.dupe(u8, exe)
-        else
-            std.fs.path.resolve(allocator, &.{exe}) catch return error.OutOfMemory;
-        errdefer allocator.free(abs);
-
-        checkExecutablePath(io, abs) catch |err| {
-            switch (err) {
-                error.BrowserWrapperNotFound => log_mod.logger.err("Browser wrapper not found: '{s}'", .{abs}),
-                error.BrowserWrapperNotExecutable => log_mod.logger.err("Browser wrapper is not executable: '{s}'", .{abs}),
-                error.OutOfMemory => {},
-            }
-            return err;
-        };
-        return abs;
-    }
-
-    const path_env = environ.get("PATH") orelse {
-        log_mod.logger.err("Browser wrapper '{s}' not found (PATH is unset)", .{exe});
-        return error.BrowserWrapperNotFound;
+    return platform.process.findProgram(allocator, io, environ.get("PATH"), exe) catch |err| switch (err) {
+        error.NotFound => {
+            log_mod.logger.err("Browser wrapper not found: '{s}'", .{exe});
+            return error.BrowserWrapperNotFound;
+        },
+        error.NotExecutable => {
+            log_mod.logger.err("Browser wrapper is not executable: '{s}'", .{exe});
+            return error.BrowserWrapperNotExecutable;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
     };
-
-    var found_non_exec = false;
-    var it = std.mem.splitScalar(u8, path_env, platform.process.path_list_separator);
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const abs_dir = if (std.fs.path.isAbsolute(dir))
-            dir
-        else
-            std.fs.path.resolve(allocator, &.{dir}) catch continue;
-        defer if (!std.fs.path.isAbsolute(dir)) allocator.free(abs_dir);
-
-        const candidate = std.fs.path.join(allocator, &.{ abs_dir, exe }) catch return error.OutOfMemory;
-        if (checkExecutablePath(io, candidate)) {
-            return candidate;
-        } else |err| {
-            allocator.free(candidate);
-            switch (err) {
-                error.BrowserWrapperNotExecutable => found_non_exec = true,
-                error.BrowserWrapperNotFound => {},
-                error.OutOfMemory => return error.OutOfMemory,
-            }
-        }
-    }
-
-    if (found_non_exec) {
-        log_mod.logger.err("Browser wrapper '{s}' was found in PATH but is not executable", .{exe});
-        return error.BrowserWrapperNotExecutable;
-    }
-    log_mod.logger.err("Browser wrapper '{s}' not found in PATH", .{exe});
-    return error.BrowserWrapperNotFound;
 }
 
 /// Select (`flag` wins over `kind.envVar()`), parse into argv, and for

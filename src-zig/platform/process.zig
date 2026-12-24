@@ -89,42 +89,53 @@ pub fn installStopHandler(flag: *std.atomic.Value(bool)) void {
     impl.installStopHandler(flag);
 }
 
-/// Separator between entries in `$PATH`.
-pub const path_list_separator: u8 = if (is_windows) ';' else ':';
-/// Suffix of executable files (`.exe` on Windows).
-pub const exe_suffix: []const u8 = if (is_windows) ".exe" else "";
-
-const standard_bin_dirs: []const []const u8 = if (is_windows)
-    &.{ "C:\\Program Files\\upx", "C:\\ProgramData\\chocolatey\\bin", "C:\\Users\\Public" }
+/// Directories programs are usually installed in, in the format of `$PATH`.
+const standard_path: []const u8 = if (is_windows)
+    "C:\\Program Files\\upx;C:\\ProgramData\\chocolatey\\bin;C:\\Users\\Public"
 else
-    &.{ "/usr/bin", "/usr/local/bin", "/bin", "/snap/bin", "/opt/homebrew/bin" };
+    "/usr/bin:/usr/local/bin:/bin:/snap/bin:/opt/homebrew/bin";
 
-/// Find a command-line tool: the OS's standard binary directories first,
-/// then `$PATH`. `name` is given without the `.exe` suffix.
-pub fn findExecutable(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    environ: ?*const std.process.Environ.Map,
-    name: []const u8,
-) !?[]const u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    for (standard_bin_dirs) |dir| {
-        const full = std.fmt.bufPrint(&buf, "{s}{c}{s}{s}", .{ dir, std.fs.path.sep, name, exe_suffix }) catch continue;
-        if (std.Io.Dir.accessAbsolute(io, full, .{})) |_| {
-            return try allocator.dupe(u8, full);
-        } else |_| {}
+pub const FindProgramError = error{ NotFound, NotExecutable, OutOfMemory };
+
+/// The absolute path of a program: `name` itself if it has a separator in it, otherwise the first
+/// file of that name in the directories of `path` (the value of `$PATH`; null if it is unset).
+pub fn findProgram(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8, name: []const u8) FindProgramError![]u8 {
+    if (name.len == 0) return error.NotFound;
+    if (std.mem.indexOfAny(u8, name, &.{ '/', std.fs.path.sep }) != null) return executableIn(allocator, io, "", name);
+
+    var result: FindProgramError = error.NotFound;
+    var dirs = std.mem.tokenizeScalar(u8, path orelse "", std.fs.path.delimiter);
+    while (dirs.next()) |dir| {
+        return executableIn(allocator, io, dir, name) catch |err| switch (err) {
+            error.NotFound => continue,
+            error.NotExecutable => {
+                result = err;
+                continue;
+            },
+            error.OutOfMemory => return err,
+        };
     }
-    const env = environ orelse return null;
-    const path_env = env.get("PATH") orelse return null;
-    var it = std.mem.splitScalar(u8, path_env, path_list_separator);
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const full = std.fmt.bufPrint(&buf, "{s}/{s}{s}", .{ dir, name, exe_suffix }) catch continue;
-        if (std.Io.Dir.accessAbsolute(io, full, .{})) |_| {
-            return try allocator.dupe(u8, full);
-        } else |_| {}
-    }
-    return null;
+    return result;
+}
+
+/// Like `findProgram`, looking in the OS's usual directories first.
+pub fn findInstalledProgram(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8, name: []const u8) FindProgramError![]u8 {
+    return findProgram(allocator, io, standard_path, name) catch findProgram(allocator, io, path, name);
+}
+
+fn executableIn(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) FindProgramError![]u8 {
+    const suffix = if (is_windows and !std.ascii.endsWithIgnoreCase(name, ".exe")) ".exe" else "";
+    const given = try std.mem.concat(allocator, u8, &.{ dir, if (dir.len > 0) std.fs.path.sep_str else "", name, suffix });
+    defer allocator.free(given);
+    const cwd = std.process.currentPathAlloc(io, allocator) catch return error.NotFound;
+    defer allocator.free(cwd);
+    const full = try std.fs.path.resolve(allocator, &.{ cwd, given });
+    errdefer allocator.free(full);
+
+    const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch return error.NotFound;
+    if (stat.kind == .directory) return error.NotExecutable;
+    std.Io.Dir.cwd().access(io, full, .{ .execute = true }) catch return error.NotExecutable;
+    return full;
 }
 
 /// Return the platform session temp directory (e.g. $TMPDIR, $XDG_RUNTIME_DIR, /tmp).
@@ -172,6 +183,35 @@ pub fn userDataDir(
     }
     try parts.appendSlice(allocator, sub);
     return std.fs.path.join(allocator, parts.items);
+}
+
+test "process: findProgram" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]struct { []const u8, std.posix.mode_t }{ .{ "good.exe", 0o755 }, .{ "noexec.exe", 0o644 } }) |file| {
+        const name, const mode = file;
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        try tmp.dir.setFilePermissions(io, name, .fromMode(mode), .{});
+    }
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    const path = try std.fmt.allocPrint(alloc, "/nowhere{c}{c}{s}", .{ std.fs.path.delimiter, std.fs.path.delimiter, dir });
+    defer alloc.free(path);
+
+    const good = try findProgram(alloc, io, path, "good.exe");
+    defer alloc.free(good);
+    try std.testing.expect(std.mem.startsWith(u8, good, dir));
+    // A path is taken as it is, whatever `$PATH` says.
+    const same = try findProgram(alloc, io, null, good);
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings(good, same);
+
+    try std.testing.expectError(error.NotExecutable, findProgram(alloc, io, path, "noexec.exe"));
+    try std.testing.expectError(error.NotExecutable, findProgram(alloc, io, null, dir));
+    try std.testing.expectError(error.NotFound, findProgram(alloc, io, path, "missing.exe"));
+    try std.testing.expectError(error.NotFound, findProgram(alloc, io, null, "good.exe"));
 }
 
 test "process: getTempDir" {

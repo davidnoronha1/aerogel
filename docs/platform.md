@@ -73,7 +73,7 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | process | `hasExited`, `waitExit`, `terminate`, `forceKill` | waitpid(WNOHANG), SIGTERM, SIGKILL | same | WaitForSingleObject, TerminateProcess (unverified) | — |
 | process | `ExitWaiter` (one thread that blocks until the child exits, then calls back; reaps it) | waitpid(0) on a 1 MiB thread | same | WaitForSingleObject on a thread (unverified) | — |
 | process | `installStopHandler` | sigaction INT/TERM | same | not installed | — |
-| process | `currentPid`, `effectiveUserId`, `getTempDir`, `userDataDir`, `findExecutable` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
+| process | `currentPid`, `effectiveUserId`, `getTempDir`, `userDataDir`, `findProgram`, `findInstalledProgram` | env + XDG | env + `~/Library` on macOS | env + `%LOCALAPPDATA%` | — |
 | browser | `findBrowser` | bin dirs + `$PATH` | `/Applications` on macOS | Program Files / LocalAppData | — |
 | dynlib | `Library.open/lookup/close` | std.DynLib | std.DynLib | LoadLibraryW / GetProcAddress / FreeLibrary shim | std.DynLib |
 | dynlib | `MemoryImage` | memfd + `/proc/self/fd/N` | none, so a temp file is used | none, so a temp file is used | none |

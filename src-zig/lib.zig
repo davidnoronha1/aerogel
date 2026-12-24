@@ -92,8 +92,10 @@ pub const builtin_fs = @import("files/builtin_fs.zig");
 /// Thin client of the shared daemon, for launchers.
 pub const client = client_mod;
 
-/// Port helper for launchers.
+/// Port and program lookup for launchers.
 pub const utils = struct {
+    /// The absolute path of a program, given the value of `$PATH` and a name.
+    pub const findProgram = @import("platform/platform.zig").process.findProgram;
     /// A port that was free a moment ago, for one-off servers.
     pub const freePort = @import("net/socket.zig").findFreePort;
 };

@@ -297,23 +297,6 @@ const ping_line = "{\"v\":1,\"cmd\":\"ping\"}\n";
 // Starting the daemon
 // ---------------------------------------------------------------------------
 
-fn resolveExecutablePath(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    if (std.fs.path.isAbsolute(name)) return name;
-    if (std.mem.indexOfScalar(u8, name, '/') != null) {
-        return std.fs.path.resolve(a, &.{name}) catch null;
-    }
-    const path_env = environ.get("PATH") orelse return null;
-    var it = std.mem.splitScalar(u8, path_env, platform.process.path_list_separator);
-    while (it.next()) |dir| {
-        if (dir.len == 0) continue;
-        const candidate = std.fs.path.join(a, &.{ dir, name }) catch continue;
-        if (std.Io.Dir.accessAbsolute(io, candidate, .{ .execute = true })) |_| {
-            return candidate;
-        } else |_| {}
-    }
-    return null;
-}
-
 /// Verify that a running daemon's active browser wrapper matches what this
 /// launcher requested. If the launcher did not specify a wrapper (neither
 /// flag nor `AEROGEL_BROWSER_WRAPPER`), any running daemon is accepted.
@@ -435,12 +418,11 @@ fn spawnDaemonDetached(
         try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested.raw_args orelse ""}));
     }
 
-    const resolved_bin = resolveExecutablePath(a, io, environ, daemon_bin) orelse
-        (if (std.mem.eql(u8, daemon_bin, "aerogel-prod"))
-            resolveExecutablePath(a, io, environ, "aerogel")
-        else
-            null) orelse
-        return error.DaemonBinaryNotFound;
+    const path = environ.get("PATH");
+    const resolved_bin = platform.process.findProgram(a, io, path, daemon_bin) catch blk: {
+        if (!std.mem.eql(u8, daemon_bin, "aerogel-prod")) return error.DaemonBinaryNotFound;
+        break :blk platform.process.findProgram(a, io, path, "aerogel") catch return error.DaemonBinaryNotFound;
+    };
 
     // Detached: new session, stdin from the null device, output to the log.
     _ = try platform.process.spawnBackground(a, resolved_bin, argv.items, paths.log);
