@@ -1,4 +1,4 @@
-.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode package package-diskspace test clean
+.PHONY: all build build-prod build-debug build-nolibc build-native run run-demo run-bridge-demo run-diskspace run-gsnode package package-diskspace test clean watch
 
 all: build
 
@@ -45,6 +45,10 @@ package-debug: build-debug
 		--debug \
 		--buildPackage demo-app-debug \
 		--aerogelBinary zig-out/bin/aerogel-debug
+
+# Shows compile errors as you save, in milliseconds. Does not update zig-out: run make build for that.
+watch:
+	zig build check --watch -fincremental
 
 test:
 	zig build test

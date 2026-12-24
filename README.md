@@ -261,6 +261,9 @@ make build
 # Build production runtime (stripped ReleaseSmall)
 make build-prod
 
+# Show compile errors as you save; does not update zig-out
+make watch
+
 # Generate typed bindings for the pure-Zig bridge demo
 make -C demos/bridge_demo generate-types  # or: aerogel-tool types --library demos/bridge_demo/native/libnative.so --output demos/bridge_demo/js/aerogel-types.ts
 ```

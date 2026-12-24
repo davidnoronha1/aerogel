@@ -72,6 +72,11 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe_debug);
 
+    // Compiles without writing a binary, for `make watch`. Its own artifact: the installed one would
+    // be linked and, under --watch -fincremental, not copied again (Zig 0.17.1).
+    const check = b.addExecutable(.{ .name = "aerogel-debug", .root_module = exe_debug.root_module });
+    b.step("check", "Check that aerogel-debug compiles").dependOn(&check.step);
+
     // Standard aerogel executable (defaults to ReleaseSmall stripped so launchers
     // stay thin; pass -Daerogel-optimize=debug to override, or use aerogel-debug).
     const aerogel_opt = b.option(std.builtin.OptimizeMode, "aerogel-optimize", "Optimize mode for the plain aerogel binary") orelse .small;
