@@ -18,6 +18,7 @@ const PackageReader = package_mod.PackageReader;
 const installer_mod = @import("installer.zig");
 const socket_mod = @import("net/socket.zig");
 const time_mod = @import("util/time.zig");
+const platform = @import("platform/platform.zig");
 const path_util = @import("util/path.zig");
 const files_mod = @import("files/grants.zig");
 const builtin_fs_mod = @import("files/builtin_fs.zig");
@@ -29,6 +30,7 @@ const FileGrants = files_mod.FileGrants;
 const Config = config_mod.Config;
 const Tasks = @import("server/tasks.zig").Tasks;
 const client = @import("daemon/client.zig");
+const DesktopWindow = @import("desktop.zig");
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -80,6 +82,7 @@ pub const App = struct {
     install_target_config: ?*Config = null,
 
     started: bool = false,
+    desktop_window: ?DesktopWindow = null,
 
     pub fn init(process_init: std.process.Init, options: Options) !*App {
         const allocator = process_init.gpa;
@@ -429,6 +432,68 @@ pub const App = struct {
         try self.start();
         const daemon = self.daemon orelse return error.NoServer;
         try daemon.run();
+    }
+
+    pub const DesktopOptions = struct {
+        widget: ?DesktopWindow.Widget = null,
+        fixed_size: ?DesktopWindow.Size = null,
+        allow_fallback: bool = false,
+        /// The `?k=` that opens the page, for an app that also checks it itself.
+        /// Random if left out; aerogel's file server always checks it.
+        token: ?*const [32]u8 = null,
+        proxy: ?[]const u8 = null,
+        browser_args: ?[]const u8 = null,
+    };
+
+    /// Chromium needs a distinct URL for each surface. Keep the original URL
+    /// and query intact, and let the app serve its usual index route.
+    fn desktopIndex(ctx: ?*anyopaque, req: *server_mod.Request, _: *server_mod.Response, next: *const server_mod.Next) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, req.path, self.desktop_window.?.path) and
+            (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")))
+            req.path = "/";
+        try next.run();
+    }
+
+    /// Call after adding middleware and before start() when managing the loop yourself.
+    pub fn prepareDesktopWindow(self: *App, process_init: std.process.Init, opts: DesktopOptions) !client.WindowOptions {
+        if (self.started or self.desktop_window != null) return error.AlreadyStarted;
+        const server = self.server orelse return error.NoServer;
+        const hosted = self.hosted_app orelse return error.NoServer;
+        const id = hosted.config.appId orelse "app";
+        // A reverse-domain ID or display name may contain URL punctuation.
+        var name: [60]u8 = undefined;
+        const len = @min(name.len, id.len);
+        for (id[0..len], 0..) |c, i| name[i] = if (std.ascii.isAlphanumeric(c) or c == '_') c else '-';
+        const window = try DesktopWindow.init(process_init, .{
+            .name = if (len == 0) "app" else name[0..len],
+            .widget = opts.widget,
+            .fixed_size = opts.fixed_size,
+            .allow_fallback = opts.allow_fallback,
+            .proxy = opts.proxy,
+        });
+        const token = if (opts.token) |t| t.* else platform.random.hex16();
+        server.page_token = token;
+        var options = try window.options(server.port, &token);
+        if (opts.browser_args) |args| options.browser_args = args;
+        try server.useFirst(self, desktopIndex);
+        self.desktop_window = window;
+        if (window.popoutHeight() != null) {
+            if (self.bridge) |bridge| bridge.popout_window = &self.desktop_window.?;
+        }
+        hosted.config.launchBrowser = false;
+        return options;
+    }
+
+    /// Serve the index page in one shared-daemon window until it closes.
+    pub fn runDesktopWindow(self: *App, process_init: std.process.Init, opts: DesktopOptions) !client.WindowExitReason {
+        const options = try self.prepareDesktopWindow(process_init, opts);
+        return self.runInDaemonWindow(process_init, options);
+    }
+
+    pub fn setPopout(self: *App, surface: DesktopWindow.Surface) !void {
+        const window = self.desktop_window orelse return error.PopoutsDisabled;
+        try window.setPopout(surface);
     }
 
     /// Show the app in a window of the shared daemon and serve it until the

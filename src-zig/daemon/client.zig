@@ -661,6 +661,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
 // ---------------------------------------------------------------------------
 
 pub const WindowOptions = struct {
+    desktop: ?@import("../desktop.zig").Rule = null,
     url: []const u8,
     /// Override daemon Unix socket path.
     socket_path: ?[]const u8 = null,
@@ -737,7 +738,7 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
         .{ .stop_flag = options.stop_flag },
     );
 
-    const req_line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "window", .url = options.url });
+    const req_line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "window", .url = options.url, .desktop = options.desktop });
     defer allocator.free(req_line);
 
     const fd = try connectDaemon(paths.socket);

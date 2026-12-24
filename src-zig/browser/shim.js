@@ -162,6 +162,12 @@
 
   const bridgeApi = {
     ready: readyPromise,
+    get popoutHeight() { return _manifest?.popoutHeight; },
+    async setPopout(surface) {
+      await readyPromise;
+      if (!_manifest.popoutHeight) throw new Error("Enable popouts on the desktop widget");
+      await bridgeApi.send("_aerogel/popout", new TextEncoder().encode(JSON.stringify(surface)));
+    },
     get launchArgs() { return _launchArgs; },
     onLaunch(cb) {
       _launchHandlers.add(cb);
@@ -198,7 +204,7 @@
       await readyPromise;
       // Nothing is sent unless the host said something receives it.
       const listens = _manifest.listens;
-      if (!listens.native && !(listens.installer && topic.startsWith("_aerogel/installer/"))) return;
+      if (!(topic === "_aerogel/popout" && _manifest.popoutHeight) && !listens.native && !(listens.installer && topic.startsWith("_aerogel/installer/"))) return;
       const body = toBytes(data);
       const topicBytes = new TextEncoder().encode(topic);
       const frame = new Uint8Array(8 + 2 + topicBytes.length + body.length);

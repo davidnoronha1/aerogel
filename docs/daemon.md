@@ -4,6 +4,8 @@ Daemon mode lets many independent microapp launchers (for example `md-pdf file.p
 
 Standalone mode (`aerogel --config ...`) continues to work unchanged.
 
+For per-window Wayland widgets, fixed-size dialogs and popouts, see [Desktop windows](desktop.md).
+
 ---
 
 ## 1. Architecture

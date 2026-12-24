@@ -38,6 +38,19 @@ pub fn connect(path: []const u8) !handle.Handle {
     return impl.connect(path);
 }
 
+/// Wait for the layer proxy to start and acknowledge one window registration.
+/// Only Linux implements this transport. Autobinding requires no client path.
+pub fn registerWindow(_: std.mem.Allocator, io: std.Io, path: []const u8, message: []const u8) !void {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    return impl.registerWindow(io, path, message);
+}
+
+/// Send an update or unregister a window without blocking the caller.
+pub fn sendWindow(path: []const u8, message: []const u8) !void {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    return impl.sendWindow(path, message);
+}
+
 pub const ListenError = error{ AddressInUse, AccessDenied, AddressUnavailable, AddressFamilyUnsupported, Unsupported };
 
 pub const LoopbackListener = struct {

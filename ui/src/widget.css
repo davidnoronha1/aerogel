@@ -1,0 +1,5 @@
+/* Import only in a transparent widget. Its Wayland host turns this exact
+   background into transparent pixels. Keep the theme root transparent too. */
+html, body {
+  background: #010302;
+}

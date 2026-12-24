@@ -16,7 +16,9 @@ pub const PendingWindowStage = enum {
     waiting_target,
 };
 
+const desktop = @import("../desktop.zig");
 pub const PendingWindow = struct {
+    registration: ?desktop.Registration = null,
     allocator: std.mem.Allocator,
     client_fd: platform.Handle,
     client_disconnected: bool = false,
@@ -35,6 +37,7 @@ pub const PendingWindow = struct {
 
     pub fn deinit(self: *PendingWindow) void {
         self.closeClient();
+        if (self.registration) |*reg| reg.release();
         var it = self.existing_targets.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.existing_targets.deinit();
@@ -44,6 +47,7 @@ pub const PendingWindow = struct {
 };
 
 pub const ExternalWindow = struct {
+    registration: ?desktop.Registration = null,
     target_id: []u8,
     fd: platform.Handle,
 };
@@ -58,6 +62,7 @@ pub fn findExternalWindowIndex(self: *const Daemon, target_id: []const u8) ?usiz
 pub fn closeExternalWindowByIndex(self: *Daemon, idx: usize, notify_client: bool) void {
     const now = time_mod.milliTimestamp();
     const ew = self.external_windows.swapRemove(idx);
+    if (ew.registration) |*reg| reg.release();
     defer self.allocator.free(ew.target_id);
     self.idle_timer.onWindowClosed(now);
     if (platform.handle.isValid(ew.fd)) {
@@ -222,6 +227,7 @@ pub fn onTargetInfo(
     pw.client_fd = platform.invalid_handle;
     self.external_windows.append(self.allocator, .{
         .target_id = owned_tid,
+        .registration = pw.registration,
         .fd = fd,
     }) catch {
         self.cdp.closeTarget(owned_tid) catch {};
@@ -229,6 +235,7 @@ pub fn onTargetInfo(
         self.allocator.free(owned_tid);
         return;
     };
+    pw.registration = null;
     self.idle_timer.onWindowOpened();
     log_mod.logger.info("[daemon] Opened external app window targetId={s} url={s} ({d} total)", .{
         owned_tid, pw.url, self.idle_timer.active_windows,
@@ -356,6 +363,15 @@ pub fn handleWindow(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
         .stage = .get_targets,
         .deadline_ms = time_mod.milliTimestamp() + 15_000,
     };
+
+    if (req.desktop) |rule| {
+        pw.registration = desktop.register(self.allocator, self.io, self.browser_wrapper_argv, url, rule) catch |err| {
+            pw.client_fd = platform.invalid_handle;
+            pw.deinit();
+            self.writeError(fd, "window_registration_failed", @errorName(err));
+            return false;
+        };
+    }
 
     const cdp_id = self.cdp.sendAsync("Target.getTargets", null, null) catch |err| {
         pw.client_fd = platform.invalid_handle;

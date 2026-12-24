@@ -36,6 +36,7 @@ pub const Listeners = struct {
 
 pub const Manifest = struct {
     listens: Listeners,
+    popoutHeight: ?u31 = null,
     functions: []const FunctionManifest,
     messages: []const MessageManifest,
 };
@@ -85,6 +86,7 @@ pub fn build(self: *BridgeServer) ![]u8 {
 
     const manifest = Manifest{
         .listens = self.listeners(),
+        .popoutHeight = if (self.popout_window) |w| w.popoutHeight() else null,
         .functions = fn_manifests.items,
         .messages = msg_manifests.items,
     };

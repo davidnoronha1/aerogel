@@ -6,7 +6,9 @@
     ".": "./src/index.ts",
     "./theme": "./src/AppTheme.tsx",
     "./signals": "./src/signals.ts",
-    "./storage": "./src/storage.ts"
+    "./storage": "./src/storage.ts",
+    "./popout": "./src/popout.ts",
+    "./widget.css": "./src/widget.css"
   },
   "sideEffects": [
     "./src/index.ts",

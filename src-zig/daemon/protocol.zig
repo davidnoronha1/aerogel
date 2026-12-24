@@ -57,6 +57,7 @@ pub const Request = struct {
     instanceKey: ?[]const u8 = null,
     targetId: ?[]const u8 = null,
     url: ?[]const u8 = null,
+    desktop: ?@import("../desktop.zig").Rule = null,
     /// Explicitly requested files the launcher resolved and verified. Optional;
     /// omitted when empty (and when older clients send no explicit grants).
     /// Bare `argv` entries are never promoted to grants by the client.

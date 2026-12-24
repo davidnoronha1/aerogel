@@ -93,6 +93,7 @@ pub const builtin_fs = @import("files/builtin_fs.zig");
 
 /// Thin client of the shared daemon, for launchers.
 pub const client = client_mod;
+pub const DesktopWindow = @import("desktop.zig");
 
 /// Port and program lookup for launchers.
 pub const utils = struct {

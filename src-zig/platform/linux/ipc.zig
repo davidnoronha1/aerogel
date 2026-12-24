@@ -34,3 +34,6 @@ pub fn peerIsSameUser(fd: linux.fd_t) bool {
     }
     return cred.uid == linux.geteuid();
 }
+
+pub const registerWindow = @import("window.zig").registerWindow;
+pub const sendWindow = @import("window.zig").sendWindow;

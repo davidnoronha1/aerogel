@@ -13,6 +13,7 @@ const files_mod = @import("../files/grants.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const config_mod = @import("../config.zig");
 const wire = @import("wire.zig");
+const DesktopWindow = @import("../desktop.zig");
 const blobs_mod = @import("blobs.zig");
 const outbox_mod = @import("outbox.zig");
 const queue_mod = @import("call_queue.zig");
@@ -45,6 +46,8 @@ pub const BridgeServer = struct {
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
     /// follow the native library's, see `caller.listFunctions`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
+    /// Borrowed from the owning App until bridge shutdown. Only set for opted-in widgets.
+    popout_window: ?*const DesktopWindow = null,
     secret: [32]u8,
     permissions: config_mod.PermissionsConfig = .{},
 
@@ -152,7 +155,10 @@ pub const BridgeServer = struct {
         const payload = msg_data[header_len..];
 
         if ((header.flags & wire.FlagMessage) != 0) {
-            self.handlePageMessage(payload);
+            self.handlePageMessage(payload) catch |err| {
+                self.sendError(peer, token, @errorName(err));
+                return false;
+            };
             self.sendAck(peer, token);
             return false;
         }
@@ -210,14 +216,23 @@ pub const BridgeServer = struct {
     }
 
     /// `payload` is `u16 topic length | topic | body`.
-    fn handlePageMessage(self: *BridgeServer, payload: []const u8) void {
-        const listening = self.listeners();
-        if (!listening.native and !listening.installer) return;
+    fn handlePageMessage(self: *BridgeServer, payload: []const u8) !void {
         if (payload.len < 2) return;
         const topic_len: usize = std.mem.readInt(u16, payload[0..2], .little);
         if (2 + topic_len > payload.len) return;
         const topic = payload[2 .. 2 + topic_len];
 
+        if (std.mem.eql(u8, topic, "_aerogel/popout")) {
+            const window = self.popout_window orelse return error.PopoutsDisabled;
+            const body = payload[2 + topic_len ..];
+            if (body.len > 256) return error.InvalidSurface;
+            const surface = try std.json.parseFromSlice(DesktopWindow.Surface, self.allocator, body, .{});
+            defer surface.deinit();
+            return window.setPopout(surface.value);
+        }
+
+        const listening = self.listeners();
+        if (!listening.native and !listening.installer) return;
         if (std.mem.eql(u8, topic, "_aerogel/installer/install")) {
             if (self.install_handler) |h| h.callback(h.ctx);
         } else if (std.mem.eql(u8, topic, "_aerogel/installer/uninstall")) {
