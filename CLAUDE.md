@@ -58,6 +58,13 @@ CDP is *not* used to move application data anymore — see below.
 
 ### 2. Data plane — WebSocket bridge (`src-zig/bridge/bridge.zig`)
 
+JSON goes in WebSocket text frames, in the one format of
+`src-zig/protocol/message.zig` (`{id, method, params}` → `{id, result}` or
+`{id, error}`; an event has no `id`), which the daemon's socket and
+`md-layer-proxy` use too. Pages reach it with `aerogel.call(name, params)`.
+Don't add another format.
+
+Bytes go in one binary frame:
 `callFn(name, Uint8Array) -> Promise<Uint8Array>` is the entire surface the
 app code (`aerogel-types.ts`, `gst.ts`) touches. Underneath, `src-zig/bridge/bridge.zig` opens a
 WebSocket to `BridgeServer` and every call is one round-trip:
@@ -153,8 +160,8 @@ the scan thread.
 
 Independent of both the above: `ag_send(topic, data, len)`
 (`runtime/aerogel.h`) lets native code push a named, un-requested message to
-every attached page (`aerogel_host_api.send_message` → `src-zig/bridge/bridge.zig`'s
-`enqueueMessage`, `status: 5`, always token 0), and
+every attached page (`aerogel_host_api.send_message` → `src-zig/bridge/outbox.zig`'s
+`Outbox.sendBytes`, flag `FlagMessage`, always token 0), and
 `window["🦆"].send(topic, bytes)` lets JS push one to native (relayed to the
 library's *optional* `__aerogel_on_message` export via
 `NativeCapability.TrySendMessageToNative` — a library that doesn't define it
@@ -176,7 +183,7 @@ actually matters:
   compressed image/video/audio blob wastes CPU and can grow it.
 - **Large inline WS response frames** (e.g. a `get_tree_node` reply with
   thousands of entries) get gzip applied host-side above the same threshold,
-  flagged via response `flags` bit 0 (`FlagCompressed`), only when it actually
+  flagged via response `flags` bit 1 (`FlagCompressed`), only when it actually
   shrinks the payload (`GzipJob` in `src-zig/server/bridge_http_server.zig`) — otherwise the original
   zero-copy path (`SendNativeAsync`) is used untouched. Decompressed
   client-side with the browser's built-in `DecompressionStream`

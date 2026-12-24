@@ -55,8 +55,8 @@ Two keys in `aerogel.cfg.json`. Both are required.
 
 ## Functions
 
-All functions are synchronous. Requests and replies are JSON in UTF-8, except
-`fs_save_as`, whose request is binary (see below). An error arrives as a rejected
+All functions are synchronous and take and return JSON (`aerogel.call`), except
+`fs_save_as`, which takes bytes (`aerogel.callFn`, see below). An error arrives as a rejected
 promise whose message is the error name, for example `OutsideRoots`,
 `PathAlreadyExists`, `ReadOnlyRoot`, `SymlinkRefused`, `NotRegularFile`.
 
@@ -97,14 +97,8 @@ u32 LE header length | JSON header {"path": "...", "overwrite": false} | file by
 ## Example (page JavaScript)
 
 ```js
+const { aerogel } = window;
 const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-// Every call sends JSON bytes and reads JSON bytes back.
-async function call(name, obj = {}) {
-  const reply = await window.aerogel.callFn(name, enc.encode(JSON.stringify(obj)));
-  return JSON.parse(dec.decode(reply));
-}
 
 // Save text as a new file, or replace an existing one.
 async function saveAs(path, text, overwrite = false) {
@@ -114,17 +108,17 @@ async function saveAs(path, text, overwrite = false) {
   new DataView(frame.buffer).setUint32(0, header.length, true);
   frame.set(header, 4);
   frame.set(body, 4 + header.length);
-  return JSON.parse(dec.decode(await window.aerogel.callFn("fs_save_as", frame)));
+  return JSON.parse(new TextDecoder().decode(await aerogel.callFn("fs_save_as", frame)));
 }
 
-const { roots } = await call("fs_roots");
+const { roots } = await aerogel.call("fs_roots", {});
 const docRoot = roots.find((r) => r.access === "read_write").path;
 
-const doc = await call("fs_open", { path: `${docRoot}/notes.md` });
+const doc = await aerogel.call("fs_open", { path: `${docRoot}/notes.md` });
 const text = await (await fetch(window.aerogel.fileUrl(doc.token))).text();
 
 await saveAs(`${docRoot}/notes-copy.md`, text + "\nsaved\n"); // throws PathAlreadyExists if present
-await call("fs_revoke", { token: doc.token });
+await aerogel.call("fs_revoke", { token: doc.token });
 ```
 
 ## Sandbox and daemon

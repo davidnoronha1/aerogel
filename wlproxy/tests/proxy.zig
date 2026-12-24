@@ -5,6 +5,18 @@ const config_mod = @import("../src/config.zig");
 const translator_mod = @import("../src/translator.zig");
 const io = @import("../src/io.zig");
 
+/// Handle a control message the way the proxy's loop does, for one client.
+fn command(cfg: *config_mod.Config, t: ?*translator_mod.Translator, text: []const u8, can_reply: bool, out: ?*std.ArrayList(u8)) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const request = try std.json.parseFromSliceLeaky(config_mod.Request, arena.allocator(), text, .{});
+    switch (try config_mod.Command.parse(arena.allocator(), request)) {
+        .register => |r| try cfg.register(r, can_reply),
+        .unregister => |u| cfg.unregister(u.window),
+        .resize => |r| try t.?.resize(r, out.?),
+    }
+}
+
 const Msg = struct {
     header: wire.Header,
     bytes: []const u8,
@@ -665,7 +677,7 @@ test "a control datagram resizes a widget, sets its input region and keyboard" {
     }
 
     out.clearRetainingCapacity();
-    try t.control("400 1 500 34 360 366", &out);
+    try t.resize(.{ .surface = .{ .height = 400, .keyboard = 1, .x = 500, .y = 34, .w = 360, .h = 366 } }, &out);
     {
         const msgs = try parseAll(alloc, out.items);
         defer alloc.free(msgs);
@@ -690,8 +702,10 @@ test "a control datagram resizes a widget, sets its input region and keyboard" {
     out.clearRetainingCapacity();
     try wire.writeMessage(&req, alloc, 39, wire.wl_surface.req_attach, &.{51});
     try t.feedClient(req.items, 0, &out, &events);
-    try t.control("34 0", &out);
-    try t.control("nonsense", &out);
+    try t.resize(.{ .surface = .{ .height = 34, .keyboard = 0 } }, &out);
+    try std.testing.expectError(error.UnknownMethod, command(&cfg, &t,
+        \\{"method":"nonsense","params":{}}
+    , false, &out));
     {
         const msgs = try parseAll(alloc, out.items);
         defer alloc.free(msgs);
@@ -1125,29 +1139,29 @@ test "dynamic exact registration rejects conflicts, anonymous registration and b
     defer cfg.deinit();
     try std.testing.expect(cfg.dialogSize("chrome-localhost__md-dialog-400x205-Default") == null);
     const dialog =
-        \\{"op":"register","id":"d","dialog":{"app_id":"file","width":300,"height":200}}
+        \\{"id":1,"method":"register","params":{"window":"d","dialog":{"app_id":"file","width":300,"height":200}}}
     ;
-    try std.testing.expectError(error.InvalidCommand, cfg.command(dialog, false));
-    try std.testing.expect(try cfg.command(dialog, true));
-    try std.testing.expect(try cfg.command(dialog, true));
+    try std.testing.expectError(error.NoReplyAddress, command(&cfg, null, dialog, false, null));
+    try command(&cfg, null, dialog, true, null);
+    try command(&cfg, null, dialog, true, null);
     try std.testing.expectEqual(1, cfg.registrations.items.len);
     try std.testing.expectEqual(config_mod.DialogSize{ .width = 300, .height = 200 }, cfg.dialogSize("file").?);
     try std.testing.expect(cfg.dialogSize("file-other") == null);
-    try std.testing.expectError(error.ConflictingRegistration, cfg.command(
-        \\{"op":"register","id":"d","widget":{"app_id":"another"}}
-    , true));
-    try std.testing.expectError(error.ConflictingRegistration, cfg.command(
-        \\{"op":"register","id":"other","widget":{"app_id":"file"}}
-    , true));
-    try std.testing.expectError(error.InvalidAppId, cfg.command(
-        \\{"op":"register","id":"a","widget":{"app_id":"file*"}}
-    , true));
-    try std.testing.expectError(error.InvalidSize, cfg.command(
-        \\{"op":"register","id":"a","dialog":{"app_id":"other","width":0,"height":200}}
-    , true));
-    try std.testing.expect(!try cfg.command(
-        \\{"op":"unregister","id":"d"}
-    , false));
+    try std.testing.expectError(error.ConflictingRegistration, command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"d","widget":{"app_id":"another"}}}
+    , true, null));
+    try std.testing.expectError(error.ConflictingRegistration, command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"other","widget":{"app_id":"file"}}}
+    , true, null));
+    try std.testing.expectError(error.InvalidAppId, command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"a","widget":{"app_id":"file*"}}}
+    , true, null));
+    try std.testing.expectError(error.InvalidSize, command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"a","dialog":{"app_id":"other","width":0,"height":200}}}
+    , true, null));
+    try command(&cfg, null,
+        \\{"method":"unregister","params":{"window":"d"}}
+    , false, null);
     try std.testing.expect(cfg.dialogSize("file") == null);
 }
 
@@ -1161,12 +1175,12 @@ test "late widget registrations isolate updates and unregister safely with live 
     try std.testing.expect(cfg.hasKeys());
 
     const first =
-        \\{"op":"register","id":"one","widget":{"app_id":"bar","control":"popout","keys":[{"from":"010302","to":"00000000"}]}}
+        \\{"id":1,"method":"register","params":{"window":"one","widget":{"app_id":"bar","control":"popout","keys":[{"from":"010302","to":"00000000"}]}}}
     ;
-    try std.testing.expect(try cfg.command(first, true));
-    try std.testing.expect(try cfg.command(
-        \\{"op":"register","id":"two","widget":{"app_id":"panel","anchor":[],"control":"popout"}}
-    , true));
+    try command(&cfg, null, first, true, null);
+    try command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"two","widget":{"app_id":"panel","anchor":[],"control":"popout"}}}
+    , true, null);
     try std.testing.expectEqual(0, cfg.match("panel").?.anchor);
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(alloc);
@@ -1182,26 +1196,28 @@ test "late widget registrations isolate updates and unregister safely with live 
     }
     try t.feedClient(req.items, 0, &out, &events);
     out.clearRetainingCapacity();
-    try t.control("400 1", &out);
-    try t.control("@one 400 2", &out);
-    try t.control("@one 400 1 0 0 -1 2", &out);
+    try t.resize(.{ .surface = .{ .height = 400, .keyboard = 1 } }, &out);
+    try std.testing.expectError(error.Overflow, command(&cfg, &t,
+        \\{"method":"resize","params":{"window":"one","surface":{"height":400,"keyboard":2}}}
+    , false, &out));
+    try std.testing.expectError(error.InvalidRegion, t.resize(.{ .window = "one", .surface = .{ .height = 400, .keyboard = 1, .x = 0, .y = 0, .w = 0, .h = 2 } }, &out));
     try std.testing.expectEqual(0, out.items.len);
-    try t.control("@one 400 1 20 300 200 100", &out);
+    try t.resize(.{ .window = "one", .surface = .{ .height = 400, .keyboard = 1, .x = 20, .y = 300, .w = 200, .h = 100 } }, &out);
     var buf: [16]u16 = undefined;
     const msgs = try parseAll(alloc, out.items);
     defer alloc.free(msgs);
     try std.testing.expectEqual(2, opcodesFor(msgs, 45, &buf).len);
     try std.testing.expectEqual(0, opcodesFor(msgs, 55, &buf).len);
 
-    try std.testing.expect(!try cfg.command(
-        \\{"op":"unregister","id":"one"}
-    , false));
+    try command(&cfg, null,
+        \\{"method":"unregister","params":{"window":"one"}}
+    , false, null);
     try std.testing.expect(cfg.match("bar") == null);
-    try std.testing.expect(try cfg.command(first, true));
+    try command(&cfg, null, first, true, null);
     out.clearRetainingCapacity();
-    try t.control("@one 400 1", &out);
+    try t.resize(.{ .window = "one", .surface = .{ .height = 400, .keyboard = 1 } }, &out);
     try std.testing.expectEqual(0, out.items.len);
-    try t.control("@two 400 1", &out);
+    try t.resize(.{ .window = "two", .surface = .{ .height = 400, .keyboard = 1 } }, &out);
     try std.testing.expect(out.items.len > 0);
 }
 
@@ -1219,17 +1235,17 @@ test "only unclaimed widgets need a hold and unrelated windows cannot consume on
     var events: std.ArrayList(u8) = .empty;
     defer events.deinit(alloc);
 
-    _ = try cfg.command(
-        \\{"op":"register","id":"dialog","dialog":{"app_id":"ask","width":400,"height":205}}
-    , true);
+    try command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"dialog","dialog":{"app_id":"ask","width":400,"height":205}}}
+    , true, null);
     try appendGetXdgSurface(&req, alloc, 6, 44, 43);
     try t.feedClient(req.items, 0, &out, &events);
     try std.testing.expect(t.hold == null);
     try std.testing.expectEqualSlices(u8, req.items, out.items);
 
-    _ = try cfg.command(
-        \\{"op":"register","id":"one","widget":{"app_id":"bar"}}
-    , true);
+    try command(&cfg, null,
+        \\{"id":1,"method":"register","params":{"window":"one","widget":{"app_id":"bar"}}}
+    , true, null);
     for ([_]u32{ 55, 65 }, [_][]const u8{ "other", "bar" }) |tid, id| {
         req.clearRetainingCapacity();
         try appendGetXdgSurface(&req, alloc, 6, tid - 1, tid - 2);

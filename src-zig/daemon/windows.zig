@@ -20,7 +20,7 @@ const desktop = @import("../desktop.zig");
 pub const PendingWindow = struct {
     registration: ?desktop.Registration = null,
     allocator: std.mem.Allocator,
-    client_fd: platform.Handle,
+    client: protocol.Client,
     client_disconnected: bool = false,
     url: []u8,
     existing_targets: std.StringHashMap(void),
@@ -29,9 +29,9 @@ pub const PendingWindow = struct {
     deadline_ms: i64,
 
     pub fn closeClient(self: *PendingWindow) void {
-        if (platform.handle.isValid(self.client_fd)) {
-            platform.handle.close(self.client_fd);
-            self.client_fd = platform.invalid_handle;
+        if (self.client.connected()) {
+            platform.handle.close(self.client.fd);
+            self.client.fd = platform.invalid_handle;
         }
     }
 
@@ -66,7 +66,7 @@ pub fn closeExternalWindowByIndex(self: *Daemon, idx: usize, notify_client: bool
     defer self.allocator.free(ew.target_id);
     self.idle_timer.onWindowClosed(now);
     if (platform.handle.isValid(ew.fd)) {
-        if (notify_client) platform.handle.writeAll(ew.fd, "{\"event\":\"closed\"}\n") catch {};
+        if (notify_client) platform.handle.writeAll(ew.fd, "{\"method\":\"" ++ protocol.closed_event ++ "\",\"params\":{}}\n") catch {};
         platform.handle.close(ew.fd);
     }
     log_mod.logger.info("[daemon] External window closed targetId={s} ({d} total)", .{
@@ -81,8 +81,8 @@ pub fn closeAllExternalWindows(self: *Daemon) void {
 }
 
 pub fn failPendingWindow(self: *Daemon, pw: *PendingWindow, code: []const u8, msg: []const u8) void {
-    if (!pw.client_disconnected and platform.handle.isValid(pw.client_fd)) {
-        self.writeError(pw.client_fd, code, msg);
+    if (!pw.client_disconnected and pw.client.connected()) {
+        self.writeError(pw.client, code, msg);
     }
     pw.deinit();
 }
@@ -133,10 +133,10 @@ pub fn processPendingWindowPolls(
     var i: usize = 0;
     while (i < count and start + i < pollfds.len and i < self.pending_windows.items.len) : (i += 1) {
         const pw = self.pending_windows.items[i];
-        if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) continue;
+        if (pw.client_disconnected or !pw.client.connected()) continue;
         const rev = pollfds[start + i].revents;
         if (rev == 0) continue;
-        if (isClientDisconnected(pw.client_fd, rev)) {
+        if (isClientDisconnected(pw.client.fd, rev)) {
             pw.client_disconnected = true;
             pw.closeClient();
         }
@@ -198,33 +198,31 @@ pub fn onTargetInfo(
     const pw = self.pending_windows.swapRemove(idx);
     defer pw.deinit();
 
-    if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) {
+    if (pw.client_disconnected or !pw.client.connected()) {
         self.cdp.closeTarget(target_id) catch {};
         return;
     }
 
     const owned_tid = self.allocator.dupe(u8, target_id) catch {
-        self.writeError(pw.client_fd, "oom", "OutOfMemory");
+        self.writeError(pw.client, "oom", "OutOfMemory");
         return;
     };
 
-    const reply = protocol.encodeLine(self.allocator, protocol.WindowResponse{
-        .targetId = owned_tid,
-    }) catch {
+    const reply = protocol.encodeLine(self.allocator, .{ .id = pw.client.id, .result = protocol.WindowResult{ .targetId = owned_tid } }) catch {
         self.allocator.free(owned_tid);
-        self.writeError(pw.client_fd, "oom", "OutOfMemory");
+        self.writeError(pw.client, "oom", "OutOfMemory");
         return;
     };
     defer self.allocator.free(reply);
 
-    platform.handle.writeAll(pw.client_fd, reply) catch {
+    platform.handle.writeAll(pw.client.fd, reply) catch {
         self.cdp.closeTarget(owned_tid) catch {};
         self.allocator.free(owned_tid);
         return;
     };
 
-    const fd = pw.client_fd;
-    pw.client_fd = platform.invalid_handle;
+    const fd = pw.client.fd;
+    pw.client.fd = platform.invalid_handle;
     self.external_windows.append(self.allocator, .{
         .target_id = owned_tid,
         .registration = pw.registration,
@@ -277,7 +275,7 @@ pub fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const
         }
     }
 
-    if (pw.client_disconnected or !platform.handle.isValid(pw.client_fd)) {
+    if (pw.client_disconnected or !pw.client.connected()) {
         pw.deinit();
         return;
     }
@@ -323,9 +321,9 @@ pub fn advancePendingWindow(self: *Daemon, pw: *PendingWindow, raw_json: []const
     };
 }
 
-pub fn handleWindow(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) bool {
+pub fn handleWindow(self: *Daemon, client: protocol.Client, req: *const protocol.Params) bool {
     const url = req.url orelse {
-        self.writeError(fd, "bad_request", "MissingUrl");
+        self.writeError(client, "bad_request", "MissingUrl");
         return false;
     };
     window_url.validateWindowUrl(url, self.http_port) catch |err| {
@@ -335,29 +333,29 @@ pub fn handleWindow(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
             error.ForbiddenHost => "Window URL host must be localhost, 127.0.0.1, or *.localhost",
             else => @errorName(err),
         };
-        self.writeError(fd, "invalid_url", msg);
+        self.writeError(client, "invalid_url", msg);
         return false;
     };
 
     self.ensureBrowserAlive() catch |err| {
-        self.writeError(fd, "browser_start_failed", @errorName(err));
+        self.writeError(client, "browser_start_failed", @errorName(err));
         return false;
     };
 
-    platform.handle.setNonBlocking(fd);
+    platform.handle.setNonBlocking(client.fd);
 
     const url_owned = self.allocator.dupe(u8, url) catch {
-        self.writeError(fd, "oom", "OutOfMemory");
+        self.writeError(client, "oom", "OutOfMemory");
         return false;
     };
     const pw = self.allocator.create(PendingWindow) catch {
         self.allocator.free(url_owned);
-        self.writeError(fd, "oom", "OutOfMemory");
+        self.writeError(client, "oom", "OutOfMemory");
         return false;
     };
     pw.* = .{
         .allocator = self.allocator,
-        .client_fd = fd,
+        .client = client,
         .url = url_owned,
         .existing_targets = std.StringHashMap(void).init(self.allocator),
         .stage = .get_targets,
@@ -366,24 +364,24 @@ pub fn handleWindow(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
 
     if (req.desktop) |rule| {
         pw.registration = desktop.register(self.allocator, self.io, self.browser_wrapper_argv, url, rule) catch |err| {
-            pw.client_fd = platform.invalid_handle;
+            pw.client.fd = platform.invalid_handle;
             pw.deinit();
-            self.writeError(fd, "window_registration_failed", @errorName(err));
+            self.writeError(client, "window_registration_failed", @errorName(err));
             return false;
         };
     }
 
     const cdp_id = self.cdp.sendAsync("Target.getTargets", null, null) catch |err| {
-        pw.client_fd = platform.invalid_handle;
+        pw.client.fd = platform.invalid_handle;
         pw.deinit();
-        self.writeError(fd, "window_open_failed", @errorName(err));
+        self.writeError(client, "window_open_failed", @errorName(err));
         return false;
     };
     pw.pending_cdp_id = cdp_id;
     self.pending_windows.append(self.allocator, pw) catch {
-        pw.client_fd = platform.invalid_handle;
+        pw.client.fd = platform.invalid_handle;
         pw.deinit();
-        self.writeError(fd, "oom", "OutOfMemory");
+        self.writeError(client, "oom", "OutOfMemory");
         return false;
     };
     return true;

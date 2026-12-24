@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const layer = @import("layer");
 const config_mod = @import("config.zig");
 const Keyer = @import("keyer.zig").Keyer;
 
@@ -17,36 +18,7 @@ const synth_serial_base: u32 = 0xF000_0001;
 const region_huge: i32 = 1 << 20;
 const max_surface_height: u32 = 4096;
 
-const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
-
-/// A datagram on a widget's control socket: `HEIGHT KEYBOARD [X Y WIDTH HEIGHT]`. The
-/// rectangle takes input besides the rule's own strip at the top.
-const Request = struct {
-    height: u32,
-    keyboard: bool,
-    area: ?Rect = null,
-
-    fn parse(text: []const u8) ?Request {
-        var it = std.mem.tokenizeAny(u8, text, " \n");
-        const height = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
-        const keyboard = it.next() orelse return null;
-        if (keyboard.len != 1 or (keyboard[0] != '1' and keyboard[0] != '0')) return null;
-        var out: Request = .{
-            .height = height,
-            .keyboard = keyboard[0] == '1',
-        };
-        var nums: [4]i32 = undefined;
-        for (&nums, 0..) |*n, i| {
-            const tok = it.next() orelse return if (i == 0) out else null;
-            n.* = std.fmt.parseInt(i32, tok, 10) catch return null;
-        }
-        if (it.next() != null or nums[2] <= 0 or nums[3] <= 0) return null;
-        _ = std.math.add(i32, nums[0], nums[2]) catch return null;
-        _ = std.math.add(i32, nums[1], nums[3]) catch return null;
-        out.area = .{ .x = nums[0], .y = nums[1], .w = nums[2], .h = nums[3] };
-        return out;
-    }
-};
+const Rect = layer.Surface.Rect;
 
 const LogFn = *const fn (ctx: ?*anyopaque, msg: []const u8) void;
 
@@ -543,33 +515,29 @@ pub const Translator = struct {
         if (area) |a| try self.writeRect(c2s_out, region, wire.wl_region.req_add, a);
     }
 
-    /// Handle a datagram from the control socket, for every controlled widget of this client.
-    pub fn control(self: *Translator, text: []const u8, c2s_out: *std.ArrayList(u8)) Error!void {
-        const target, const payload = if (std.mem.cutPrefix(u8, text, "@")) |body|
-            std.mem.cutScalar(u8, body, ' ') orelse return
-        else
-            .{ "", text };
-        const req = Request.parse(payload) orelse return;
+    /// Resize the widget named in a control message, or every controlled one of a config file.
+    pub fn resize(self: *Translator, req: layer.Resize, c2s_out: *std.ArrayList(u8)) (Error || error{InvalidRegion})!void {
+        const area = try req.surface.area();
         var it = self.objects.valueIterator();
         while (it.next()) |info| {
             if (info.* != .layer_surface) continue;
             const rule = info.layer_surface.rule;
             if (rule.registration) |reg| {
-                if (!reg.active or !std.mem.eql(u8, target, reg.id)) continue;
-            } else if (rule.control == null or target.len != 0) continue;
-            try self.applyRequest(info.layer_surface, req, c2s_out);
+                if (!reg.active or !std.mem.eql(u8, req.window orelse continue, reg.id)) continue;
+            } else if (rule.control == null or req.window != null) continue;
+            try self.applySurface(info.layer_surface, req.surface, area, c2s_out);
         }
     }
 
-    fn applyRequest(self: *Translator, ws: *WidgetState, req: Request, c2s_out: *std.ArrayList(u8)) Error!void {
-        const height = std.math.clamp(req.height, ws.rule.height, @max(ws.rule.height, max_surface_height));
-        const keyboard: u32 = if (req.keyboard and ws.ls_version >= 4)
+    fn applySurface(self: *Translator, ws: *WidgetState, surface: layer.Surface, area: ?Rect, c2s_out: *std.ArrayList(u8)) Error!void {
+        const height = std.math.clamp(@as(u32, surface.height), ws.rule.height, @max(ws.rule.height, max_surface_height));
+        const keyboard: u32 = if (surface.keyboard == 1 and ws.ls_version >= 4)
             wire.zwlr_layer_surface_v1.kb_on_demand
         else
             @backingInt(ws.rule.keyboard);
         try wire.writeMessage(c2s_out, self.alloc, ws.surface_id, wire.zwlr_layer_surface_v1.req_set_size, &.{ ws.rule.width, height });
         try wire.writeMessage(c2s_out, self.alloc, ws.surface_id, wire.zwlr_layer_surface_v1.req_set_keyboard_interactivity, &.{keyboard});
-        try self.writeInputRegion(ws, if (height > ws.rule.height) req.area else null, c2s_out);
+        try self.writeInputRegion(ws, if (height > ws.rule.height) area else null, c2s_out);
         if (ws.region_id) |region| {
             try wire.writeMessage(c2s_out, self.alloc, ws.wl_surface_id, wire.wl_surface.req_set_input_region, &.{region});
             ws.input_region_set = true;

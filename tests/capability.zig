@@ -3,8 +3,6 @@
 const std = @import("std");
 const capability = @import("../src-zig/capability.zig");
 const manifest_mod = @import("../src-zig/bridge/manifest.zig");
-const channels_mod = @import("../src-zig/bridge/channels.zig");
-const wire = @import("../src-zig/bridge/wire.zig");
 const BridgeServer = @import("../src-zig/bridge/bridge.zig").BridgeServer;
 const Tasks = @import("../src-zig/server/tasks.zig").Tasks;
 const Capability = capability.Capability;
@@ -38,6 +36,8 @@ const Lamp = struct {
     }
 };
 
+const ok = "{\"id\":7,\"result\":null}";
+
 /// A bridge and a loop without an app around them.
 const Fixture = struct {
     loop: Tasks,
@@ -62,13 +62,20 @@ const Fixture = struct {
         self.loop.deinit();
     }
 
-    /// The status and text of the reply to a page's call.
-    fn call(self: *Fixture, fn_id: u16, json: []const u8, expected_status: u16, expected: []const u8) !void {
-        self.bridge.handleFrame(1, try wire.encodeReply(alloc, 7, fn_id, json, false));
+    /// The reply to a page's call.
+    fn call(self: *Fixture, name: []const u8, params: []const u8, expected: []const u8) !void {
+        const json = try std.fmt.allocPrint(alloc, "{{\"id\":7,\"method\":\"{s}\",\"params\":{s}}}", .{ name, params });
+        defer alloc.free(json);
+        self.bridge.handleJson(1, json);
         const frame = self.bridge.outbox.frames.pop().?;
         defer alloc.free(frame.data);
-        try std.testing.expectEqual(expected_status, std.mem.readInt(u16, frame.data[4..6], .little));
-        try std.testing.expectEqualStrings(expected, frame.data[8..]);
+        try std.testing.expectEqual(1, frame.conn_id);
+        try std.testing.expectEqual(.json, frame.kind);
+        try std.testing.expectEqualStrings(expected, frame.data);
+    }
+
+    fn fails(self: *Fixture, name: []const u8, params: []const u8, comptime code: []const u8) !void {
+        try self.call(name, params, "{\"id\":7,\"error\":{\"code\":\"" ++ code ++ "\",\"message\":\"" ++ code ++ "\"}}");
     }
 
     fn expectChanges(self: *Fixture, expected: ?[]const u8) !void {
@@ -78,7 +85,7 @@ const Fixture = struct {
     }
 
     fn expectInManifest(self: *Fixture, text: []const u8, there: bool) !void {
-        const manifest = try manifest_mod.build(self.bridge);
+        const manifest = try manifest_mod.build(self.bridge, 1);
         defer alloc.free(manifest);
         try std.testing.expectEqual(there, std.mem.indexOf(u8, manifest, text) != null);
     }
@@ -97,18 +104,18 @@ test "capability: pages call commands and get changed channels" {
     try f.expectChanges(null);
     try f.expectInManifest("\"channels\":{\"lamp.level\":10,\"other.level\":10}", true);
 
-    try f.expectInManifest("{\"id\":2,\"name\":\"other.level\",\"inputType\":\"json\"", true);
-    try f.call(2, "{\"percent\":40}", wire.StatusOk, "");
+    try f.expectInManifest("{\"name\":\"other.level\",\"inputType\":\"json\"", true);
+    try f.call("other.level", "{\"percent\":40}", ok);
     try f.expectChanges("{\"other.level\":40}");
-    try f.call(2, "{\"percent\":40}", wire.StatusOk, "");
+    try f.call("other.level", "{\"percent\":40}", ok);
     try f.expectChanges(null);
-    try f.call(1, "{}", wire.StatusOk, "");
+    try f.call("lamp.off", "{}", ok);
     try f.expectChanges("{\"lamp.level\":0}");
 
-    try f.call(0, "{\"percent\":101}", wire.StatusError, "TooBright");
-    try f.call(0, "{\"percent\":\"x\"}", wire.StatusError, "InvalidCharacter");
-    try f.call(0, "", wire.StatusError, "UnexpectedEndOfInput");
-    try f.call(4, "{}", wire.StatusError, "UnknownFunction");
+    try f.fails("lamp.level", "{\"percent\":101}", "TooBright");
+    try f.fails("lamp.level", "{\"percent\":\"x\"}", "InvalidCharacter");
+    try f.fails("lamp.level", "{}", "MissingField");
+    try f.fails("lamp.nothing", "{}", "UnknownFunction");
     try f.expectChanges(null);
 }
 
@@ -123,15 +130,17 @@ test "capability: the loop sends changes made close together as one message" {
     const messages = &f.bridge.outbox;
     var tries: usize = 0;
     while (tries < 500) : (tries += 1) {
-        messages.messages_lock.lockUncancelable(io);
-        defer messages.messages_lock.unlock(io);
-        if (messages.messages.items.len > 0) break;
+        messages.lock.lockUncancelable(io);
+        defer messages.lock.unlock(io);
+        if (messages.frames.items.len > 0) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     f.loop.stop();
-    try std.testing.expectEqual(1, messages.messages.items.len);
-    try std.testing.expectEqualStrings(channels_mod.message, messages.messages.items[0].topic);
-    try std.testing.expectEqualStrings("{\"lamp.level\":10,\"lamp.on\":true}", messages.messages.items[0].data);
+    try std.testing.expectEqual(1, messages.frames.items.len);
+    try std.testing.expectEqualStrings(
+        "{\"method\":\"aerogel.channels\",\"params\":{\"lamp.level\":10,\"lamp.on\":true}}",
+        messages.frames.items[0].data,
+    );
 }
 
 test "capability: permissions apply to its functions" {
@@ -142,8 +151,8 @@ test "capability: permissions apply to its functions" {
     f.bridge.permissions.functions = &.{"lamp.off"};
     try f.expectInManifest("\"lamp.off\"", true);
     try f.expectInManifest("\"name\":\"lamp.level\"", false);
-    try f.call(0, "{\"percent\":40}", wire.StatusError, "PermissionDenied");
-    try f.call(1, "{}", wire.StatusOk, "");
+    try f.fails("lamp.level", "{\"percent\":40}", "PermissionDenied");
+    try f.call("lamp.off", "{}", ok);
 }
 
 test "capability: one that can't start is left out, and names are unique" {
@@ -154,7 +163,7 @@ test "capability: one that can't start is left out, and names are unique" {
         try f.init(&.{ .init("broken", &broken), .init("lamp", &lamp) });
         defer f.deinit();
         try f.expectInManifest("broken", false);
-        try f.expectInManifest("\"id\":0,\"name\":\"lamp.level\"", true);
+        try f.expectInManifest("\"name\":\"lamp.level\"", true);
     }
     try std.testing.expect(lamp.stopped and !broken.stopped);
 

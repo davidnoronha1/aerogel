@@ -129,9 +129,8 @@ pub const EventLoop = struct {
         self: *EventLoop,
         br: *BridgeServer,
         frames: *std.ArrayList(bridge_mod.OutboundFrame),
-        msgs: *std.ArrayList(bridge_mod.QueuedMessage),
     ) void {
-        ws_conn_mod.flushOutbox(self.allocator, br, self.ws_conns.items, frames, msgs);
+        ws_conn_mod.flushOutbox(self.allocator, br, self.ws_conns.items, frames);
     }
 
     pub fn sweep(self: *EventLoop) void {
@@ -167,11 +166,9 @@ pub const EventLoop = struct {
         defer fds.deinit(self.allocator);
         var frames: std.ArrayList(bridge_mod.OutboundFrame) = .empty;
         defer frames.deinit(self.allocator);
-        var msgs: std.ArrayList(bridge_mod.QueuedMessage) = .empty;
-        defer msgs.deinit(self.allocator);
 
         while (!self.stop.load(.acquire)) {
-            if (self.bridge) |br| self.flushBridge(br, &frames, &msgs);
+            if (self.bridge) |br| self.flushBridge(br, &frames);
             self.sweep();
 
             fds.clearRetainingCapacity();
@@ -192,7 +189,7 @@ pub const EventLoop = struct {
 
             if ((fds.items[1].revents & POLL.IN) != 0) {
                 self.drainWake();
-                if (self.bridge) |br| self.flushBridge(br, &frames, &msgs);
+                if (self.bridge) |br| self.flushBridge(br, &frames);
             }
             self.processReady(fds.items, (fds.items[0].revents & POLL.IN) != 0);
             self.tasks.dispatch(fds.items[tasks_at..]);

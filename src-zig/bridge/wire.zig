@@ -1,14 +1,19 @@
-//! The bridge's binary frame format, shared by every transport.
+//! The bridge's one binary frame, for calls and messages that carry bytes: those of native
+//! libraries, and file contents. Everything else is JSON in text frames (`protocol/message.zig`).
+//!
+//!     u32 token | u16 function id (call) or status (reply) | u16 flags | payload
+//!
+//! With `FlagMessage`, in either direction, the payload is a message outside the call model:
+//! `u16 topic length | topic | bytes`.
 
 const std = @import("std");
 const compress_mod = @import("../util/compress.zig");
 
 pub const StatusOk: u16 = 0;
 pub const StatusError: u16 = 1;
-pub const StatusMessage: u16 = 5;
 
 pub const FlagMessage: u16 = 0x1;
-pub const FlagCompressed: u16 = 0x1;
+pub const FlagCompressed: u16 = 0x2;
 
 pub const CompressionThreshold = 8 * 1024;
 
@@ -45,12 +50,12 @@ pub fn encodeReply(allocator: std.mem.Allocator, token: u32, status: u16, payloa
     return frame;
 }
 
-/// A host-to-page message outside the call/reply model. Caller frees.
+/// Caller frees.
 pub fn encodeMessage(allocator: std.mem.Allocator, topic: []const u8, data: []const u8) ![]u8 {
     const frame = try allocator.alloc(u8, 10 + topic.len + data.len);
     std.mem.writeInt(u32, frame[0..4], 0, .little);
-    std.mem.writeInt(u16, frame[4..6], StatusMessage, .little);
-    std.mem.writeInt(u16, frame[6..8], 0, .little);
+    std.mem.writeInt(u16, frame[4..6], StatusOk, .little);
+    std.mem.writeInt(u16, frame[6..8], FlagMessage, .little);
     std.mem.writeInt(u16, frame[8..10], @intCast(topic.len), .little);
     @memcpy(frame[10 .. 10 + topic.len], topic);
     @memcpy(frame[10 + topic.len ..], data);

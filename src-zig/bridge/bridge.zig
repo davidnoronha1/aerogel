@@ -7,12 +7,12 @@ const platform = @import("../platform/platform.zig");
 const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
 const FunctionInfo = native_mod.FunctionInfo;
-const ws_frame = @import("../net/ws_frame.zig");
 const log_mod = @import("../util/log.zig");
 const files_mod = @import("../files/grants.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
 const config_mod = @import("../config.zig");
 const wire = @import("wire.zig");
+const message = @import("../protocol/message.zig");
 const DesktopWindow = @import("../desktop.zig");
 const blobs_mod = @import("blobs.zig");
 const outbox_mod = @import("outbox.zig");
@@ -25,7 +25,6 @@ const Capabilities = @import("../capability.zig").Capabilities;
 pub const Peer = queue_mod.Peer;
 pub const NativeCallRequest = queue_mod.NativeCallRequest;
 pub const OutboundFrame = outbox_mod.OutboundFrame;
-pub const QueuedMessage = outbox_mod.QueuedMessage;
 
 pub const WsPath = "/_aerogel/ws";
 pub const BlobPathPrefix = "/_aerogel/blob/";
@@ -34,6 +33,9 @@ const InstallerHook = struct {
     ctx: *anyopaque,
     callback: *const fn (ctx: *anyopaque) void,
 };
+
+/// What pages ask of aerogel itself, besides functions.
+const HostMethod = enum { @"aerogel.popout", @"aerogel.install", @"aerogel.uninstall" };
 
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
@@ -47,8 +49,7 @@ pub const BridgeServer = struct {
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
     /// follow the native library's, see `caller.listFunctions`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
-    /// Compiled-in capabilities (borrowed; the app owns them). Their function
-    /// ids follow the built-in ones.
+    /// Compiled-in capabilities (borrowed; the app owns them).
     capabilities: ?*Capabilities = null,
     /// Borrowed from the owning App until bridge shutdown. Only set for opted-in widgets.
     popout_window: ?*const DesktopWindow = null,
@@ -122,9 +123,11 @@ pub const BridgeServer = struct {
             .pending => {},
             .output => |out| {
                 defer caller.freeOutput(self.allocator, self.native, out);
-                self.sendResult(req.peer, req.token, out.bytes);
+                if (req.json) {
+                    self.sendJson(req.peer, message.result(self.allocator, req.token, message.Raw{ .text = out.bytes }));
+                } else self.sendResult(req.peer, req.token, out.bytes);
             },
-            .err => |msg| self.sendError(req.peer, req.token, msg),
+            .err => |msg| if (req.json) self.sendJsonError(req.peer, req.token, msg) else self.sendError(req.peer, req.token, msg),
         }
     }
 
@@ -159,24 +162,9 @@ pub const BridgeServer = struct {
         const payload = msg_data[header_len..];
 
         if ((header.flags & wire.FlagMessage) != 0) {
-            self.handlePageMessage(payload) catch |err| {
-                self.sendError(peer, token, @errorName(err));
-                return false;
-            };
+            self.handlePageMessage(payload);
             self.sendAck(peer, token);
             return false;
-        }
-
-        if (self.capabilities) |capabilities| {
-            const first = caller.functionCount(self.native, self.builtin);
-            if (fn_id >= first) {
-                self.callCapability(capabilities, fn_id - first, payload) catch |err| {
-                    self.sendError(peer, token, @errorName(err));
-                    return false;
-                };
-                self.sendAck(peer, token);
-                return false;
-            }
         }
 
         const target = caller.resolve(self.native, self.builtin, fn_id) catch |err| {
@@ -220,55 +208,67 @@ pub const BridgeServer = struct {
         return true;
     }
 
-    fn callCapability(self: *BridgeServer, capabilities: *Capabilities, index: usize, json: []const u8) !void {
+    /// Handle one JSON message from an authenticated page.
+    pub fn handleJson(self: *BridgeServer, peer: Peer, json: []const u8) void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const function = capabilities.function(index) orelse return error.UnknownFunction;
-        const name = try function.name(arena.allocator());
+        const a = arena.allocator();
+        const request = std.json.parseFromSliceLeaky(message.Request(std.json.Value), a, json, .{}) catch |err|
+            return self.sendJsonError(peer, null, @errorName(err));
+        const queued = self.callJson(peer, a, request) catch |err|
+            return self.sendJsonError(peer, request.id, @errorName(err));
+        if (!queued) self.sendJson(peer, message.result(self.allocator, request.id, message.Raw{ .text = "null" }));
+    }
+
+    /// True if the reply comes later, from the queue.
+    fn callJson(self: *BridgeServer, peer: Peer, arena: std.mem.Allocator, request: message.Request(std.json.Value)) !bool {
+        const name = request.method;
+        if (std.meta.stringToEnum(HostMethod, name)) |method| {
+            switch (method) {
+                .@"aerogel.popout" => {
+                    const window = self.popout_window orelse return error.PopoutsDisabled;
+                    try window.setPopout(try std.json.parseFromValueLeaky(DesktopWindow.Surface, arena, request.params, .{}));
+                },
+                .@"aerogel.install" => if (self.install_handler) |h| h.callback(h.ctx),
+                .@"aerogel.uninstall" => if (self.uninstall_handler) |h| h.callback(h.ctx),
+            }
+            return false;
+        }
+
+        const function = if (self.capabilities) |c| c.find(name) else null;
+        const builtin_id = caller.findJson(self.native, self.builtin, name);
+        if (function == null and builtin_id == null) return error.UnknownFunction;
         if (!self.functionAllowed(name)) {
             log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{name});
             return error.PermissionDenied;
         }
-        try function.call(arena.allocator(), json);
+        if (function) |f| {
+            try f.call(arena, request.params);
+            return false;
+        }
+        const id = request.id orelse return error.MissingId;
+        const params = try std.json.Stringify.valueAlloc(self.allocator, request.params, .{});
+        errdefer self.allocator.free(params);
+        try self.queue.push(.{ .token = id, .fn_id = builtin_id.?, .is_async = false, .json = true, .payload = params, .msg_data = params, .peer = peer });
+        return true;
     }
 
-    /// Who receives messages sent by pages. The manifest tells the page, which
-    /// then does not send one that nobody would get.
-    pub fn listeners(self: *BridgeServer) manifest_mod.Listeners {
+    /// Whether the library takes messages sent by pages. The manifest tells the page,
+    /// which otherwise sends none.
+    pub fn nativeListens(self: *BridgeServer) bool {
         self.native_lock.lockUncancelable(self.io);
         defer self.native_lock.unlock(self.io);
-        return .{
-            .native = if (self.native) |nat| nat.listensForMessages() else false,
-            .installer = self.install_handler != null or self.uninstall_handler != null,
-        };
+        return if (self.native) |nat| nat.listensForMessages() else false;
     }
 
-    /// `payload` is `u16 topic length | topic | body`.
-    fn handlePageMessage(self: *BridgeServer, payload: []const u8) !void {
+    /// `payload` is `u16 topic length | topic | bytes`.
+    fn handlePageMessage(self: *BridgeServer, payload: []const u8) void {
         if (payload.len < 2) return;
         const topic_len: usize = std.mem.readInt(u16, payload[0..2], .little);
         if (2 + topic_len > payload.len) return;
-        const topic = payload[2 .. 2 + topic_len];
-
-        if (std.mem.eql(u8, topic, "_aerogel/popout")) {
-            const window = self.popout_window orelse return error.PopoutsDisabled;
-            const body = payload[2 + topic_len ..];
-            if (body.len > 256) return error.InvalidSurface;
-            const surface = try std.json.parseFromSlice(DesktopWindow.Surface, self.allocator, body, .{});
-            defer surface.deinit();
-            return window.setPopout(surface.value);
-        }
-
-        const listening = self.listeners();
-        if (!listening.native and !listening.installer) return;
-        if (std.mem.eql(u8, topic, "_aerogel/installer/install")) {
-            if (self.install_handler) |h| h.callback(h.ctx);
-        } else if (std.mem.eql(u8, topic, "_aerogel/installer/uninstall")) {
-            if (self.uninstall_handler) |h| h.callback(h.ctx);
-        }
         self.native_lock.lockUncancelable(self.io);
         defer self.native_lock.unlock(self.io);
-        if (self.native) |nat| _ = nat.trySendMessageToNative(topic, payload[2 + topic_len ..]);
+        if (self.native) |nat| _ = nat.trySendMessageToNative(payload[2 .. 2 + topic_len], payload[2 + topic_len ..]);
     }
 
     /// Forget a closed page: its async calls have nowhere to reply.
@@ -289,36 +289,50 @@ pub const BridgeServer = struct {
     // -----------------------------------------------------------------------
 
     fn sendAck(self: *BridgeServer, peer: Peer, token: u32) void {
-        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, "", false) catch return);
+        self.sendFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, "", false));
     }
 
-    fn sendError(self: *BridgeServer, peer: Peer, token: u32, message: []const u8) void {
-        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusError, message, false) catch return);
+    fn sendError(self: *BridgeServer, peer: Peer, token: u32, text: []const u8) void {
+        self.sendFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusError, text, false));
     }
 
     fn sendResult(self: *BridgeServer, peer: Peer, token: u32, payload: []const u8) void {
-        self.outbox.addFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, payload, true) catch return);
+        self.sendFrame(peer, wire.encodeReply(self.allocator, token, wire.StatusOk, payload, true));
     }
 
-    /// Queue a message for every page. Safe to call from any thread.
-    pub fn enqueueMessage(self: *BridgeServer, topic: []const u8, data: []const u8) void {
-        self.outbox.addMessage(topic, data);
+    fn sendFrame(self: *BridgeServer, peer: Peer, encoded: anyerror![]u8) void {
+        self.outbox.add(.{ .conn_id = peer, .kind = .binary, .data = encoded catch return });
+    }
+
+    fn sendJson(self: *BridgeServer, peer: Peer, encoded: anyerror![]u8) void {
+        self.outbox.add(.{ .conn_id = peer, .kind = .json, .data = encoded catch return });
+    }
+
+    fn sendJsonError(self: *BridgeServer, peer: Peer, id: ?u32, code: []const u8) void {
+        self.sendJson(peer, message.failure(self.allocator, id, code, code));
     }
 
     // -----------------------------------------------------------------------
     // Handshake
     // -----------------------------------------------------------------------
 
-    /// Check a connection's first message. Returns the manifest to answer it
-    /// with, which the caller frees.
-    pub fn greet(self: *BridgeServer, msg: ws_frame.Message) ![]u8 {
-        if (msg.opcode != .text or !std.mem.eql(u8, std.mem.trim(u8, msg.data, " \r\n\t"), &self.secret)) {
-            log_mod.logger.warn("Bridge client presented invalid token", .{});
-            return error.InvalidToken;
-        }
+    /// Check a connection's first message, `aerogel.hello` with the bridge's token.
+    /// Returns the reply with the manifest, which the caller frees.
+    pub fn greet(self: *BridgeServer, json: []const u8) ![]u8 {
+        const Hello = message.Request(struct { token: []const u8 });
+        const hello = std.json.parseFromSlice(Hello, self.allocator, json, .{}) catch return self.rejectClient();
+        defer hello.deinit();
+        const token = hello.value.params.token;
+        if (!std.mem.eql(u8, hello.value.method, "aerogel.hello") or token.len != self.secret.len or
+            !std.crypto.timing_safe.eql([32]u8, self.secret, token[0..32].*)) return self.rejectClient();
         log_mod.logger.info("Bridge client authenticated successfully", .{});
         self.blobs.sweepExpired();
-        return manifest_mod.build(self);
+        return manifest_mod.build(self, hello.value.id);
+    }
+
+    fn rejectClient(_: *BridgeServer) error{InvalidToken} {
+        log_mod.logger.warn("Bridge client presented invalid token", .{});
+        return error.InvalidToken;
     }
 
     // -----------------------------------------------------------------------

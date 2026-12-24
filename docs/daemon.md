@@ -61,24 +61,31 @@ One long-lived `aerogel daemon` process owns:
 
 ---
 
-## 3. Control Socket Protocol (`v = 1`)
+## 3. Control Socket Protocol
 
-Newline-delimited JSON objects over the Unix domain socket (max 256 KB per message):
+The messages of `src-zig/protocol/message.zig`, one per line over the Unix domain socket (max 256 KB each):
 
-| Command | Request | Response |
+```
+{"id":1,"method":"window","params":{"url":"http://localhost:PORT/path"}}   request
+{"id":1,"result":{"targetId":"..."}}                                       reply, or
+{"id":1,"error":{"code":"...","message":"..."}}
+{"method":"closed","params":{}}                                            event
+```
+
+| Method | `params` | `result` |
 |---|---|---|
-| `ping` | `{"v":1,"cmd":"ping"}` | `{"v":1,"ok":true,"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."]}` |
-| `list` | `{"v":1,"cmd":"list"}` | `{"v":1,"ok":true,"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}],"browserWrapper":["..."]}` |
-| `launch` | `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"v":1,"ok":true,"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
-| `window` | `{"v":1,"cmd":"window","url":"http://localhost:PORT/path"}` | `{"v":1,"ok":true,"targetId":"..."}` (connection stays open; emits `{"event":"closed"}` on close) |
-| `close` | `{"v":1,"cmd":"close","targetId":"..."}` | `{"v":1,"ok":true}` |
-| `shutdown` | `{"v":1,"cmd":"shutdown"}` | `{"v":1,"ok":true}` |
+| `ping` | `{}` | `{"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."]}` |
+| `list` | `{}` | `{"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}],"browserWrapper":["..."]}` |
+| `launch` | `{"configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
+| `window` | `{"url":"http://localhost:PORT/path"}` | `{"targetId":"..."}` (the connection stays open; the event `closed` ends it) |
+| `close` | `{"targetId":"..."}` | `{}` |
+| `shutdown` | `{}` | `{}` |
 
-Errors return `{"v":1,"ok":false,"code":"...","error":"..."}`.
+A launcher that meets a daemon from before this format reports `DaemonVersionMismatch`; end that daemon process and launch again.
 
-`browserWrapper`, `browserArgs` (on `ping`/`list`), and `windowIdentity` (on `launch`) are all optional and omitted when absent, keeping the protocol backward compatible with older clients and daemons.
+`browserWrapper`, `browserArgs` (on `ping`/`list`), and `windowIdentity` (on `launch`) are all optional and omitted when absent.
 
-The `window` command opens a plain app window of the daemon's running Chromium for a caller-owned local HTTP server (no bridge shim, secret, or file token is injected). Only `http://` URLs on `localhost`, `127.0.0.1`, or `*.localhost` are accepted, and the daemon's own HTTP port is refused. Because CDP cannot open plain `--app=` windows, the daemon sends `--app=<url>` to the running browser the way a second browser process does, through the `SingletonSocket` in the profile (`src-zig/browser/singleton.zig`; under 1 ms instead of about 100). Where that can't be reached, it spawns `<browser> --user-data-dir=<daemon profile> --app=<url>` (bypassing `--browser-wrapper`), which hands over the URL and exits. It then matches the new page target over CDP (`Target.getTargets` snapshot plus `Target.targetCreated`/`Target.targetInfoChanged`). The control connection stays open for the lifetime of the window: when the target closes, the browser exits, or the daemon shuts down, the daemon sends `{"event":"closed"}` and closes the socket; when the client disconnects, the daemon sends `Target.closeTarget`. These windows count toward idle exit.
+The `window` command opens a plain app window of the daemon's running Chromium for a caller-owned local HTTP server (no bridge shim, secret, or file token is injected). Only `http://` URLs on `localhost`, `127.0.0.1`, or `*.localhost` are accepted, and the daemon's own HTTP port is refused. Because CDP cannot open plain `--app=` windows, the daemon sends `--app=<url>` to the running browser the way a second browser process does, through the `SingletonSocket` in the profile (`src-zig/browser/singleton.zig`; under 1 ms instead of about 100). Where that can't be reached, it spawns `<browser> --user-data-dir=<daemon profile> --app=<url>` (bypassing `--browser-wrapper`), which hands over the URL and exits. It then matches the new page target over CDP (`Target.getTargets` snapshot plus `Target.targetCreated`/`Target.targetInfoChanged`). The control connection stays open for the lifetime of the window: when the target closes, the browser exits, or the daemon shuts down, the daemon sends the event `closed` and closes the socket; when the client disconnects, the daemon sends `Target.closeTarget`. These windows count toward idle exit.
 
 `files` is optional and contains **only explicitly requested** grants (older clients omit it; bare `argv` entries are never promoted implicitly). Each entry is resolved by the launcher against its own `cwd`/credentials (`realpath`, `O_NOFOLLOW`, regular-file/readability checks) and carries explicit `read`/`write` rights; a `read_write` request is downgraded to read-only if the launcher cannot write the file. The daemon re-stats/re-opens each path, rejects relative or non-regular paths, and grants tokens best-effort before the window opens; individual failures are logged and skipped so they never prevent the window from opening. See `docs/files.md` for the full daemon file-grant lifecycle and the optional config-level opt-in for positional arguments.
 
@@ -91,7 +98,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 - **In-page API** (`window["🦆"]` / `window.aerogel`):
   - `launchArgs` (read-only getter): `{ launchId, argv, cwd, env, reused, instanceKey?, files? }` (`null` in standalone mode, unless the launch carried files: then standalone sets the same object, with `files` granted in that process). `files` is present only when explicit launcher file requests (or an app config opt-in) were successfully granted: each entry is `{ path, token, etag, size, mtimeMs, mode, read, write }`, and `<origin>/_aerogel/file/<token>` streams the granted file (see `docs/files.md`).
   - `onLaunch(cb)`: subscribes to subsequent launches pushed to a reused window; returns an unsubscribe function.
-  - Subsequent launches are also broadcast as topic `"launch"` over the existing bridge pub/sub, so `onMessage("launch", cb)` receives the UTF-8 JSON bytes as well.
+  - Subsequent launches are also sent as the event `launch`, so `onMessage("launch", cb)` receives the same object.
 - **Explicit launcher files**: bare `argv` entries are passed through unchanged and are **never** granted implicitly. Launchers opt in explicitly:
   - CLI: `aerogel launch --config ... --file PATH --file-rw PATH -- <argv...>` (both repeatable; `--file` grants read, `--file-rw` requests read-write).
   - Zig client API: `LaunchOptions.files: []const LaunchFileRequest` with `{ path, access: .read | .read_write }` (default empty). Paths resolve against the launcher's `cwd`/credentials in the launcher process (`realpath` + `O_NOFOLLOW` + regular-file checks); missing/invalid explicit files fail the launch. A `.read_write` request on a file the launcher cannot write is downgraded to read-only rather than failing, and `LaunchResult.files` reports `{ path, requested, granted }` for each resolved file (also included in CLI JSON output). The daemon re-stats/re-opens each path and grants it fresh tokens before injecting `launchArgs`.
@@ -157,7 +164,7 @@ When no daemon is running, `aerogel.client.launch` acquires `$XDG_RUNTIME_DIR/ae
 
 Once the daemon accepts the launch request, **the client never falls back to standalone** (even on error or disconnect); it logs the daemon error and exits non-zero so a duplicate standalone browser window is never spawned.
 
-For caller-owned local HTTP pages, `aerogel.client.openWindow(init, .{ .url = ..., .browser_wrapper = ..., .browser_args = ..., .stop_flag = &stop_flag })` autostarts the daemon (forwarding `--browser-wrapper` and `--browser-args`, and enforcing the wrapper mismatch check), sends `window`, and blocks until the daemon sends `{"event":"closed"}`, disconnects, or `stop_flag` is set (which closes the control connection and closes the window).
+For caller-owned local HTTP pages, `aerogel.client.openWindow(init, .{ .url = ..., .browser_wrapper = ..., .browser_args = ..., .stop_flag = &stop_flag })` autostarts the daemon (forwarding `--browser-wrapper` and `--browser-args`, and enforcing the wrapper mismatch check), sends `window`, and blocks until the daemon sends the event `closed`, disconnects, or `stop_flag` is set (which closes the control connection and closes the window).
 
 ---
 
@@ -232,7 +239,7 @@ Measured live with `/usr/bin/chromium` (`Chrome/159.0.8154.58`) and `niri msg --
 - **No port-per-app fallback implemented**: relies on Chromium's RFC 6761 `*.localhost` loopback resolution. (Confirmed working on `/usr/bin/chromium` on Linux.)
 - **`fileServer: false` (dev server) apps** are not yet proxied/bridged through the daemon; use `"daemon": false` or `AEROGEL_NO_DAEMON=1` for Vite dev workflows.
 - **Platform coverage**: daemon mode runs on Linux and is built (not run) for macOS/FreeBSD through the generic POSIX backends (AF_UNIX + `getpeereid` + `flock` + self-pipe wake). Landlock is Linux-only; elsewhere the worker runs unsandboxed with a logged `[SECURITY WARNING]`. On Windows the IPC, event-loop and fd backends return `error.Unsupported`, so launchers fall back to standalone. See `docs/platform.md` for the porting plan.
-- **Single-app `onLaunch` delivery**: pushed via `bridge.enqueueMessage("launch", ...)` which broadcasts to all connected WebSocket clients of that app. For multi-window apps (`singleInstance: false`) reusing a specific `instanceKey` window, the page should check `args.instanceKey` (or `window["🦆"].launchArgs.instanceKey`) to filter.
+- **Single-app `onLaunch` delivery**: sent as the event `launch` to all connected WebSocket clients of that app. For multi-window apps (`singleInstance: false`) reusing a specific `instanceKey` window, the page should check `args.instanceKey` (or `window["🦆"].launchArgs.instanceKey`) to filter.
 - **Native file grants are app-scoped, not window-scoped.** `ag_file_grant`/`ag_file_revoke` create grants in the app's registry under scope `0`; they stay valid until revoked by the module or the app unloads, regardless of which window called them. Only launcher-argument grants are automatically window-scoped and revoked on target close. Per-window native scoping would require passing a window identity through the native host API.
 - **One worker for all blocking work.** A long save (`fsync`, or an append's hash and copy of a large base) delays chunk writes and first-time gzip queued behind it. The loop itself keeps serving.
 - **Still compressed on the loop thread:** large blobs (`/_aerogel/blob/<id>`), large bridge reply frames, and packaged (non-disk) assets.

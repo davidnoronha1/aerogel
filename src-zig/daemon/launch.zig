@@ -9,6 +9,7 @@ const files_mod = @import("../files/grants.zig");
 const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
+const message = @import("../protocol/message.zig");
 const cdp = @import("../protocol/cdp.zig");
 const pwa = @import("../protocol/pwa.zig");
 const daemon_mod = @import("daemon.zig");
@@ -34,7 +35,7 @@ pub const LaunchStage = enum {
 
 pub const PendingLaunch = struct {
     allocator: std.mem.Allocator,
-    client_fd: platform.Handle,
+    client: protocol.Client,
     app_slug: []u8,
     app_id: []u8,
     origin: []u8,
@@ -75,7 +76,7 @@ pub const PendingLaunch = struct {
         const self = try allocator.create(PendingLaunch);
         self.* = .{
             .allocator = allocator,
-            .client_fd = platform.invalid_handle,
+            .client = .{},
             .app_slug = app_slug,
             .app_id = app_id,
             .origin = origin,
@@ -88,7 +89,7 @@ pub const PendingLaunch = struct {
     }
 
     pub fn deinit(self: *PendingLaunch) void {
-        if (platform.handle.isValid(self.client_fd)) platform.handle.close(self.client_fd);
+        if (self.client.connected()) platform.handle.close(self.client.fd);
         self.allocator.free(self.app_slug);
         self.allocator.free(self.app_id);
         self.allocator.free(self.origin);
@@ -162,8 +163,8 @@ pub fn revokePendingScope(self: *Daemon, pl: *const PendingLaunch) void {
 
 pub fn failPendingLaunch(self: *Daemon, pl: *PendingLaunch, code: []const u8, msg: []const u8) void {
     self.revokePendingScope(pl);
-    if (platform.handle.isValid(pl.client_fd)) {
-        self.writeError(pl.client_fd, code, msg);
+    if (pl.client.connected()) {
+        self.writeError(pl.client, code, msg);
     }
     if (self.options.exit_on_last_window) self.had_window = true;
     pl.deinit();
@@ -496,25 +497,25 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         pl.deinit();
     }
     const tid = pl.target_id orelse {
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "MissingTargetId");
+        if (pl.client.connected()) self.writeError(pl.client, "window_open_failed", "MissingTargetId");
         return;
     };
     const sid = pl.session_id orelse {
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "MissingSessionId");
+        if (pl.client.connected()) self.writeError(pl.client, "window_open_failed", "MissingSessionId");
         return;
     };
     const app = self.apps_by_slug.get(pl.app_slug) orelse {
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "window_open_failed", "AppUnloaded");
+        if (pl.client.connected()) self.writeError(pl.client, "window_open_failed", "AppUnloaded");
         return;
     };
 
     const owned_tid = self.allocator.dupe(u8, tid) catch {
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+        if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
     const owned_sid = self.allocator.dupe(u8, sid) catch {
         self.allocator.free(owned_tid);
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+        if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
     const owned_ik: ?[]u8 = if (pl.instance_key) |k|
@@ -530,7 +531,7 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         self.allocator.free(owned_tid);
         self.allocator.free(owned_sid);
         if (owned_ik) |k| self.allocator.free(k);
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+        if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
     const map_slug = self.allocator.dupe(u8, app.slug) catch {
@@ -538,7 +539,7 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         self.allocator.free(owned_tid);
         self.allocator.free(owned_sid);
         if (owned_ik) |k| self.allocator.free(k);
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+        if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
 
@@ -554,7 +555,7 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         self.allocator.free(owned_tid);
         self.allocator.free(owned_sid);
         if (owned_ik) |k| self.allocator.free(k);
-        if (platform.handle.isValid(pl.client_fd)) self.writeError(pl.client_fd, "oom", "OutOfMemory");
+        if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
     win_id_transferred = true;
@@ -567,8 +568,8 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         app.slug, tid, pl.used_pwa, app.origin, owned_win_id orelse "(none)",
     });
 
-    if (platform.handle.isValid(pl.client_fd)) {
-        self.writeJson(pl.client_fd, protocol.LaunchResponse{
+    if (pl.client.connected()) {
+        self.writeResult(pl.client, protocol.LaunchResult{
             .appId = pl.app_id,
             .origin = pl.origin,
             .url = pl.app_url,
@@ -584,23 +585,23 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
 // ---------------------------------------------------------------------------
 
 /// Returns `true` if ownership of `fd` was transferred to an async `PendingLaunch`.
-pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) bool {
+pub fn handleLaunch(self: *Daemon, client: protocol.Client, req: *const protocol.Params) bool {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const abs_cfg = self.resolveConfigPathFromRequest(req, a) catch |err| {
-        self.writeError(fd, "config_error", @errorName(err));
+        self.writeError(client, "config_error", @errorName(err));
         return false;
     };
 
     const app = self.getOrLoadApp(abs_cfg, req.variant, req.appDir) catch |err| {
-        self.writeError(fd, "app_load_failed", @errorName(err));
+        self.writeError(client, "app_load_failed", @errorName(err));
         return false;
     };
 
     self.ensureBrowserAlive() catch |err| {
-        self.writeError(fd, "browser_start_failed", @errorName(err));
+        self.writeError(client, "browser_start_failed", @errorName(err));
         return false;
     };
 
@@ -638,7 +639,7 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
     var launch_file_entries: std.ArrayList(protocol.LaunchFile) = .empty;
     if (req.files) |files| {
         launch_file_entries.appendSlice(a, files) catch {
-            self.writeError(fd, "oom", "OutOfMemory");
+            self.writeError(client, "oom", "OutOfMemory");
             return false;
         };
     }
@@ -683,28 +684,28 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
     const launch_json = std.fmt.allocPrint(a, "{f}", .{
         std.json.fmt(launch_payload, .{ .emit_null_optional_fields = false }),
     }) catch |err| {
-        self.writeError(fd, "encode_error", @errorName(err));
+        self.writeError(client, "encode_error", @errorName(err));
         return false;
     };
 
     const app_url = std.fmt.allocPrint(a, "{s}/", .{app.origin}) catch |err| {
-        self.writeError(fd, "alloc_error", @errorName(err));
+        self.writeError(client, "alloc_error", @errorName(err));
         return false;
     };
 
     if (reuse_tid) |tid| {
         scope_owned = true;
         const tid_copy = a.dupe(u8, tid) catch {
-            self.writeError(fd, "oom", "OutOfMemory");
+            self.writeError(client, "oom", "OutOfMemory");
             return false;
         };
         const FocusParams = struct { targetId: []const u8 };
         _ = self.cdp.sendAsyncTyped(FocusParams, "Target.activateTarget", null, .{ .targetId = tid_copy }) catch |err| {
             log_mod.logger.warn("[daemon:{s}] focusTarget failed: {any}", .{ app.slug, err });
         };
-        app.bridge.enqueueMessage("launch", launch_json);
+        app.bridge.outbox.sendEvent("launch", message.Raw{ .text = launch_json });
         self.flushBridgeQueues();
-        self.writeJson(fd, protocol.LaunchResponse{
+        self.writeResult(client, protocol.LaunchResult{
             .appId = app.app_id,
             .origin = app.origin,
             .url = app_url,
@@ -722,12 +723,12 @@ pub fn handleLaunch(self: *Daemon, fd: platform.Handle, req: *const protocol.Req
         &app.bridge.secret,
         launch_json,
     ) catch |err| {
-        self.writeError(fd, "shim_error", @errorName(err));
+        self.writeError(client, "shim_error", @errorName(err));
         return false;
     };
 
-    if (startPendingLaunch(self, a, app, app_url, shim_source, req.instanceKey, grant_scope, fd)) |err| {
-        self.writeError(fd, err.code, err.msg);
+    if (startPendingLaunch(self, a, app, app_url, shim_source, req.instanceKey, grant_scope, client)) |err| {
+        self.writeError(client, err.code, err.msg);
         return false;
     }
     scope_owned = true;
@@ -753,7 +754,7 @@ pub fn launchAttachedApp(self: *Daemon, app: *DaemonApp) !void {
         &app.bridge.secret,
         app.bridge.launch_args_json,
     );
-    if (startPendingLaunch(self, a, app, app_url, shim_source, null, 0, platform.invalid_handle) != null) {
+    if (startPendingLaunch(self, a, app, app_url, shim_source, null, 0, .{}) != null) {
         return error.WindowOpenFailed;
     }
 }
@@ -766,7 +767,7 @@ fn startPendingLaunch(
     shim_source: []u8,
     instance_key: ?[]const u8,
     grant_scope: u64,
-    fd: platform.Handle,
+    client: protocol.Client,
 ) ?StartLaunchErr {
     const pl = PendingLaunch.create(self.allocator, app, app_url, shim_source) catch {
         self.allocator.free(shim_source);
@@ -797,7 +798,7 @@ fn startPendingLaunch(
     self.pending_launches.append(self.allocator, pl) catch {
         return .{ .code = "oom", .msg = "OutOfMemory" };
     };
-    pl.client_fd = fd;
+    pl.client = client;
     queued = true;
     return null;
 }

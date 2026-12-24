@@ -3,9 +3,11 @@
 const std = @import("std");
 const BridgeServer = @import("bridge.zig").BridgeServer;
 const caller = @import("caller.zig");
+const message = @import("../protocol/message.zig");
 
 pub const FunctionManifest = struct {
-    id: u16,
+    /// For binary calls. A function whose `inputType` is `json` is called by name.
+    id: ?u16 = null,
     name: []const u8,
     inputType: []const u8,
     outputType: []const u8,
@@ -27,33 +29,19 @@ pub const MessageManifest = struct {
     fields: []const FieldManifest,
 };
 
-pub const Listeners = struct {
-    /// The native library exports `__aerogel_on_message`.
-    native: bool,
-    /// The host handles the `_aerogel/installer/*` topics.
-    installer: bool,
-};
-
 pub const Manifest = struct {
-    listens: Listeners,
+    /// The native library exports `__aerogel_on_message`.
+    listens: bool,
     popoutHeight: ?u31 = null,
     functions: []const FunctionManifest,
     messages: []const MessageManifest,
     /// The latest value of every channel, by name.
-    channels: RawJson,
+    channels: message.Raw,
 };
 
-const RawJson = struct {
-    text: []const u8,
-
-    pub fn jsonStringify(self: RawJson, json: anytype) !void {
-        try json.print("{s}", .{self.text});
-    }
-};
-
-/// The JSON sent to a page after it authenticates: the functions it may call and
+/// The reply to a page's `aerogel.hello`: the functions it may call and
 /// the layout of their messages. Caller frees.
-pub fn build(self: *BridgeServer) ![]u8 {
+pub fn build(self: *BridgeServer, id: ?u32) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -65,7 +53,7 @@ pub fn build(self: *BridgeServer) ![]u8 {
     for (fns_list) |f| {
         if (!self.functionAllowed(f.name)) continue;
         try fn_manifests.append(.{
-            .id = @intCast(f.id),
+            .id = if (std.mem.eql(u8, f.inputType, "json")) null else @intCast(f.id),
             .name = f.name,
             .inputType = f.inputType,
             .outputType = f.outputType,
@@ -74,13 +62,11 @@ pub fn build(self: *BridgeServer) ![]u8 {
     }
 
     if (self.capabilities) |capabilities| {
-        const first = fns_list.len;
         var i: usize = 0;
         while (capabilities.function(i)) |function| : (i += 1) {
             const name = try function.name(arena_alloc);
             if (!self.functionAllowed(name)) continue;
             try fn_manifests.append(.{
-                .id = @intCast(first + i),
                 .name = name,
                 .inputType = "json",
                 .outputType = "",
@@ -111,12 +97,12 @@ pub fn build(self: *BridgeServer) ![]u8 {
     }
 
     const manifest = Manifest{
-        .listens = self.listeners(),
+        .listens = self.nativeListens(),
         .popoutHeight = if (self.popout_window) |w| w.popoutHeight() else null,
         .functions = fn_manifests.items,
         .messages = msg_manifests.items,
         .channels = if (self.capabilities) |c| .{ .text = try c.channels.all(arena_alloc) } else .{ .text = "{}" },
     };
 
-    return std.json.Stringify.valueAlloc(self.allocator, manifest, .{});
+    return message.result(self.allocator, id, manifest);
 }

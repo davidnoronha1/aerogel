@@ -108,9 +108,22 @@ All communication over the WebSocket connection uses a compact, 8-byte binary fr
 - **Token (`uint32_le`)**: Unique sequential request identifier matching the client promise to the native response.
 - **Function ID / Status (`uint16_le`)**:
   - *Client to Host*: Index of the target function to invoke (matching the runtime manifest).
-  - *Host to Client*: Status code (`0 = Success`, `1 = Error`, `2 = Access Denied`).
-- **Flags (`uint16_le`)**: Bitmask flags for streaming, compression, or error indicators.
+  - *Host to Client*: Status code (`0 = Success`, `1 = Error`).
+- **Flags (`uint16_le`)**: `0x1` = a message outside the call model, whose payload is `u16 topic length | topic | bytes` (both directions); `0x2` = the payload is gzipped.
 - **Payload Buffer**: The contiguous flat memory arena buffer.
+
+### JSON messages
+
+Only bytes use that frame. Everything that is JSON goes in WebSocket text frames, in the format aerogel uses everywhere (`src-zig/protocol/message.zig`, also on the daemon's socket and to `md-layer-proxy`):
+
+```
+{"id":1,"method":"fs_stat","params":{"path":"/tmp"}}     page -> host
+{"id":1,"result":{...}}                                  host -> page, or
+{"id":1,"error":{"code":"...","message":"..."}}
+{"method":"progress","params":{...}}                     event: no id, no reply
+```
+
+`aerogel.call(name, params)` makes such a request and resolves with the parsed result. `aerogel.callFn(name, bytes)` uses the binary frame, for functions of native libraries and `fs_save_as`. The host's own methods are `aerogel.hello`, `aerogel.popout`, `aerogel.install` and `aerogel.uninstall`. `onMessage(name, cb)` receives a value from an event and a `Uint8Array` from a binary message.
 
 ---
 
@@ -126,7 +139,7 @@ To prevent unauthorized local processes or cross-site scripts from connecting to
    ```
 2. The bundled `aerogel.js` runtime immediately extracts the token from the DOM and removes the `<meta>` element before any user scripts execute.
 3. The extracted token is held in a private IIFE closure variable that is never attached to global `window` properties.
-4. The client transmits the token upon WebSocket upgrade. Handshakes without matching tokens are immediately terminated with HTTP `403 Forbidden`.
+4. The first message on the WebSocket is the request `aerogel.hello` with the token; its result is the function manifest. A connection that says anything else first, or has the wrong token, is closed.
 
 ### Strict Origin Checking
 
@@ -155,7 +168,7 @@ Aerogel enforces granular RPC access control via `aerogel.cfg.json`:
 ```
 
 1. **Manifest Filtering**: The host only transmits metadata for allowed functions in the handshake schema manifest.
-2. **Server-Side Gatekeeping**: If a client attempts to invoke a function not present in `permissions.functions`, the bridge immediately returns an access denial error (`Status = 2`) without executing native code.
+2. **Server-Side Gatekeeping**: If a client attempts to invoke a function not present in `permissions.functions`, the bridge immediately returns an error without executing native code.
 
 ---
 

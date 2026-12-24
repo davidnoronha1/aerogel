@@ -228,48 +228,51 @@ fn connectDaemon(socket_path: []const u8) !platform.Handle {
     return fd;
 }
 
-fn parseReply(allocator: std.mem.Allocator, line_opt: ?[]u8) !std.json.Parsed(protocol.ClientResponse) {
+fn parseReply(allocator: std.mem.Allocator, line_opt: ?[]u8) !std.json.Parsed(protocol.Reply) {
     const line = line_opt orelse return error.ConnectionClosed;
     defer allocator.free(line);
-    return std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
+    return std.json.parseFromSlice(protocol.Reply, allocator, line, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
-    });
+    }) catch |err| if (err == error.OutOfMemory) err else error.DaemonVersionMismatch;
 }
 
-fn sendRawRequest(allocator: std.mem.Allocator, socket_path: []const u8, req_line: []const u8, wait: protocol.Wait) !std.json.Parsed(protocol.ClientResponse) {
+fn exchange(allocator: std.mem.Allocator, socket_path: []const u8, method: protocol.Command, params: protocol.Params, wait: protocol.Wait) !std.json.Parsed(protocol.Reply) {
     const fd = try connectDaemon(socket_path);
     defer platform.handle.close(fd);
-    try platform.handle.writeAll(fd, req_line);
+    const line = try protocol.encodeRequest(allocator, method, params);
+    defer allocator.free(line);
+    try platform.handle.writeAll(fd, line);
     return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, wait));
 }
 
-/// Send one request line to the daemon at the default or overridden socket.
+/// Send one request to the daemon at the default or overridden socket.
 fn request(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
-    req_line: []const u8,
-) !std.json.Parsed(protocol.ClientResponse) {
+    method: protocol.Command,
+    params: protocol.Params,
+) !std.json.Parsed(protocol.Reply) {
     var paths = try socket_util.resolveRuntimePaths(allocator, environ, socket_override);
     defer paths.deinit(allocator);
-    return sendRawRequest(allocator, paths.socket, req_line, .{});
+    return exchange(allocator, paths.socket, method, params, .{});
 }
 
 pub fn ping(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
-) !std.json.Parsed(protocol.ClientResponse) {
-    return request(allocator, environ, socket_override, ping_line);
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .ping, .{});
 }
 
 pub fn list(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
-) !std.json.Parsed(protocol.ClientResponse) {
-    return request(allocator, environ, socket_override, "{\"v\":1,\"cmd\":\"list\"}\n");
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .list, .{});
 }
 
 pub fn close(
@@ -277,21 +280,17 @@ pub fn close(
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
     target_id: []const u8,
-) !std.json.Parsed(protocol.ClientResponse) {
-    const line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "close", .targetId = target_id });
-    defer allocator.free(line);
-    return request(allocator, environ, socket_override, line);
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .close, .{ .targetId = target_id });
 }
 
 pub fn shutdown(
     allocator: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     socket_override: ?[]const u8,
-) !std.json.Parsed(protocol.ClientResponse) {
-    return request(allocator, environ, socket_override, "{\"v\":1,\"cmd\":\"shutdown\"}\n");
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .shutdown, .{});
 }
-
-const ping_line = "{\"v\":1,\"cmd\":\"ping\"}\n";
 
 // ---------------------------------------------------------------------------
 // Starting the daemon
@@ -359,11 +358,11 @@ const Requested = struct {
 
 /// Whether a daemon answers on `socket_path`. One with a different wrapper is an error.
 fn daemonAnswers(allocator: std.mem.Allocator, socket_path: []const u8, requested: Requested, wait: protocol.Wait) !bool {
-    const resp = sendRawRequest(allocator, socket_path, ping_line, wait) catch |err| {
-        return if (err == error.Stopped) err else false;
+    const resp = exchange(allocator, socket_path, .ping, .{}, wait) catch |err| {
+        return if (err == error.Stopped or err == error.DaemonVersionMismatch) err else false;
     };
     defer resp.deinit();
-    try checkDaemonWrapper(allocator, requested.explicit_wrapper, requested.wrapper_argv, resp.value.browserWrapper);
+    try checkDaemonWrapper(allocator, requested.explicit_wrapper, requested.wrapper_argv, (resp.value.result orelse return false).browserWrapper);
     return true;
 }
 
@@ -578,7 +577,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     defer paths.deinit(allocator);
 
     ensureDaemonRunning(allocator, io, init.environ_map, &paths, options, requested, .{}) catch |err| {
-        if (err == error.DaemonBrowserWrapperMismatch) return err;
+        if (err == error.DaemonBrowserWrapperMismatch or err == error.DaemonVersionMismatch) return err;
         if (!shouldFallbackStandalone(false, false, options.fallback_standalone)) return err;
         log_mod.logger.warn("Aerogel daemon unavailable ({any}); falling back to standalone", .{err});
         return runStandaloneFallback(init, options);
@@ -592,17 +591,16 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     const resolved_files = try resolveLaunchFiles(scratch, options.files, abs_cwd);
     const launch_files = try wireFiles(scratch, resolved_files);
 
-    const req_line = try protocol.encodeLaunchRequest(
-        allocator,
-        abs_cfg,
-        abs_dir,
-        options.variant,
-        options.argv,
-        abs_cwd,
-        env_subset,
-        options.instance_key,
-        launch_files,
-    );
+    const req_line = try protocol.encodeRequest(allocator, .launch, .{
+        .configPath = abs_cfg,
+        .appDir = abs_dir,
+        .variant = options.variant,
+        .argv = if (options.argv.len > 0) options.argv else null,
+        .cwd = abs_cwd,
+        .env = try protocol.envMap(scratch, env_subset),
+        .instanceKey = options.instance_key,
+        .files = if (launch_files.len > 0) launch_files else null,
+    });
     defer allocator.free(req_line);
 
     const fd = platform.ipc.connect(paths.socket) catch |err| {
@@ -624,13 +622,11 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
     const resp = try parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, .{}));
     defer resp.deinit();
 
-    if (!resp.value.ok) {
-        log_mod.logger.err("Daemon rejected launch: [{s}] {s}", .{
-            resp.value.code orelse "error",
-            resp.value.@"error" orelse "unknown",
-        });
+    if (resp.value.@"error") |e| {
+        log_mod.logger.err("Daemon rejected launch: [{s}] {s}", .{ e.code, e.message });
         return error.DaemonLaunchFailed;
     }
+    const result = resp.value.result orelse return error.DaemonVersionMismatch;
 
     const file_results = try copyFileResults(allocator, resolved_files);
     errdefer {
@@ -638,7 +634,7 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
         if (file_results.len > 0) allocator.free(file_results);
     }
 
-    const window_identity: ?[]u8 = if (resp.value.windowIdentity) |wi|
+    const window_identity: ?[]u8 = if (result.windowIdentity) |wi|
         try allocator.dupe(u8, wi)
     else
         null;
@@ -646,11 +642,11 @@ pub fn launch(init: std.process.Init, options: LaunchOptions) !LaunchResult {
 
     return .{
         .mode = .daemon,
-        .app_id = try allocator.dupe(u8, resp.value.appId orelse ""),
-        .origin = try allocator.dupe(u8, resp.value.origin orelse ""),
-        .url = try allocator.dupe(u8, resp.value.url orelse ""),
-        .target_id = try allocator.dupe(u8, resp.value.targetId orelse ""),
-        .reused = resp.value.reused orelse false,
+        .app_id = try allocator.dupe(u8, result.appId orelse ""),
+        .origin = try allocator.dupe(u8, result.origin orelse ""),
+        .url = try allocator.dupe(u8, result.url orelse ""),
+        .target_id = try allocator.dupe(u8, result.targetId orelse ""),
+        .reused = result.reused orelse false,
         .window_identity = window_identity,
         .files = file_results,
     };
@@ -693,13 +689,14 @@ pub const WindowExitReason = enum {
 
 /// Open a plain app window on the shared daemon for `options.url` (autostarting
 /// the daemon if needed, with `--browser-wrapper` / `--browser-args` and the
-/// wrapper mismatch check) and block until the daemon reports `{"event":"closed"}`,
+/// wrapper mismatch check) and block until the daemon sends the `closed` event,
 /// the connection drops, or `options.stop_flag` is set.
 pub fn openWindow(init: std.process.Init, options: WindowOptions) !WindowExitReason {
     return openAndWait(init, options) catch |err| {
         if (err == error.Stopped) return .stopped;
         switch (err) {
             error.DaemonBrowserWrapperMismatch => log_mod.logger.err("An aerogel daemon is already running without the matching md-layer-proxy wrapper. Save other windows before running 'aerogel-prod daemon shutdown'", .{}),
+            error.DaemonVersionMismatch => log_mod.logger.err("The running aerogel daemon is of another version. Save other windows, then run 'aerogel-prod daemon shutdown'", .{}),
             error.DaemonStartTimeout => log_mod.logger.err("Timed out waiting for the aerogel daemon to start (check AEROGEL_DAEMON)", .{}),
             error.DaemonBinaryNotFound => log_mod.logger.err("aerogel daemon binary not found (set AEROGEL_DAEMON or add aerogel-prod to PATH)", .{}),
             error.DaemonWindowFailed => {}, // The daemon's own message is logged already.
@@ -738,7 +735,7 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
         .{ .stop_flag = options.stop_flag },
     );
 
-    const req_line = try protocol.encodeLine(allocator, protocol.Request{ .cmd = "window", .url = options.url, .desktop = options.desktop });
+    const req_line = try protocol.encodeRequest(allocator, .window, .{ .url = options.url, .desktop = options.desktop });
     defer allocator.free(req_line);
 
     const fd = try connectDaemon(paths.socket);
@@ -749,15 +746,12 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
     const resp = try parseReply(allocator, open_line);
     defer resp.deinit();
 
-    if (!resp.value.ok) {
-        log_mod.logger.err("Daemon rejected window: [{s}] {s}", .{
-            resp.value.code orelse "error",
-            resp.value.@"error" orelse "unknown",
-        });
+    if (resp.value.@"error") |e| {
+        log_mod.logger.err("Daemon rejected window: [{s}] {s}", .{ e.code, e.message });
         return error.DaemonWindowFailed;
     }
 
-    // Keep the control connection open until the daemon sends {"event":"closed"},
+    // Keep the control connection open until the daemon sends the `closed` event,
     // disconnects, or stop_flag is set (closing fd tells the daemon to close the window).
     while (true) {
         const line = (protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, .{ .stop_flag = options.stop_flag }) catch |err| {
@@ -766,12 +760,12 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
         }) orelse return .disconnected;
         defer allocator.free(line);
 
-        const ev = std.json.parseFromSlice(protocol.ClientResponse, allocator, line, .{
+        const ev = std.json.parseFromSlice(protocol.Reply, allocator, line, .{
             .ignore_unknown_fields = true,
         }) catch continue;
         defer ev.deinit();
-        if (ev.value.event) |name| {
-            if (std.mem.eql(u8, name, "closed")) return .closed;
+        if (ev.value.method) |name| {
+            if (std.mem.eql(u8, name, protocol.closed_event)) return .closed;
         }
     }
 }

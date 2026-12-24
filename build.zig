@@ -36,6 +36,7 @@ fn nativeLibStep(
 /// Installs md-layer-proxy. Returns the step that runs its tests.
 fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
     const recording = b.createModule(.{ .root_source_file = b.path("wlproxy/tools/recording.zig") });
+    const layer = b.createModule(.{ .root_source_file = b.path("src-zig/protocol/layer.zig") });
     const exe = b.addExecutable(.{
         .name = "md-layer-proxy",
         .root_module = b.createModule(.{
@@ -47,6 +48,7 @@ fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Ste
         }),
     });
     exe.root_module.addImport("recording", recording);
+    exe.root_module.addImport("layer", layer);
     b.installArtifact(exe);
 
     const test_mod = b.createModule(.{
@@ -56,6 +58,7 @@ fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Ste
         .link_libc = false,
     });
     test_mod.addImport("recording", recording);
+    test_mod.addImport("layer", layer);
     test_mod.addAnonymousImport("fixture_c2s", .{ .root_source_file = b.path("wlproxy/testdata/chromium-c2s.bin") });
     test_mod.addAnonymousImport("fixture_s2c", .{ .root_source_file = b.path("wlproxy/testdata/chromium-s2c.bin") });
     const run = b.addRunArtifact(b.addTest(.{ .name = "md-layer-proxy-tests", .root_module = test_mod }));

@@ -3,20 +3,23 @@ const std = @import("std");
 const platform = @import("platform/platform.zig");
 const client = @import("daemon/client.zig");
 const wrapper = @import("browser/wrapper.zig");
+const layer = @import("protocol/layer.zig");
+const message = layer.message;
 const log_mod = @import("util/log.zig");
 const Self = @This();
 const Allocator = std.mem.Allocator;
 
 pub const Size = struct { width: u31, height: u31 };
-pub const Edge = enum { top, bottom, left, right };
+pub const Edge = layer.Edge;
+pub const Surface = layer.Surface;
 pub const Widget = struct {
     width: u31,
     height: u31,
-    layer: enum { background, bottom, top, overlay } = .top,
+    layer: layer.Layer = .top,
     anchor: []const Edge = &.{},
-    margin: struct { top: i32 = 0, right: i32 = 0, bottom: i32 = 0, left: i32 = 0 } = .{},
+    margin: layer.Margin = .{},
     exclusive: i32 = 0,
-    keyboard: enum { none, on_demand, exclusive } = .none,
+    keyboard: layer.Keyboard = .none,
     output: ?[]const u8 = null,
     transparent: bool = false,
     popouts: bool = false,
@@ -41,29 +44,25 @@ pub const Rule = struct {
         } else return error.MissingRole;
     }
 
-    pub fn message(rule: Rule, arena: Allocator, id: []const u8) ![]const u8 {
+    /// The window's `chrome-...` app_id follows from its URL, which `id` is the path of.
+    pub fn register(rule: Rule, arena: Allocator, id: []const u8) !layer.Register {
         try rule.validate();
         try validateName(id, 100);
         const app_id = try std.fmt.allocPrint(arena, "chrome-localhost__{s}-Default", .{id});
-        if (rule.widget) |w| {
-            const Key = struct { from: []const u8, to: []const u8 };
-            const keys: []const Key = if (w.transparent) &.{.{ .from = "010302", .to = "00000000" }} else &.{};
-            const control: ?[]const u8 = if (w.popouts) "popout" else null;
-            return std.json.Stringify.valueAlloc(arena, .{ .op = "register", .id = id, .widget = .{
-                .app_id = app_id,
-                .layer = w.layer,
-                .anchor = w.anchor,
-                .size = Size{ .width = w.width, .height = w.height },
-                .margin = w.margin,
-                .exclusive = w.exclusive,
-                .keyboard = w.keyboard,
-                .output = w.output,
-                .control = control,
-                .keys = keys,
-            } }, .{ .emit_null_optional_fields = false });
-        }
+        if (rule.widget) |w| return .{ .window = id, .widget = .{
+            .app_id = app_id,
+            .layer = w.layer,
+            .anchor = w.anchor,
+            .size = .{ .width = w.width, .height = w.height },
+            .margin = w.margin,
+            .exclusive = w.exclusive,
+            .keyboard = w.keyboard,
+            .output = w.output,
+            .control = if (w.popouts) "popout" else null,
+            .keys = if (w.transparent) &.{.{ .from = "010302", .to = "00000000" }} else &.{},
+        } };
         const s = rule.fixed_size.?;
-        return std.json.Stringify.valueAlloc(arena, .{ .op = "register", .id = id, .dialog = .{ .app_id = app_id, .width = s.width, .height = s.height } }, .{});
+        return .{ .window = id, .dialog = .{ .app_id = app_id, .width = s.width, .height = s.height } };
     }
 };
 
@@ -128,23 +127,6 @@ pub fn options(self: Self, port: u16, token: ?[]const u8) !client.WindowOptions 
     };
 }
 
-pub const Surface = struct {
-    height: u31,
-    keyboard: u1,
-    x: ?u31 = null,
-    y: ?u31 = null,
-    w: ?u31 = null,
-    h: ?u31 = null,
-    pub fn formatUpdate(s: Surface, buf: []u8, id: []const u8) ![]const u8 {
-        try validateName(id, 100);
-        if (s.height == 0) return error.InvalidHeight;
-        if (s.x == null and s.y == null and s.w == null and s.h == null)
-            return std.fmt.bufPrint(buf, "@{s} {d} {d}", .{ id, s.height, s.keyboard });
-        if (s.x == null or s.y == null or s.w == null or s.h == null or s.w.? == 0 or s.h.? == 0) return error.InvalidRegion;
-        return std.fmt.bufPrint(buf, "@{s} {d} {d} {d} {d} {d} {d}", .{ id, s.height, s.keyboard, s.x.?, s.y.?, s.w.?, s.h.? });
-    }
-};
-
 pub fn popoutHeight(self: Self) ?u31 {
     const rule = self.rule orelse return null;
     const widget = rule.widget orelse return null;
@@ -154,8 +136,14 @@ pub fn popoutHeight(self: Self) ?u31 {
 pub fn setPopout(self: Self, surface: Surface) !void {
     const height = self.popoutHeight() orelse return error.PopoutsDisabled;
     if (surface.height < height) return error.InvalidHeight;
-    var buf: [256]u8 = undefined;
-    try platform.ipc.sendWindow(self.socket.?, try surface.formatUpdate(&buf, self.path[1..]));
+    _ = try surface.area();
+    try sendEvent(self.socket.?, "resize", layer.Resize{ .window = self.path[1..], .surface = surface });
+}
+
+fn sendEvent(socket: []const u8, method: []const u8, params: anytype) !void {
+    var buf: [512]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+    try platform.ipc.sendWindow(socket, try message.request(fixed.allocator(), null, method, params));
 }
 
 // The wrapper path lives until daemon shutdown. The request URL expires after launch.
@@ -166,9 +154,7 @@ pub const Registration = struct {
     len: usize,
 
     pub fn release(reg: *const Registration) void {
-        var buf: [160]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "{{\"op\":\"unregister\",\"id\":\"{s}\"}}", .{reg.id[0..reg.len]}) catch unreachable;
-        platform.ipc.sendWindow(reg.socket, msg) catch {};
+        sendEvent(reg.socket, "unregister", layer.Unregister{ .window = reg.id[0..reg.len] }) catch {};
     }
 };
 
@@ -180,9 +166,16 @@ pub fn register(allocator: Allocator, io: std.Io, argv: ?[]const []const u8, url
     const id = uri.path.percent_encoded[1..];
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const msg = try rule.message(arena.allocator(), id);
+    const a = arena.allocator();
+    const msg = try message.request(a, 1, "register", try rule.register(a, id));
     var reg: Registration = .{ .socket = args[2], .len = id.len };
     @memcpy(reg.id[0..id.len], id);
-    try platform.ipc.registerWindow(allocator, io, reg.socket, msg);
+    const reply = try platform.ipc.registerWindow(a, io, reg.socket, msg);
+    const parsed = std.json.parseFromSliceLeaky(message.Reply(message.Empty), a, reply, .{ .ignore_unknown_fields = true }) catch
+        return error.WindowProxyVersionMismatch;
+    if (parsed.@"error") |e| {
+        log_mod.logger.err("md-layer-proxy refused window {s}: {s}", .{ id, e.code });
+        return error.WindowRegistrationRejected;
+    }
     return reg;
 }

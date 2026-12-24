@@ -71,6 +71,11 @@ pub fn expandHome(allocator: std.mem.Allocator, path: []const u8, home: ?[]const
     return std.fs.path.resolve(allocator, &.{ h, rest });
 }
 
+/// All but `fs_save_as`, which takes the file's contents.
+pub fn takesJson(name: []const u8) bool {
+    return isBuiltinName(name) and !std.mem.eql(u8, name, "fs_save_as");
+}
+
 pub fn isBuiltinName(name: []const u8) bool {
     for (function_names) |n| {
         if (std.mem.eql(u8, n, name)) return true;

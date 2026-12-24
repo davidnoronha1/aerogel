@@ -2,6 +2,7 @@
 //! `fs_*` permission rules.
 
 const std = @import("std");
+const message = @import("../../src-zig/protocol/message.zig");
 const builtin_fs_mod = @import("../../src-zig/files/builtin_fs.zig");
 const host_api = @import("../../src-zig/bridge/host_api.zig");
 const manifest_mod = @import("../../src-zig/bridge/manifest.zig");
@@ -24,29 +25,29 @@ test "bridge: manifest filtering based on permissions" {
     try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));
     try std.testing.expect(!bridge.permissions.isFunctionAllowed("blocked_fn"));
 
-    const manifest_json = try manifest_mod.build(bridge);
+    const manifest_json = try manifest_mod.build(bridge, 1);
     defer alloc.free(manifest_json);
     try std.testing.expect(manifest_json.len > 0);
 }
 
-test "bridge: the manifest says whether page messages have a listener" {
+test "bridge: the manifest says whether the library listens, and install requests reach the app" {
     const alloc = std.testing.allocator;
     const br = try BridgeServer.init(alloc, std.testing.io, null, null);
     defer br.deinit();
 
-    const silent = try manifest_mod.build(br);
+    const silent = try manifest_mod.build(br, 1);
     defer alloc.free(silent);
-    try std.testing.expect(std.mem.indexOf(u8, silent, "\"listens\":{\"native\":false,\"installer\":false}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, silent, "\"listens\":false") != null);
 
-    const Hook = struct {
+    var installs: usize = 0;
+    br.setInstallHandler(&installs, struct {
         fn run(ctx: *anyopaque) void {
-            _ = ctx;
+            @as(*usize, @ptrCast(@alignCast(ctx))).* += 1;
         }
-    };
-    br.setInstallHandler(br, Hook.run);
-    const hooked = try manifest_mod.build(br);
-    defer alloc.free(hooked);
-    try std.testing.expect(std.mem.indexOf(u8, hooked, "\"native\":false,\"installer\":true") != null);
+    }.run);
+    br.handleJson(1, "{\"id\":2,\"method\":\"aerogel.install\",\"params\":{}}");
+    try std.testing.expectEqual(1, installs);
+    try std.testing.expectEqualStrings("{\"id\":2,\"result\":null}", br.outbox.frames.items[0].data);
 }
 
 test "bridge: host_api ctx isolates messages across multiple bridges" {
@@ -61,20 +62,12 @@ test "bridge: host_api ctx isolates messages across multiple bridges" {
     host_api.sendMessageCb(br_a, "topic_a", "hello_a", 7);
     host_api.sendMessageCb(br_b, "topic_b", "hello_b", 7);
 
-    br_a.outbox.messages_lock.lockUncancelable(br_a.io);
-    const a_len = br_a.outbox.messages.items.len;
-    const a_topic = if (a_len > 0) br_a.outbox.messages.items[0].topic else "";
-    br_a.outbox.messages_lock.unlock(br_a.io);
-
-    br_b.outbox.messages_lock.lockUncancelable(br_b.io);
-    const b_len = br_b.outbox.messages.items.len;
-    const b_topic = if (b_len > 0) br_b.outbox.messages.items[0].topic else "";
-    br_b.outbox.messages_lock.unlock(br_b.io);
-
-    try std.testing.expectEqual(@as(usize, 1), a_len);
-    try std.testing.expectEqualStrings("topic_a", a_topic);
-    try std.testing.expectEqual(@as(usize, 1), b_len);
-    try std.testing.expectEqualStrings("topic_b", b_topic);
+    for ([_]*BridgeServer{ br_a, br_b }, [_][]const u8{ "\x07\x00topic_ahello_a", "\x07\x00topic_bhello_b" }) |br, expected| {
+        const frames = br.outbox.frames.items;
+        try std.testing.expectEqual(1, frames.len);
+        try std.testing.expectEqual(.binary, frames[0].kind);
+        try std.testing.expectEqualStrings(expected, frames[0].data[8..]);
+    }
 }
 
 test "bridge: built-in fs functions need an attached capability and an explicit permission" {
@@ -113,7 +106,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
     defer alloc.free(list);
     try std.testing.expectEqual(@as(usize, builtin_fs_mod.function_names.len), list.len);
     try std.testing.expectEqualStrings("fs_roots", list[0].name);
-    const manifest = try manifest_mod.build(bridge);
+    const manifest = try manifest_mod.build(bridge, 1);
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_stat\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"name\":\"fs_open\"") == null);
@@ -121,36 +114,67 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
 
 test "popout messages are scoped to the opted-in host and cannot override its target" {
     const DesktopWindow = @import("../../src-zig/desktop.zig");
-    const wire = @import("../../src-zig/bridge/wire.zig");
     const alloc = std.testing.allocator;
     const br = try BridgeServer.init(alloc, std.testing.io, null, null);
     defer br.deinit();
-    const topic = "_aerogel/popout";
     const window: DesktopWindow = .{
         .arena = alloc,
         .path = "/bar",
         .rule = .{ .widget = .{ .width = 300, .height = 42, .popouts = true } },
     };
     for ([_][]const u8{
-        \\{"height":42,"keyboard":0}
+        \\{"id":10,"method":"aerogel.popout","params":{"height":42,"keyboard":0}}
         ,
-        \\{"height":200,"keyboard":1,"id":"another"}
+        \\{"id":10,"method":"aerogel.popout","params":{"height":200,"keyboard":1,"window":"another"}}
         ,
-        \\{"height":10,"keyboard":0}
-    }, [_][]const u8{ "PopoutsDisabled", "UnknownField", "InvalidHeight" }, 0..) |body, expected, i| {
+        \\{"id":10,"method":"aerogel.popout","params":{"height":10,"keyboard":0}}
+        ,
+        \\not json
+    }, [_][]const u8{ "PopoutsDisabled", "UnknownField", "InvalidHeight", "SyntaxError" }, 0..) |request, expected, i| {
         if (i == 1) br.popout_window = &window;
-        const frame = try alloc.alloc(u8, 10 + topic.len + body.len);
-        const header = wire.BridgeFrameHeader{ .token = 10, .status_or_id = 0, .flags = wire.FlagMessage };
-        @memcpy(frame[0..8], std.mem.asBytes(&header));
-        std.mem.writeInt(u16, frame[8..10], topic.len, .little);
-        @memcpy(frame[10..][0..topic.len], topic);
-        @memcpy(frame[10 + topic.len ..], body);
-        br.handleFrame(1, frame);
-        const reply = br.outbox.frames.items[i].data;
-        try std.testing.expectEqual(wire.StatusError, std.mem.readInt(u16, reply[4..6], .little));
-        try std.testing.expectEqualStrings(expected, reply[8..]);
+        br.handleJson(1, request);
+        const reply = try std.json.parseFromSlice(message.Reply(message.Empty), alloc, br.outbox.frames.items[i].data, .{});
+        defer reply.deinit();
+        try std.testing.expectEqual(if (i < 3) @as(?u32, 10) else null, reply.value.id);
+        try std.testing.expectEqualStrings(expected, reply.value.@"error".?.code);
     }
-    const manifest = try manifest_mod.build(br);
+    const manifest = try manifest_mod.build(br, 1);
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.find(u8, manifest, "\"popoutHeight\":42") != null);
+}
+
+test "bridge: only the right token gets the manifest, and JSON functions reply in order of their ids" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const files = try FileGrants.init(alloc, io);
+    defer files.deinit();
+    const fs = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &.{.{ .path = "." }} }, files, null)).?;
+    defer fs.deinit();
+    const br = try BridgeServer.init(alloc, io, null, .{ .functions = &.{"*"} });
+    defer br.deinit();
+    try br.attachBuiltinFs(fs);
+
+    for ([_][]const u8{ "", "short", "00000000000000000000000000000000" }) |token| {
+        const hello = try message.request(alloc, 1, "aerogel.hello", .{ .token = token });
+        defer alloc.free(hello);
+        try std.testing.expectError(error.InvalidToken, br.greet(hello));
+    }
+    try std.testing.expectError(error.InvalidToken, br.greet(&br.secret));
+    const hello = try message.request(alloc, 1, "aerogel.hello", .{ .token = @as([]const u8, &br.secret) });
+    defer alloc.free(hello);
+    const manifest = try br.greet(hello);
+    defer alloc.free(manifest);
+    try std.testing.expect(std.mem.startsWith(u8, manifest, "{\"id\":1,\"result\":{"));
+
+    br.handleJson(1, "{\"id\":5,\"method\":\"fs_list\",\"params\":{\"path\":\"/nowhere\"}}");
+    br.handleJson(1, "{\"id\":6,\"method\":\"fs_roots\",\"params\":{}}");
+    br.executeNativeCall(br.queue.wait().?);
+    br.executeNativeCall(br.queue.wait().?);
+    const frames = br.outbox.frames.items;
+    try std.testing.expect(std.mem.startsWith(u8, frames[0].data, "{\"id\":5,\"error\":{\"code\":"));
+    try std.testing.expect(std.mem.startsWith(u8, frames[1].data, "{\"id\":6,\"result\":{\"roots\":["));
 }

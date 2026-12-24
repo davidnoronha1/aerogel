@@ -1,33 +1,27 @@
 const subject = @import("../../src-zig/daemon/protocol.zig");
 const std = @import("std");
+const message = @import("../../src-zig/protocol/message.zig");
 const Command = subject.Command;
 const EnvEntry = subject.EnvEntry;
 const LaunchFile = subject.LaunchFile;
-const Request = subject.Request;
 const parseRequest = subject.parseRequest;
-const PingResponse = subject.PingResponse;
-const ListResponse = subject.ListResponse;
-const LaunchResponse = subject.LaunchResponse;
-const ErrorResponse = subject.ErrorResponse;
-const ClientResponse = subject.ClientResponse;
 const encodeLine = subject.encodeLine;
-const encodeLaunchRequest = subject.encodeLaunchRequest;
 const collectEnvSubset = subject.collectEnvSubset;
 
 test "protocol: parse ping/list/shutdown" {
     const alloc = std.testing.allocator;
     {
-        var r = try parseRequest(alloc, "{\"v\":1,\"cmd\":\"ping\"}\n");
+        var r = try parseRequest(alloc, "{\"id\":1,\"method\":\"ping\"}\n");
         defer r.deinit();
         try std.testing.expectEqual(Command.ping, r.command);
     }
     {
-        var r = try parseRequest(alloc, "  {\"v\":1,\"cmd\":\"list\"}  ");
+        var r = try parseRequest(alloc, "  {\"id\":1,\"method\":\"list\"}  ");
         defer r.deinit();
         try std.testing.expectEqual(Command.list, r.command);
     }
     {
-        var r = try parseRequest(alloc, "{\"v\":1,\"cmd\":\"shutdown\"}");
+        var r = try parseRequest(alloc, "{\"id\":1,\"method\":\"shutdown\"}");
         defer r.deinit();
         try std.testing.expectEqual(Command.shutdown, r.command);
     }
@@ -36,7 +30,7 @@ test "protocol: parse ping/list/shutdown" {
 test "protocol: parse launch request with args, env, and file grants" {
     const alloc = std.testing.allocator;
     const raw =
-        \\{"v":1,"cmd":"launch","configPath":"/apps/pdf/aerogel.cfg.json","argv":["/tmp/a.pdf"],"cwd":"/tmp","env":{"LANG":"en_US.UTF-8"},"instanceKey":"/tmp/a.pdf","files":[{"path":"/tmp/a.pdf","read":true,"write":true}]}
+        \\{"id":1,"method":"launch","params":{"configPath":"/apps/pdf/aerogel.cfg.json","argv":["/tmp/a.pdf"],"cwd":"/tmp","env":{"LANG":"en_US.UTF-8"},"instanceKey":"/tmp/a.pdf","files":[{"path":"/tmp/a.pdf","read":true,"write":true}]}}
     ;
     var r = try parseRequest(alloc, raw);
     defer r.deinit();
@@ -53,12 +47,20 @@ test "protocol: parse launch request with args, env, and file grants" {
     try std.testing.expect(files[0].write);
 }
 
-test "protocol: encodeLaunchRequest round-trips cleanly" {
+test "protocol: a launch request round-trips cleanly" {
     const alloc = std.testing.allocator;
     const argv = [_][]const u8{ "file1.pdf", "--page=2" };
     const env = [_]EnvEntry{.{ .key = "DISPLAY", .value = ":0" }};
     const files = [_]LaunchFile{.{ .path = "/home/u/file1.pdf", .read = true, .write = false }};
-    const line = try encodeLaunchRequest(alloc, "/x/aerogel.cfg.json", null, null, &argv, "/home/u", &env, null, &files);
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const line = try subject.encodeRequest(alloc, .launch, .{
+        .configPath = "/x/aerogel.cfg.json",
+        .argv = &argv,
+        .cwd = "/home/u",
+        .env = try subject.envMap(arena.allocator(), &env),
+        .files = &files,
+    });
     defer alloc.free(line);
 
     try std.testing.expect(line[line.len - 1] == '\n');
@@ -73,26 +75,25 @@ test "protocol: encodeLaunchRequest round-trips cleanly" {
     try std.testing.expect(!parsed.value().files.?[0].write);
 }
 
-test "protocol: rejects bad version, unknown command, missing launch target, empty, invalid json" {
+test "protocol: rejects unknown command, missing launch target, empty, invalid json" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(error.EmptyMessage, parseRequest(alloc, "   \n"));
     try std.testing.expectError(error.InvalidJson, parseRequest(alloc, "{not json"));
-    try std.testing.expectError(error.UnsupportedVersion, parseRequest(alloc, "{\"v\":2,\"cmd\":\"ping\"}"));
-    try std.testing.expectError(error.UnknownCommand, parseRequest(alloc, "{\"v\":1,\"cmd\":\"bogus\"}"));
-    try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"v\":1,\"cmd\":\"launch\"}"));
-    try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"v\":1,\"cmd\":\"launch\",\"configPath\":\"\"}"));
-    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\"}"));
-    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"\"}"));
-    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"v\":1,\"cmd\":\"window\"}"));
-    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"v\":1,\"cmd\":\"window\",\"url\":\"\"}"));
+    try std.testing.expectError(error.UnknownCommand, parseRequest(alloc, "{\"id\":1,\"method\":\"bogus\"}"));
+    try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"id\":1,\"method\":\"launch\"}"));
+    try std.testing.expectError(error.MissingLaunchTarget, parseRequest(alloc, "{\"id\":1,\"method\":\"launch\",\"params\":{\"configPath\":\"\"}}"));
+    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"id\":1,\"method\":\"close\"}"));
+    try std.testing.expectError(error.MissingTargetId, parseRequest(alloc, "{\"id\":1,\"method\":\"close\",\"params\":{\"targetId\":\"\"}}"));
+    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"id\":1,\"method\":\"window\"}"));
+    try std.testing.expectError(error.MissingUrl, parseRequest(alloc, "{\"id\":1,\"method\":\"window\",\"params\":{\"url\":\"\"}}"));
     {
-        var r = try parseRequest(alloc, "{\"v\":1,\"cmd\":\"close\",\"targetId\":\"PAGE-1\"}");
+        var r = try parseRequest(alloc, "{\"id\":1,\"method\":\"close\",\"params\":{\"targetId\":\"PAGE-1\"}}");
         defer r.deinit();
         try std.testing.expectEqual(Command.close, r.command);
         try std.testing.expectEqualStrings("PAGE-1", r.value().targetId.?);
     }
     {
-        const line = try encodeLine(alloc, Request{ .cmd = "window", .url = "http://localhost:12345/page.html" });
+        const line = try subject.encodeRequest(alloc, .window, .{ .url = "http://localhost:12345/page.html" });
         defer alloc.free(line);
         var r = try parseRequest(alloc, line);
         defer r.deinit();
@@ -101,15 +102,20 @@ test "protocol: rejects bad version, unknown command, missing launch target, emp
     }
 }
 
-test "protocol: encodeLine formats error and ping responses" {
+test "protocol: a reply with an error, and one that isn't of this protocol" {
     const alloc = std.testing.allocator;
-    const err_line = try encodeLine(alloc, ErrorResponse{ .code = "bad_request", .@"error" = "nope" });
-    defer alloc.free(err_line);
-    const parsed = try std.json.parseFromSlice(ClientResponse, alloc, err_line, .{ .ignore_unknown_fields = true });
+    const line = try message.failure(alloc, 1, "bad_request", "nope");
+    defer alloc.free(line);
+    const parsed = try std.json.parseFromSlice(subject.Reply, alloc, line, .{});
     defer parsed.deinit();
-    try std.testing.expectEqual(false, parsed.value.ok);
-    try std.testing.expectEqualStrings("bad_request", parsed.value.code.?);
-    try std.testing.expectEqualStrings("nope", parsed.value.@"error".?);
+    try std.testing.expectEqual(1, parsed.value.id);
+    try std.testing.expectEqual(null, parsed.value.result);
+    try std.testing.expectEqualStrings("bad_request", parsed.value.@"error".?.code);
+    try std.testing.expectEqualStrings("nope", parsed.value.@"error".?.message);
+    // From a daemon older than the message format, which the client reports as such.
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(subject.Reply, alloc,
+        \\{"v":1,"ok":false,"code":"bad_request","error":"InvalidJson"}
+    , .{ .ignore_unknown_fields = true }));
 }
 
 test "protocol: collectEnvSubset filters non-allowlisted vars" {
@@ -136,12 +142,12 @@ test "protocol: collectEnvSubset filters non-allowlisted vars" {
     try std.testing.expect(!saw_secret);
 }
 
-test "protocol: browserWrapper and windowIdentity are optional and backward compatible" {
+test "protocol: browserWrapper and windowIdentity are optional" {
     const alloc = std.testing.allocator;
 
     // Without optional fields -> omitted on wire
     {
-        const ping_line = try encodeLine(alloc, PingResponse{
+        const ping_line = try encodeLine(alloc, subject.PingResult{
             .pid = 42,
             .port = 21000,
             .browserAlive = false,
@@ -153,7 +159,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         defer alloc.free(ping_line);
         try std.testing.expect(std.mem.indexOf(u8, ping_line, "browserWrapper") == null);
 
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, ping_line, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(subject.Result, alloc, ping_line, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);
     }
@@ -161,7 +167,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
     // With browserWrapper -> round-trips cleanly
     {
         const wrap = [_][]const u8{ "/usr/bin/wrap", "--flag" };
-        const ping_line = try encodeLine(alloc, PingResponse{
+        const ping_line = try encodeLine(alloc, subject.PingResult{
             .pid = 42,
             .port = 21000,
             .browserAlive = true,
@@ -173,7 +179,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         });
         defer alloc.free(ping_line);
 
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, ping_line, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(subject.Result, alloc, ping_line, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const got = parsed.value.browserWrapper.?;
         try std.testing.expectEqual(@as(usize, 2), got.len);
@@ -181,24 +187,24 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         try std.testing.expectEqualStrings("--flag", got[1]);
     }
 
-    // ListResponse with browserWrapper
+    // subject.ListResult with browserWrapper
     {
         const wrap = [_][]const u8{"/bin/wrap"};
-        const list_line = try encodeLine(alloc, ListResponse{
+        const list_line = try encodeLine(alloc, subject.ListResult{
             .apps = &.{},
             .browserWrapper = &wrap,
         });
         defer alloc.free(list_line);
 
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, list_line, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(subject.Result, alloc, list_line, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expectEqual(@as(usize, 1), parsed.value.browserWrapper.?.len);
         try std.testing.expectEqualStrings("/bin/wrap", parsed.value.browserWrapper.?[0]);
     }
 
-    // LaunchResponse with and without windowIdentity
+    // subject.LaunchResult with and without windowIdentity
     {
-        const plain = try encodeLine(alloc, LaunchResponse{
+        const plain = try encodeLine(alloc, subject.LaunchResult{
             .appId = "demo",
             .origin = "http://demo.localhost:21000",
             .url = "http://demo.localhost:21000/",
@@ -208,7 +214,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         defer alloc.free(plain);
         try std.testing.expect(std.mem.indexOf(u8, plain, "windowIdentity") == null);
 
-        const pwa_line = try encodeLine(alloc, LaunchResponse{
+        const pwa_line = try encodeLine(alloc, subject.LaunchResult{
             .appId = "demo",
             .origin = "http://demo.localhost:21000",
             .url = "http://demo.localhost:21000/",
@@ -218,7 +224,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
         });
         defer alloc.free(pwa_line);
 
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, pwa_line, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(subject.Result, alloc, pwa_line, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expectEqualStrings("chrome-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default", parsed.value.windowIdentity.?);
     }
@@ -226,7 +232,7 @@ test "protocol: browserWrapper and windowIdentity are optional and backward comp
     // Older daemon reply without new fields parses cleanly
     {
         const old_reply = "{\"v\":1,\"ok\":true,\"appId\":\"old\",\"origin\":\"http://old.localhost:21000\",\"url\":\"http://old.localhost:21000/\",\"targetId\":\"T0\",\"reused\":false}\n";
-        const parsed = try std.json.parseFromSlice(ClientResponse, alloc, old_reply, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(subject.Result, alloc, old_reply, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expectEqual(@as(?[]const u8, null), parsed.value.windowIdentity);
         try std.testing.expectEqual(@as(?[]const []const u8, null), parsed.value.browserWrapper);

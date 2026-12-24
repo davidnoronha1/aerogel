@@ -22,6 +22,7 @@ const log_mod = @import("../util/log.zig");
 const socket_mod = @import("../net/socket.zig");
 const time_mod = @import("../util/time.zig");
 const protocol = @import("protocol.zig");
+const message = @import("../protocol/message.zig");
 const config_mod = @import("../config.zig");
 const origin_mod = @import("origin.zig");
 const idle_mod = @import("idle.zig");
@@ -303,7 +304,7 @@ pub const Daemon = struct {
             const pw_start = pollfds.items.len;
             const pw_count = self.pending_windows.items.len;
             for (self.pending_windows.items) |pw| {
-                const fd = if (!pw.client_disconnected and platform.handle.isValid(pw.client_fd)) pw.client_fd else platform.invalid_handle;
+                const fd = if (!pw.client_disconnected and pw.client.connected()) pw.client.fd else platform.invalid_handle;
                 try pollfds.append(self.allocator, pollFd(fd, if (platform.handle.isValid(fd)) POLL.IN else 0));
             }
 
@@ -368,12 +369,10 @@ pub const Daemon = struct {
     pub fn flushBridgeQueues(self: *Daemon) void {
         var frames: std.ArrayList(bridge_mod.OutboundFrame) = .empty;
         defer frames.deinit(self.allocator);
-        var msgs: std.ArrayList(bridge_mod.QueuedMessage) = .empty;
-        defer msgs.deinit(self.allocator);
 
         var it = self.apps_by_slug.valueIterator();
         while (it.next()) |app_ptr| {
-            self.loop.flushBridge(app_ptr.*.bridge, &frames, &msgs);
+            self.loop.flushBridge(app_ptr.*.bridge, &frames);
         }
     }
 
@@ -517,6 +516,7 @@ pub const Daemon = struct {
     }
 
     pub fn handleControlClient(self: *Daemon, fd: platform.Handle) void {
+        var client: protocol.Client = .{ .fd = fd };
         var owns_fd = true;
         defer if (owns_fd) {
             platform.handle.close(fd);
@@ -524,58 +524,60 @@ pub const Daemon = struct {
 
         if (!platform.ipc.peerIsSameUser(fd)) {
             log_mod.logger.warn("[daemon] Rejected control connection from unauthorized peer UID", .{});
-            self.writeError(fd, "unauthorized", "peer uid mismatch");
+            self.writeError(client, "unauthorized", "peer uid mismatch");
             return;
         }
 
         // Clients send their request at once. This is on the loop that serves every app, so
         // one that sends nothing must not hold it up for long.
         const line_opt = protocol.readLineFd(self.allocator, fd, protocol.MAX_MESSAGE_BYTES, .{ .timeout_ms = 500 }) catch |err| {
-            self.writeError(fd, "read_error", @errorName(err));
+            self.writeError(client, "read_error", @errorName(err));
             return;
         };
         const line = line_opt orelse return;
         defer self.allocator.free(line);
 
         var parsed = protocol.parseRequest(self.allocator, line) catch |err| {
-            self.writeError(fd, "bad_request", @errorName(err));
+            self.writeError(client, "bad_request", @errorName(err));
             return;
         };
         defer parsed.deinit();
+        client.id = parsed.id();
 
         switch (parsed.command) {
-            .ping => self.handlePing(fd),
-            .list => self.handleList(fd),
+            .ping => self.handlePing(client),
+            .list => self.handleList(client),
             .shutdown => {
-                self.writeJson(fd, protocol.OkResponse{});
+                self.writeResult(client, message.Empty{});
                 self.stop_requested = true;
             },
             .launch => {
-                owns_fd = !self.handleLaunch(fd, parsed.value());
+                owns_fd = !self.handleLaunch(client, parsed.value());
             },
             .window => {
-                owns_fd = !self.handleWindow(fd, parsed.value());
+                owns_fd = !self.handleWindow(client, parsed.value());
             },
-            .close => self.handleClose(fd, parsed.value()),
+            .close => self.handleClose(client, parsed.value()),
         }
     }
 
-    pub fn writeJson(self: *Daemon, fd: platform.Handle, payload: anytype) void {
-        const out = protocol.encodeLine(self.allocator, payload) catch return;
+    pub fn writeResult(self: *Daemon, client: protocol.Client, value: anytype) void {
+        self.writeLine(client.fd, .{ .id = client.id, .result = value });
+    }
+
+    pub fn writeError(self: *Daemon, client: protocol.Client, code: []const u8, msg: []const u8) void {
+        self.writeLine(client.fd, .{ .id = client.id, .@"error" = message.Error{ .code = code, .message = msg } });
+    }
+
+    fn writeLine(self: *Daemon, fd: platform.Handle, value: anytype) void {
+        const out = protocol.encodeLine(self.allocator, value) catch return;
         defer self.allocator.free(out);
         platform.handle.writeAll(fd, out) catch {};
     }
 
-    pub fn writeError(self: *Daemon, fd: platform.Handle, code: []const u8, msg: []const u8) void {
-        self.writeJson(fd, protocol.ErrorResponse{
-            .code = code,
-            .@"error" = msg,
-        });
-    }
-
-    pub fn handlePing(self: *Daemon, fd: platform.Handle) void {
+    pub fn handlePing(self: *Daemon, client: protocol.Client) void {
         const now = time_mod.milliTimestamp();
-        self.writeJson(fd, protocol.PingResponse{
+        self.writeResult(client, protocol.PingResult{
             .pid = @intCast(platform.process.currentPid()),
             .port = self.http_port,
             .browserAlive = self.cdp.isAlive(),
@@ -588,23 +590,23 @@ pub const Daemon = struct {
         });
     }
 
-    pub fn handleClose(self: *Daemon, fd: platform.Handle, req: *const protocol.Request) void {
+    pub fn handleClose(self: *Daemon, client: protocol.Client, req: *const protocol.Params) void {
         const tid = req.targetId orelse {
-            self.writeError(fd, "bad_request", "MissingTargetId");
+            self.writeError(client, "bad_request", "MissingTargetId");
             return;
         };
         if (!self.target_to_slug.contains(tid) and self.findExternalWindowIndex(tid) == null) {
-            self.writeError(fd, "not_found", "Unknown targetId");
+            self.writeError(client, "not_found", "Unknown targetId");
             return;
         }
         self.cdp.closeTarget(tid) catch |err| {
-            self.writeError(fd, "close_failed", @errorName(err));
+            self.writeError(client, "close_failed", @errorName(err));
             return;
         };
-        self.writeJson(fd, protocol.OkResponse{});
+        self.writeResult(client, message.Empty{});
     }
 
-    pub fn handleList(self: *Daemon, fd: platform.Handle) void {
+    pub fn handleList(self: *Daemon, client: protocol.Client) void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -627,7 +629,7 @@ pub const Daemon = struct {
                 .targets = tids,
             }) catch continue;
         }
-        self.writeJson(fd, protocol.ListResponse{
+        self.writeResult(client, protocol.ListResult{
             .apps = summaries.items,
             .browserWrapper = self.browser_wrapper_argv,
             .browserArgs = self.browser_args_argv,
@@ -646,7 +648,7 @@ pub const Daemon = struct {
         );
     }
 
-    pub fn resolveConfigPathFromRequest(self: *Daemon, req: *const protocol.Request, a: std.mem.Allocator) ![]const u8 {
+    pub fn resolveConfigPathFromRequest(self: *Daemon, req: *const protocol.Params, a: std.mem.Allocator) ![]const u8 {
         if (req.configPath) |cp| {
             if (cp.len > 0) return protocol.absolutePath(a, req.cwd, cp);
         }

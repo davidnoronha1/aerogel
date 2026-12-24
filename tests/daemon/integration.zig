@@ -495,7 +495,7 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
     const pw = try alloc.create(PendingWindow);
     pw.* = .{
         .allocator = alloc,
-        .client_fd = server_fd,
+        .client = .{ .fd = server_fd, .id = 3 },
         .url = try alloc.dupe(u8, "http://localhost:45678/page.html"),
         .existing_targets = std.StringHashMap(void).init(alloc),
         .stage = .waiting_target,
@@ -526,18 +526,18 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
 
     const open_line = (try protocol.readLineFd(alloc, client_fd, 4096, .{})).?;
     defer alloc.free(open_line);
-    const open_parsed = try std.json.parseFromSlice(protocol.ClientResponse, alloc, open_line, .{ .ignore_unknown_fields = true });
+    const open_parsed = try std.json.parseFromSlice(protocol.Reply, alloc, open_line, .{ .ignore_unknown_fields = true });
     defer open_parsed.deinit();
-    try std.testing.expect(open_parsed.value.ok);
-    try std.testing.expectEqualStrings("NEW-PAGE-1", open_parsed.value.targetId.?);
+    try std.testing.expectEqual(3, open_parsed.value.id);
+    try std.testing.expectEqualStrings("NEW-PAGE-1", open_parsed.value.result.?.targetId.?);
 
-    // Target destruction sends {"event":"closed"} and decrements idle count.
+    // Target destruction sends the `closed` event and decrements idle count.
     d.removeTarget("NEW-PAGE-1");
     try std.testing.expectEqual(@as(usize, 0), d.external_windows.items.len);
     try std.testing.expectEqual(@as(usize, 0), d.idle_timer.active_windows);
 
     const closed_line = (try protocol.readLineFd(alloc, client_fd, 4096, .{})).?;
     defer alloc.free(closed_line);
-    try std.testing.expectEqualStrings("{\"event\":\"closed\"}", closed_line);
+    try std.testing.expectEqualStrings("{\"method\":\"closed\",\"params\":{}}", closed_line);
     try std.testing.expectEqual(@as(?[]u8, null), try protocol.readLineFd(alloc, client_fd, 4096, .{}));
 }

@@ -1,24 +1,26 @@
-//! Versioned JSON-line control protocol for the Aerogel daemon Unix socket.
-//!
-//! Each request is a single UTF-8 JSON object terminated by `\n`.
-//! Each response is a single UTF-8 JSON object terminated by `\n`.
-//!
-//! Request format (`v = 1`):
-//!   `{"v":1,"cmd":"ping"}`
-//!   `{"v":1,"cmd":"list"}`
-//!   `{"v":1,"cmd":"shutdown"}`
-//!   `{"v":1,"cmd":"launch","configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{"K":"V"},"instanceKey":"..."}`
+//! What launchers and the daemon say to each other: `message.zig` messages, one per line, over
+//! the daemon's Unix socket. The methods are the fields of `Command`.
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
+const message = @import("../protocol/message.zig");
 const time_mod = @import("../util/time.zig");
 
-pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------
+
+/// A connection and the request on it, which the reply names.
+pub const Client = struct {
+    fd: platform.Handle = platform.invalid_handle,
+    id: ?u32 = null,
+
+    pub fn connected(self: Client) bool {
+        return platform.handle.isValid(self.fd);
+    }
+};
 
 pub const Command = enum {
     ping,
@@ -44,10 +46,8 @@ pub const LaunchFile = struct {
     write: bool = false,
 };
 
-/// Wire representation of a control request. Parsed via `std.json`.
-pub const Request = struct {
-    v: u32 = PROTOCOL_VERSION,
-    cmd: []const u8,
+/// The `params` of every method; each uses some of them.
+pub const Params = struct {
     configPath: ?[]const u8 = null,
     appDir: ?[]const u8 = null,
     variant: ?[]const u8 = null,
@@ -64,12 +64,18 @@ pub const Request = struct {
     files: ?[]const LaunchFile = null,
 };
 
+const Request = struct { id: ?u32 = null, method: []const u8, params: Params = .{} };
+
 pub const ParsedRequest = struct {
     parsed: std.json.Parsed(Request),
     command: Command,
 
-    pub fn value(self: *const ParsedRequest) *const Request {
-        return &self.parsed.value;
+    pub fn id(self: *const ParsedRequest) ?u32 {
+        return self.parsed.value.id;
+    }
+
+    pub fn value(self: *const ParsedRequest) *const Params {
+        return &self.parsed.value.params;
     }
 
     pub fn deinit(self: *ParsedRequest) void {
@@ -81,7 +87,6 @@ pub const ParseError = error{
     EmptyMessage,
     MessageTooLarge,
     InvalidJson,
-    UnsupportedVersion,
     UnknownCommand,
     MissingLaunchTarget,
     MissingTargetId,
@@ -101,27 +106,23 @@ pub fn parseRequest(allocator: std.mem.Allocator, raw_line: []const u8) ParseErr
     }) catch return error.InvalidJson;
     errdefer parsed.deinit();
 
-    if (parsed.value.v != PROTOCOL_VERSION) {
-        return error.UnsupportedVersion;
-    }
-
-    const cmd = std.meta.stringToEnum(Command, parsed.value.cmd) orelse {
+    const cmd = std.meta.stringToEnum(Command, parsed.value.method) orelse {
         return error.UnknownCommand;
     };
 
     if (cmd == .launch) {
-        const has_cfg = if (parsed.value.configPath) |p| p.len > 0 else false;
-        const has_dir = if (parsed.value.appDir) |d| d.len > 0 else false;
+        const has_cfg = if (parsed.value.params.configPath) |p| p.len > 0 else false;
+        const has_dir = if (parsed.value.params.appDir) |d| d.len > 0 else false;
         if (!has_cfg and !has_dir) {
             return error.MissingLaunchTarget;
         }
     } else if (cmd == .close) {
-        const has_tid = if (parsed.value.targetId) |t| t.len > 0 else false;
+        const has_tid = if (parsed.value.params.targetId) |t| t.len > 0 else false;
         if (!has_tid) {
             return error.MissingTargetId;
         }
     } else if (cmd == .window) {
-        const has_url = if (parsed.value.url) |u| u.len > 0 else false;
+        const has_url = if (parsed.value.params.url) |u| u.len > 0 else false;
         if (!has_url) {
             return error.MissingUrl;
         }
@@ -134,7 +135,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, raw_line: []const u8) ParseErr
 }
 
 // ---------------------------------------------------------------------------
-// Responses
+// Results
 // ---------------------------------------------------------------------------
 
 pub const AppSummary = struct {
@@ -147,9 +148,7 @@ pub const AppSummary = struct {
     targets: []const []const u8 = &.{},
 };
 
-pub const PingResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = true,
+pub const PingResult = struct {
     pid: i64,
     port: u16,
     browserAlive: bool,
@@ -161,17 +160,13 @@ pub const PingResponse = struct {
     browserArgs: ?[]const []const u8 = null,
 };
 
-pub const ListResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = true,
+pub const ListResult = struct {
     apps: []const AppSummary,
     browserWrapper: ?[]const []const u8 = null,
     browserArgs: ?[]const []const u8 = null,
 };
 
-pub const LaunchResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = true,
+pub const LaunchResult = struct {
     appId: []const u8,
     origin: []const u8,
     url: []const u8,
@@ -180,30 +175,12 @@ pub const LaunchResponse = struct {
     windowIdentity: ?[]const u8 = null,
 };
 
-pub const WindowResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = true,
+pub const WindowResult = struct {
     targetId: []const u8,
 };
 
-pub const OkResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = true,
-};
-
-pub const ErrorResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = false,
-    code: []const u8,
-    @"error": []const u8,
-};
-
-/// Generic response envelope for clients parsing any daemon reply.
-pub const ClientResponse = struct {
-    v: u32 = PROTOCOL_VERSION,
-    ok: bool = false,
-    code: ?[]const u8 = null,
-    @"error": ?[]const u8 = null,
+/// Any result, for clients; only the fields of the one asked for are set.
+pub const Result = struct {
     pid: ?i64 = null,
     port: ?u16 = null,
     browserAlive: ?bool = null,
@@ -219,51 +196,35 @@ pub const ClientResponse = struct {
     browserWrapper: ?[]const []const u8 = null,
     browserArgs: ?[]const []const u8 = null,
     windowIdentity: ?[]const u8 = null,
-    event: ?[]const u8 = null,
 };
+
+pub const Reply = message.Reply(Result);
+
+/// The event that ends a `window` connection.
+pub const closed_event = "closed";
 
 // ---------------------------------------------------------------------------
 // Encoding and socket I/O
 // ---------------------------------------------------------------------------
 
-/// Encode any response or request struct as a single newline-terminated JSON line.
-pub fn encodeLine(allocator: std.mem.Allocator, payload: anytype) ![]u8 {
+/// Any value as a line of JSON. Caller frees.
+pub fn encodeLine(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     return std.fmt.allocPrint(allocator, "{f}\n", .{
-        std.json.fmt(payload, .{ .emit_null_optional_fields = false }),
+        std.json.fmt(value, .{ .emit_null_optional_fields = false }),
     });
 }
 
-/// Encode a launch request line from typed arguments.
-pub fn encodeLaunchRequest(
-    allocator: std.mem.Allocator,
-    config_path: ?[]const u8,
-    app_dir: ?[]const u8,
-    variant: ?[]const u8,
-    argv: []const []const u8,
-    cwd: ?[]const u8,
-    env: []const EnvEntry,
-    instance_key: ?[]const u8,
-    files: []const LaunchFile,
-) ![]u8 {
-    var env_map: std.json.ArrayHashMap([]const u8) = .{};
-    defer env_map.deinit(allocator);
-    for (env) |entry| {
-        try env_map.map.put(allocator, entry.key, entry.value);
-    }
+/// A request, which is the only one on its connection. Caller frees.
+pub fn encodeRequest(allocator: std.mem.Allocator, method: Command, params: Params) ![]u8 {
+    return encodeLine(allocator, Request{ .id = 1, .method = @tagName(method), .params = params });
+}
 
-    const req = Request{
-        .v = PROTOCOL_VERSION,
-        .cmd = "launch",
-        .configPath = config_path,
-        .appDir = app_dir,
-        .variant = variant,
-        .argv = if (argv.len > 0) argv else null,
-        .cwd = cwd,
-        .env = if (env.len > 0) env_map else null,
-        .instanceKey = instance_key,
-        .files = if (files.len > 0) files else null,
-    };
-    return encodeLine(allocator, req);
+/// `env` as the JSON object of `Params.env`.
+pub fn envMap(arena: std.mem.Allocator, env: []const EnvEntry) !?std.json.ArrayHashMap([]const u8) {
+    if (env.len == 0) return null;
+    var map: std.json.ArrayHashMap([]const u8) = .{};
+    for (env) |entry| try map.map.put(arena, entry.key, entry.value);
+    return map;
 }
 
 /// Environment variable names forwarded by default from launchers to the daemon.

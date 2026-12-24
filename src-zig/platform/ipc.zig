@@ -38,14 +38,14 @@ pub fn connect(path: []const u8) !handle.Handle {
     return impl.connect(path);
 }
 
-/// Wait for the layer proxy to start and acknowledge one window registration.
+/// Wait for the layer proxy to start and return its reply to `message`. Caller frees.
 /// Only Linux implements this transport. Autobinding requires no client path.
-pub fn registerWindow(_: std.mem.Allocator, io: std.Io, path: []const u8, message: []const u8) !void {
+pub fn registerWindow(allocator: std.mem.Allocator, io: std.Io, path: []const u8, message: []const u8) ![]u8 {
     if (builtin.os.tag != .linux) return error.Unsupported;
-    return impl.registerWindow(io, path, message);
+    return impl.registerWindow(allocator, io, path, message);
 }
 
-/// Send an update or unregister a window without blocking the caller.
+/// Send the layer proxy an event, without blocking the caller.
 pub fn sendWindow(path: []const u8, message: []const u8) !void {
     if (builtin.os.tag != .linux) return error.Unsupported;
     return impl.sendWindow(path, message);

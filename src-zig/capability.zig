@@ -44,7 +44,7 @@ pub const Capability = struct {
         commands: []const []const u8,
         start: *const fn (ctx: *anyopaque, host: Host) anyerror!void,
         stop: *const fn (ctx: *anyopaque) void,
-        run: *const fn (ctx: *anyopaque, command: usize, arena: std.mem.Allocator, json: []const u8) anyerror!void,
+        run: *const fn (ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror!void,
     };
 
     /// `pointer` must outlive the app.
@@ -65,13 +65,13 @@ pub const Capability = struct {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 self.stop();
             }
-            fn run(ctx: *anyopaque, command: usize, arena: std.mem.Allocator, json: []const u8) anyerror!void {
+            fn run(ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror!void {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 inline for (commands, 0..) |field, i| {
                     if (i == command) {
                         const Input = @FieldType(T.Command, field);
-                        const input: Input = if (Input == void) {} else try std.json.parseFromSliceLeaky(Input, arena, json, .{});
-                        return self.run(@unionInit(T.Command, field, input));
+                        const value: Input = if (Input == void) {} else try std.json.parseFromValueLeaky(Input, arena, input, .{});
+                        return self.run(@unionInit(T.Command, field, value));
                     }
                 }
                 unreachable;
@@ -139,10 +139,21 @@ pub const Capabilities = struct {
             return std.mem.concat(arena, u8, &.{ self.capability.name, ".", self.capability.vtable.commands[self.command] });
         }
 
-        pub fn call(self: Function, arena: std.mem.Allocator, json: []const u8) !void {
-            return self.capability.vtable.run(self.capability.ctx, self.command, arena, json);
+        pub fn call(self: Function, arena: std.mem.Allocator, input: std.json.Value) !void {
+            return self.capability.vtable.run(self.capability.ctx, self.command, arena, input);
         }
     };
+
+    pub fn find(self: *const Capabilities, name: []const u8) ?Function {
+        const prefix, const command = std.mem.cutScalar(u8, name, '.') orelse return null;
+        for (self.running.items) |capability| {
+            if (!std.mem.eql(u8, capability.name, prefix)) continue;
+            for (capability.vtable.commands, 0..) |c, i| {
+                if (std.mem.eql(u8, c, command)) return .{ .capability = capability, .command = i };
+            }
+        }
+        return null;
+    }
 
     /// The function at `index`, counting through every capability's commands.
     pub fn function(self: *const Capabilities, index: usize) ?Function {

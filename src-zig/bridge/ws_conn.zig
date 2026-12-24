@@ -123,7 +123,8 @@ pub const WsConn = struct {
         switch (msg.opcode) {
             .ping => self.queueFrame(.pong, msg.data) catch {},
             .connection_close => self.reject(),
-            .text, .binary => if (!self.authenticated) self.authenticate(msg),
+            .text => if (self.authenticated) self.bridge.handleJson(self.id, msg.data) else self.authenticate(msg.data),
+            .binary => self.reject(),
             else => {},
         }
     }
@@ -133,10 +134,10 @@ pub const WsConn = struct {
         self.closed = true;
     }
 
-    fn authenticate(self: *WsConn, msg: frame.Message) void {
-        const manifest = self.bridge.greet(msg) catch return self.reject();
-        defer self.allocator.free(manifest);
-        self.queueFrame(.text, manifest) catch {
+    fn authenticate(self: *WsConn, json: []const u8) void {
+        const reply = self.bridge.greet(json) catch return self.reject();
+        defer self.allocator.free(reply);
+        self.queueFrame(.text, reply) catch {
             self.closed = true;
             return;
         };
@@ -210,41 +211,24 @@ pub fn processReady(
     }
 }
 
-const BroadcastCtx = struct {
-    conns: []*WsConn,
-    bridge: *BridgeServer,
-
-    fn deliver(ctx: @This(), encoded: []const u8) void {
-        for (ctx.conns) |conn| {
-            if (conn.closed or !conn.authenticated or conn.bridge != ctx.bridge) continue;
-            conn.queueFrame(.binary, encoded) catch {
-                conn.closed = true;
-            };
-        }
-    }
-};
-
-/// Drain one bridge's outbound reply frames and broadcast messages into `conns`.
+/// Drain one bridge's outbound frames into `conns`.
 pub fn flushOutbox(
     allocator: std.mem.Allocator,
     bridge: *BridgeServer,
     conns: []*WsConn,
     frames: *std.ArrayList(outbox_mod.OutboundFrame),
-    msgs: *std.ArrayList(outbox_mod.QueuedMessage),
 ) void {
     frames.clearRetainingCapacity();
-    bridge.outbox.drainFrames(frames);
+    bridge.outbox.drain(frames);
     for (frames.items) |f| {
         defer allocator.free(f.data);
         for (conns) |conn| {
             if (conn.closed or !conn.authenticated or conn.bridge != bridge) continue;
-            if (f.conn_id == 0 or conn.id == f.conn_id) {
-                conn.queueFrame(.binary, f.data) catch {
+            if (f.conn_id == outbox_mod.every_page or conn.id == f.conn_id) {
+                conn.queueFrame(if (f.kind == .json) .text else .binary, f.data) catch {
                     conn.closed = true;
                 };
             }
         }
     }
-
-    bridge.outbox.flushMessages(msgs, BroadcastCtx{ .conns = conns, .bridge = bridge }, BroadcastCtx.deliver);
 }

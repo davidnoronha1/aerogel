@@ -22,7 +22,7 @@ pub fn sendMessageCb(ctx: ?*anyopaque, topic_ptr: [*:0]const u8, data_ptr: ?*con
         @as([*]const u8, @ptrCast(data_ptr.?))[0..len]
     else
         &.{};
-    br.enqueueMessage(std.mem.span(topic_ptr), data_slice);
+    br.outbox.sendBytes(std.mem.span(topic_ptr), data_slice);
 }
 
 fn asyncResultCb(ctx: ?*anyopaque, token: u32, data_ptr: ?*const anyopaque, len: u32) callconv(.c) void {

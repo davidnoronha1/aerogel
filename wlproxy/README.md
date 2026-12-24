@@ -48,23 +48,29 @@ default dialog prefixes. It tracks shared memory from the first connection
 so even a later launch can request transparency.
 
 1. Bind a datagram client socket, for example with Linux abstract autobind.
-   Send one JSON object per launch. Wait for `ok` before opening the window.
-   An `error` reply means the proxy rejected the registration.
+   Send one `register` request per launch, in aerogel's message format
+   ([message.zig](../src-zig/protocol/message.zig)). Wait for the reply before
+   opening the window: `{"id":1,"result":{}}`, or
+   `{"id":1,"error":{"code":"...","message":"..."}}` if the proxy rejected it.
 
    ```json
-   {"op":"register","id":"bar1","widget":{"app_id":"chrome-bar-Default","size":{"height":34},"control":"popout"}}
+   {"id":1,"method":"register","params":{"window":"bar1","widget":{"app_id":"chrome-bar-Default","size":{"height":34},"control":"popout"}}}
    ```
 
    ```json
-   {"op":"register","id":"choice1","dialog":{"app_id":"chrome-choice-Default","width":400,"height":200}}
+   {"id":1,"method":"register","params":{"window":"choice1","dialog":{"app_id":"chrome-choice-Default","width":400,"height":200}}}
    ```
 
-2. Send `@bar1 400 1 20 34 300 366` to expand that widget and enable its
-   keyboard, then `@bar1 34 0` to collapse it. The format is
-   `@id HEIGHT KEYBOARD [X Y WIDTH HEIGHT]`. Set `control` to `"popout"`
+2. Send a `resize` event to expand that widget and enable its keyboard:
+
+   ```json
+   {"method":"resize","params":{"window":"bar1","surface":{"height":400,"keyboard":1,"x":20,"y":34,"w":300,"h":366}}}
+   ```
+
+   and one with `{"height":34,"keyboard":0}` to collapse it. Set `control` to `"popout"`
    to let clicks through outside the base strip and optional rectangle.
    Omit it to keep the whole widget interactive. All updates use the same socket.
-3. Send `{"op":"unregister","id":"bar1"}` on close or failed launch. Updates
+3. Send `{"method":"unregister","params":{"window":"bar1"}}` on close or failed launch. Updates
    and unregister need no return address and receive no reply. Unregister
    immediately stops matching new windows and applying updates. Existing
    surfaces retain their Wayland roles until destruction.
@@ -78,7 +84,7 @@ center the window. Dialogs require positive width and height.
 
 ## Static config format
 
-A JSON file, typed by [`src/schema.zig`](src/schema.zig). An unknown field or value is an error,
+A JSON file, typed by [layer.zig](../src-zig/protocol/layer.zig). An unknown field or value is an error,
 reported with its line and column; no comments or trailing commas.
 
 ```json
@@ -107,7 +113,7 @@ Fields of a widget (only `app_id` is required):
 - `exclusive`: exclusive zone in pixels (default `0`)
 - `keyboard`: `none` (default), `on_demand` or `exclusive`
 - `output`: `wl_output` name
-- `control`: path of a datagram socket the proxy creates. `HEIGHT KEYBOARD [X Y WIDTH HEIGHT]`
+- `control`: path of a datagram socket the proxy creates. A `resize` event (above, without `window`)
   sets the surface height (never below `size`), whether it takes the keyboard on demand, and a
   rectangle that takes input besides the top `size` rows. The rest lets clicks through.
 - `keys`: up to 4 `{ "from": "RRGGBB", "to": "RRGGBBAA" }`. Pixels of exactly `from` are rewritten

@@ -36,11 +36,12 @@ pub fn sendWindow(path: []const u8, message: []const u8) !void {
     try send(fd, message, &addr);
 }
 
-pub fn registerWindow(io: std.Io, path: []const u8, message: []const u8) !void {
-    try register(io, path, message, 3000);
+pub fn registerWindow(allocator: std.mem.Allocator, io: std.Io, path: []const u8, message: []const u8) ![]u8 {
+    var buf: [1024]u8 = undefined;
+    return allocator.dupe(u8, try request(io, path, message, 3000, &buf));
 }
 
-fn register(io: std.Io, path: []const u8, message: []const u8, timeout_ms: i32) !void {
+fn request(io: std.Io, path: []const u8, message: []const u8, timeout_ms: i32, reply: []u8) ![]const u8 {
     const addr = try address(path);
     const fd = try socket();
     defer _ = linux.close(fd);
@@ -74,26 +75,21 @@ fn register(io: std.Io, path: []const u8, message: []const u8, timeout_ms: i32) 
             .INTR => continue,
             else => return error.PollFailed,
         }
-        // Leave a byte for detecting longer messages beginning with "ok".
-        var reply: [3]u8 = undefined;
-        const n = linux.read(fd, &reply, reply.len);
+        const n = linux.read(fd, reply.ptr, reply.len);
         switch (linux.errno(n)) {
-            .SUCCESS => {
-                if (!std.mem.eql(u8, reply[0..n], "ok")) return error.WindowRegistrationRejected;
-                return;
-            },
+            .SUCCESS => return reply[0..n],
             .AGAIN, .INTR => continue,
             else => return error.ReceiveFailed,
         }
     }
 }
 
-test "layer proxy accepts only an exact acknowledgement and receives one-way updates" {
+test "layer proxy a request gets the reply, an event needs none" {
     const Proxy = struct {
         fn run(fd: linux.fd_t, addr: Address) void {
             std.Io.sleep(std.testing.io, .fromMilliseconds(40), .awake) catch return;
             if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(Address))) != .SUCCESS) return;
-            for ([_][]const u8{ "ok", "error", "okay" }) |response| {
+            for ([_][]const u8{ "first", "second" }) |response| {
                 var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
                 if (linux.poll(&fds, 1, 3000) != 1) return;
                 var from: Address = undefined;
@@ -112,17 +108,21 @@ test "layer proxy accepts only an exact acknowledgement and receives one-way upd
     const addr = try address(path);
     const fd = try socket();
     defer _ = linux.close(fd);
-    try std.testing.expectError(error.WindowProxyUnavailable, register(std.testing.io, path, "register", 20));
+    var reply: [16]u8 = undefined;
+    try std.testing.expectError(error.WindowProxyUnavailable, request(std.testing.io, path, "register", 20, &reply));
 
     const thread = try std.Thread.spawn(.{}, Proxy.run, .{ fd, addr });
     defer thread.join();
-    try registerWindow(std.testing.io, path, "register");
-    for (0..2) |_| try std.testing.expectError(error.WindowRegistrationRejected, registerWindow(std.testing.io, path, "register"));
+    for ([_][]const u8{ "first", "second" }) |expected| {
+        const got = try registerWindow(std.testing.allocator, std.testing.io, path, "register");
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(expected, got);
+    }
 
-    try sendWindow(path, "@id 34 0");
+    try sendWindow(path, "event");
     var data: [32]u8 = undefined;
     const n = linux.read(fd, &data, data.len);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(n));
-    try std.testing.expectEqualStrings("@id 34 0", data[0..n]);
-    try std.testing.expectError(error.WindowProxyTimeout, register(std.testing.io, path, "register", 20));
+    try std.testing.expectEqualStrings("event", data[0..n]);
+    try std.testing.expectError(error.WindowProxyTimeout, request(std.testing.io, path, "register", 20, &reply));
 }

@@ -95,7 +95,7 @@ sequenceDiagram
     Host->>UI: Serve installer/index.html
     User->>UI: Clicks "Install Application"
     UI->>Bridge: window["🦆"].installer.install()
-    Bridge->>Host: WebSocket message: _aerogel/installer/install
+    Bridge->>Host: WebSocket request: aerogel.install
     Host->>OS: platform.createShortcut(appId, name, exec_cmd, icon)
     OS-->>Host: Shortcut created (~/.local/share/applications/<appId>.desktop)
     Host-->>UI: ACK install completed

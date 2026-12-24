@@ -4,10 +4,11 @@
 const std = @import("std");
 const Tasks = @import("../server/tasks.zig").Tasks;
 const Outbox = @import("outbox.zig").Outbox;
+const message = @import("../protocol/message.zig");
 const log_mod = @import("../util/log.zig");
 
-/// The message that carries changes: a JSON object of the channels that changed.
-pub const message = "_aerogel/channels";
+/// The event whose params are the channels that changed, by name.
+pub const event = "aerogel.channels";
 
 /// Changes close together are sent as one (one frame).
 const send_delay_ms = 16;
@@ -65,7 +66,7 @@ pub const Channels = struct {
             return;
         }) orelse return;
         defer self.allocator.free(patch);
-        self.outbox.addMessage(message, patch);
+        self.outbox.sendEvent(event, message.Raw{ .text = patch });
     }
 
     /// The channels that changed since the last call. Caller frees.

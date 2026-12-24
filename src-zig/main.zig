@@ -222,9 +222,9 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
             try client_mod.shutdown(arena, init.environ_map, opts.socket_path);
         defer resp.deinit();
 
-        const out = try protocol.encodeLine(arena, resp.value);
+        const out = if (resp.value.@"error") |e| try protocol.encodeLine(arena, e) else try protocol.encodeLine(arena, resp.value.result);
         try std.Io.File.stdout().writeStreamingAll(init.io, out);
-        if (!resp.value.ok) return error.DaemonCommandFailed;
+        if (resp.value.@"error" != null) return error.DaemonCommandFailed;
         return;
     }
 

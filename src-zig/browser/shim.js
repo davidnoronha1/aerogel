@@ -80,6 +80,30 @@
     });
   }
 
+  // Text frames are JSON messages (src-zig/protocol/message.zig), binary ones carry bytes (bridge/wire.zig).
+  function _request(ws, method, params) {
+    const id = _nextToken();
+    return _await(id, ws, JSON.stringify({ id, method, params }));
+  }
+
+  function _emit(topic, data) {
+    for (const cb of _messageHandlers.get(topic) ?? []) { try { cb(data); } catch (e) { console.error(e); } }
+  }
+
+  function _onJson({ id, method, params, result, error }) {
+    if (method === "aerogel.channels") return _publish(params);
+    if (method === "launch") {
+      _launchArgs = params;
+      for (const cb of _launchHandlers) { try { cb(params); } catch (e) { console.error(e); } }
+    }
+    if (method) return _emit(method, params);
+    const p = _pending.get(id);
+    if (!p) return;
+    _pending.delete(id);
+    if (error) p.reject(new Error(error.message));
+    else p.resolve(result ?? undefined);
+  }
+
   async function _onFrame(frame) {
     if (frame.byteLength < 8) return;
     const v0 = new DataView(frame);
@@ -87,7 +111,7 @@
     const status = v0.getUint16(4, true);
     const flags = v0.getUint16(6, true);
 
-    if (flags & 0x1) {
+    if (flags & 0x2) {
       try {
         const inflated = await AEROGEL.gunzip(new Uint8Array(frame, 8));
         const rebuilt = new Uint8Array(8 + inflated.length);
@@ -106,23 +130,11 @@
 
     const v = new DataView(frame);
 
-    if (status === 5) {
+    if (flags & 0x1) {
       if (frame.byteLength < 10) return;
       const topicLen = v.getUint16(8, true);
       if (10 + topicLen > frame.byteLength) return;
-      const topic = new TextDecoder().decode(new Uint8Array(frame, 10, topicLen));
-      const data = new Uint8Array(frame, 10 + topicLen);
-      if (topic === "launch") {
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(data));
-          _launchArgs = parsed;
-          for (const cb of _launchHandlers) { try { cb(parsed); } catch(e){ console.error(e); } }
-        } catch (e) { console.error("[🦆] invalid launch payload", e); }
-      }
-      if (topic === "_aerogel/channels") return _publish(JSON.parse(new TextDecoder().decode(data)));
-      const handlers = _messageHandlers.get(topic);
-      if (handlers) for (const cb of handlers) { try { cb(data); } catch(e){ console.error(e); } }
-      return;
+      return _emit(new TextDecoder().decode(new Uint8Array(frame, 10, topicLen)), new Uint8Array(frame, 10 + topicLen));
     }
 
     const p = _pending.get(token);
@@ -147,36 +159,29 @@
       let settled = false;
       const fail = (m) => { if (!settled) { settled = true; reject(new Error(m)); } };
 
-      ws.onopen = () => ws.send(_token);
+      ws.onopen = () => _request(ws, "aerogel.hello", { token: _token }).then((manifest) => {
+        _manifest = manifest;
+        _fns = new Map(manifest.functions.map((f) => [f.name, f]));
+        _schema = AEROGEL.compileSchema(manifest.messages, _origin);
+        _ws = ws;
+        settled = true;
+        _publish(manifest.channels);
+        console.log(
+          `%c🦆 aerogel ready`,
+          "font-weight:bold;color:#FF7F50",
+          `${manifest.functions.length} fns, ${manifest.messages.length} messages`
+        );
+        resolve(bridgeApi);
+      }).catch((e) => fail("[🦆] bridge handshake failed: " + e.message));
 
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") {
-          try {
-            _manifest = JSON.parse(ev.data);
-            _fns = new Map(_manifest.functions.map((f) => [f.name, f]));
-            _schema = AEROGEL.compileSchema(_manifest.messages || [], _origin);
-            _ws = ws;
-            settled = true;
-            _publish(_manifest.channels);
-            console.log(
-              `%c🦆 aerogel ready`,
-              "font-weight:bold;color:#FF7F50",
-              `${_manifest.functions.length} fns, ${(_manifest.messages || []).length} messages`
-            );
-            return resolve(bridgeApi);
-          } catch(err) {
-            return fail("[🦆] failed to parse bridge manifest: " + err.message);
-          }
-        }
-        _onFrame(ev.data);
-      };
+      ws.onmessage = ({ data }) => typeof data === "string" ? _onJson(JSON.parse(data)) : _onFrame(data);
 
       ws.onerror = () => fail("[🦆] bridge socket error");
       ws.onclose = () => {
         _ws = null;
+        fail("[🦆] bridge rejected the connection (bad token or origin)");
         for (const p of _pending.values()) p.reject(new Error("[🦆] bridge closed"));
         _pending.clear();
-        fail("[🦆] bridge rejected the connection (bad token or origin)");
       };
     });
   }
@@ -186,11 +191,13 @@
 
   const installer = Object.freeze({
     async install() {
-      await bridgeApi.send("_aerogel/installer/install");
+      await readyPromise;
+      await _request(_ws, "aerogel.install", {});
       return { success: true };
     },
     async uninstall() {
-      await bridgeApi.send("_aerogel/installer/uninstall");
+      await readyPromise;
+      await _request(_ws, "aerogel.uninstall", {});
       return { success: true };
     }
   });
@@ -201,7 +208,7 @@
     async setPopout(surface) {
       await readyPromise;
       if (!_manifest.popoutHeight) throw new Error("Enable popouts on the desktop widget");
-      await bridgeApi.send("_aerogel/popout", new TextEncoder().encode(JSON.stringify(surface)));
+      await _request(_ws, "aerogel.popout", surface);
     },
     get launchArgs() { return _launchArgs; },
     onLaunch(cb) {
@@ -212,6 +219,7 @@
       await readyPromise;
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);
+      if (fn.inputType === "json") throw new Error(`[🦆] '${name}' takes JSON: use call()`);
       const body = toBytes(params);
       const frame = new Uint8Array(8 + body.length);
       const v = new DataView(frame.buffer);
@@ -227,10 +235,7 @@
       await readyPromise;
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);
-      if (fn.inputType === "json") {
-        const reply = await bridgeApi.callFn(name, new TextEncoder().encode(JSON.stringify(input ?? {})));
-        return reply.length ? JSON.parse(new TextDecoder().decode(reply)) : undefined;
-      }
+      if (fn.inputType === "json") return _request(_ws, name, input ?? {});
       if (!_schema) throw new Error(`[🦆] '${name}' needs a message schema; none was published`);
       const arena = isVoid(fn.inputType)
         ? _schema.empty()
@@ -241,9 +246,8 @@
     },
     async send(topic, data) {
       await readyPromise;
-      // Nothing is sent unless the host said something receives it.
-      const listens = _manifest.listens;
-      if (!(topic === "_aerogel/popout" && _manifest.popoutHeight) && !listens.native && !(listens.installer && topic.startsWith("_aerogel/installer/"))) return;
+      // Nothing is sent unless the library receives it.
+      if (!_manifest.listens) return;
       const body = toBytes(data);
       const topicBytes = new TextEncoder().encode(topic);
       const frame = new Uint8Array(8 + 2 + topicBytes.length + body.length);

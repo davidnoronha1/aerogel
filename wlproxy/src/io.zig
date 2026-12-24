@@ -5,6 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Recording = @import("recording").Recording;
 const config_mod = @import("config.zig");
+const message = @import("layer").message;
 const translator_mod = @import("translator.zig");
 
 const max_queue_bytes: usize = 1024 * 1024;
@@ -460,6 +461,37 @@ const Client = struct {
     }
 };
 
+/// Handle one control message. Returns the reply, if the message asks for one.
+fn control(arena: std.mem.Allocator, text: []const u8, truncated: bool, can_reply: bool, opts: ProxyOptions, clients: []const *Client) error{OutOfMemory}!?[]const u8 {
+    var id: ?u32 = null;
+    run(arena, text, truncated, can_reply, opts, clients, &id) catch |err| {
+        if (opts.log) logStderrFmt("control message refused: {t}", .{err});
+        // Without an id, only a message that couldn't be read gets an answer.
+        return try message.failure(arena, id, @errorName(err), "md-layer-proxy refused the message");
+    };
+    return if (id) |i| try message.result(arena, i, message.Empty{}) else null;
+}
+
+fn run(arena: std.mem.Allocator, text: []const u8, truncated: bool, can_reply: bool, opts: ProxyOptions, clients: []const *Client, id: *?u32) !void {
+    if (truncated) return error.MessageTooLarge;
+    const request = try std.json.parseFromSliceLeaky(config_mod.Request, arena, text, .{});
+    id.* = request.id;
+    switch (try config_mod.Command.parse(arena, request)) {
+        .register => |r| try opts.config.register(r, can_reply and request.id != null),
+        .unregister => |u| opts.config.unregister(u.window),
+        .resize => |r| {
+            _ = try r.surface.area();
+            // Flushed with the rest of each client's requests.
+            for (clients) |c| {
+                if (c.c2s_out.len() >= max_queue_bytes) continue;
+                c.translator.resize(r, &c.c2s_out.buf) catch {
+                    c.dead = true;
+                };
+            }
+        },
+    }
+}
+
 var stop_requested: bool = false;
 
 fn handleSigTerm(_: linux.SIG) callconv(.c) void {
@@ -626,25 +658,11 @@ pub fn runProxy(alloc: std.mem.Allocator, opts: ProxyOptions) void {
                     var len: linux.socklen_t = @sizeOf(linux.sockaddr.un);
                     const rc = linux.recvfrom(control_fd, &datagram, datagram.len, linux.MSG.TRUNC, @ptrCast(&addr), &len);
                     if (linux.errno(rc) != .SUCCESS) break;
-                    const text = datagram[0..@min(rc, datagram.len)];
-                    if (opts.config.control_path != null and !std.mem.startsWith(u8, text, "@")) {
-                        const can_reply = len > @offsetOf(linux.sockaddr.un, "path") and len <= @sizeOf(linux.sockaddr.un);
-                        const response: []const u8 = if (rc > datagram.len) "error" else blk: {
-                            const ack = opts.config.command(text, can_reply) catch break :blk "error";
-                            if (!ack) continue;
-                            break :blk "ok";
-                        };
-                        if (can_reply) _ = linux.sendto(control_fd, response.ptr, response.len, 0, @ptrCast(&addr), len);
-                        continue;
-                    }
-                    if (rc > datagram.len) continue;
-                    // Flushed with the rest of each client's requests below.
-                    for (clients.items) |c| {
-                        if (c.c2s_out.len() >= max_queue_bytes) continue;
-                        c.translator.control(text, &c.c2s_out.buf) catch {
-                            c.dead = true;
-                        };
-                    }
+                    const can_reply = len > @offsetOf(linux.sockaddr.un, "path") and len <= @sizeOf(linux.sockaddr.un);
+                    var arena = std.heap.ArenaAllocator.init(alloc);
+                    defer arena.deinit();
+                    const reply = control(arena.allocator(), datagram[0..@min(rc, datagram.len)], rc > datagram.len, can_reply, opts, clients.items) catch break orelse continue;
+                    if (can_reply) _ = linux.sendto(control_fd, reply.ptr, reply.len, 0, @ptrCast(&addr), len);
                 }
             }
         }

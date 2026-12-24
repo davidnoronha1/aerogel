@@ -50,9 +50,13 @@ pub fn checkBuiltinCollisions(native: ?*const NativeCapability) !void {
     }
 }
 
-/// How many ids `listFunctions` gives out. Those after them are capabilities'.
-pub fn functionCount(native: ?*const NativeCapability, builtin: ?*const BuiltinFs) usize {
-    return nativeFunctionCount(native) + if (builtin != null) builtin_fs_mod.function_names.len else 0;
+/// The id of the built-in function that takes and returns JSON under this name.
+pub fn findJson(native: ?*const NativeCapability, builtin: ?*const BuiltinFs, name: []const u8) ?u16 {
+    if (builtin == null or !builtin_fs_mod.takesJson(name)) return null;
+    for (builtin_fs_mod.function_names, nativeFunctionCount(native)..) |n, id| {
+        if (std.mem.eql(u8, n, name)) return @intCast(id);
+    }
+    return null;
 }
 
 pub fn nativeFunctionCount(native: ?*const NativeCapability) usize {
@@ -79,7 +83,7 @@ pub fn listFunctions(
             try list.append(.{
                 .id = @intCast(list.items.len),
                 .name = name,
-                .inputType = "json",
+                .inputType = if (builtin_fs_mod.takesJson(name)) "json" else "bytes",
                 .outputType = "json",
                 .is_async = false,
             });

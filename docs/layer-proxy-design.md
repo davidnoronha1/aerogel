@@ -213,8 +213,8 @@ Two optional widget fields let one widget show popouts without a second window (
 "keys": [{ "from": "010302", "to": "00000000" }]
 ```
 
-`control` is a datagram socket taking `HEIGHT KEYBOARD [X Y WIDTH HEIGHT]`. `keys` (up to 4) shows
-pixels of the colour `from` as `to`. The config file is JSON, typed by `wlproxy/src/schema.zig`.
+`control` is a datagram socket taking `resize` messages (`wlproxy/README.md`). `keys` (up to 4) shows
+pixels of the colour `from` as `to`. The config file is JSON, typed by `src-zig/protocol/layer.zig`.
 
 A datagram sends `set_size`, `set_keyboard_interactivity` and an input region (the rule's strip
 plus the rectangle) and commits, unless the client is between `attach` and `commit`. The

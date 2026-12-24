@@ -1,9 +1,9 @@
-//! Widget configuration: reads the JSON file described by schema.zig and turns it into the
+//! Widget configuration: reads the JSON file described by aerogel's layer.zig and turns it into the
 //! rules the translator applies.
 
 const std = @import("std");
 const wire = @import("wire.zig");
-const schema = @import("schema.zig");
+const schema = @import("layer");
 
 pub const Layer = schema.Layer;
 
@@ -72,12 +72,25 @@ pub const DialogSize = struct { width: u31, height: u31 };
 pub const max_datagram = 8192;
 const max_registrations = 256;
 
-const Command = struct {
-    op: enum { register, unregister },
-    id: []const u8,
-    widget: ?schema.Widget = null,
-    dialog: ?struct { app_id: []const u8, width: u31, height: u31 } = null,
+pub const Command = union(schema.Method) {
+    register: schema.Register,
+    unregister: schema.Unregister,
+    resize: schema.Resize,
+
+    /// Its strings live in `arena`.
+    pub fn parse(arena: std.mem.Allocator, request: Request) !Command {
+        const method = std.meta.stringToEnum(schema.Method, request.method) orelse return error.UnknownMethod;
+        switch (method) {
+            inline else => |m| return @unionInit(Command, @tagName(m), try std.json.parseFromValueLeaky(
+                @FieldType(Command, @tagName(m)),
+                arena,
+                request.params,
+                .{},
+            )),
+        }
+    }
 };
+pub const Request = schema.message.Request(std.json.Value);
 
 /// The registry owns one reference. Each converted widget holds another until
 /// Wayland releases its final object, even if its launch was unregistered.
@@ -103,7 +116,7 @@ pub const Config = struct {
     control_path: ?[]const u8 = null,
     registrations: std.ArrayList(*Registration) = .empty,
     rules: []Rule,
-    /// See schema.File.dialogs.
+    /// See layer.zig's File.dialogs.
     dialogs: []const []const u8 = (schema.File{}).dialogs,
     arena: std.heap.ArenaAllocator,
 
@@ -127,38 +140,28 @@ pub const Config = struct {
         return cfg;
     }
 
-    /// Returns true when the sender needs an acknowledgement. Anonymous
-    /// senders can only unregister, as a launch must wait for its reply.
-    pub fn command(self: *Config, text: []const u8, can_reply: bool) !bool {
-        if (self.control_path == null or text.len > max_datagram) return error.InvalidCommand;
+    /// `can_reply` says whether the sender has an address: a launch must wait for its reply.
+    pub fn register(self: *Config, wanted: schema.Register, can_reply: bool) !void {
+        if (self.control_path == null) return error.StaticConfig;
+        if (!can_reply) return error.NoReplyAddress;
+        if ((wanted.widget == null) == (wanted.dialog == null)) return error.InvalidRole;
+        if (wanted.window.len == 0 or wanted.window.len > 128) return error.InvalidId;
+        for (wanted.window) |c| if (c < 33 or c > 126) return error.InvalidId;
+        const wanted_app_id = if (wanted.widget) |w| w.app_id else wanted.dialog.?.app_id;
+        if (wanted_app_id.len == 0 or wanted_app_id.len > 255 or std.mem.findAny(u8, wanted_app_id, "*\x00") != null)
+            return error.InvalidAppId;
+
         var arena = std.heap.ArenaAllocator.init(self.arena.child_allocator);
         var transferred = false;
         defer if (!transferred) arena.deinit();
         const aa = arena.allocator();
-        const request = try aa.dupe(u8, text);
-        const cmd = try std.json.parseFromSliceLeaky(Command, aa, request, .{});
-        if (cmd.id.len == 0 or cmd.id.len > 128) return error.InvalidId;
-        for (cmd.id) |c| if (c < 33 or c > 126) return error.InvalidId;
-
-        if (cmd.op == .unregister) {
-            if (cmd.widget != null or cmd.dialog != null) return error.InvalidCommand;
-            for (self.registrations.items, 0..) |reg, i| {
-                if (!std.mem.eql(u8, reg.id, cmd.id)) continue;
-                _ = self.registrations.swapRemove(i);
-                reg.active = false;
-                reg.release();
-                break;
-            }
-            return false;
-        }
-
-        if (!can_reply or (cmd.widget == null) == (cmd.dialog == null)) return error.InvalidCommand;
+        // Kept as text, to compare with a repeated request and to own the strings.
+        const request = try std.json.Stringify.valueAlloc(aa, wanted, .{});
+        const cmd = try std.json.parseFromSliceLeaky(schema.Register, aa, request, .{});
         const app_id = if (cmd.widget) |w| w.app_id else cmd.dialog.?.app_id;
-        if (app_id.len == 0 or app_id.len > 255 or std.mem.findAny(u8, app_id, "*\x00") != null)
-            return error.InvalidAppId;
         for (self.registrations.items) |reg| {
-            if (std.mem.eql(u8, reg.request, request)) return true;
-            if (std.mem.eql(u8, reg.id, cmd.id) or std.mem.eql(u8, reg.app_id, app_id))
+            if (std.mem.eql(u8, reg.request, request)) return;
+            if (std.mem.eql(u8, reg.id, cmd.window) or std.mem.eql(u8, reg.app_id, app_id))
                 return error.ConflictingRegistration;
         }
         if (self.registrations.items.len >= max_registrations) return error.TooManyRegistrations;
@@ -174,10 +177,19 @@ pub const Config = struct {
             if (d.width == 0 or d.height == 0) return error.InvalidSize;
             break :blk @TypeOf(reg.role){ .dialog = .{ .width = d.width, .height = d.height } };
         };
-        reg.* = .{ .id = cmd.id, .app_id = app_id, .request = request, .role = role, .arena = arena };
+        reg.* = .{ .id = cmd.window, .app_id = app_id, .request = request, .role = role, .arena = arena };
         try self.registrations.append(self.arena.child_allocator, reg);
         transferred = true;
-        return true;
+    }
+
+    pub fn unregister(self: *Config, id: []const u8) void {
+        for (self.registrations.items, 0..) |reg, i| {
+            if (!std.mem.eql(u8, reg.id, id)) continue;
+            _ = self.registrations.swapRemove(i);
+            reg.active = false;
+            reg.release();
+            return;
+        }
     }
 
     pub fn hasKeys(self: *const Config) bool {

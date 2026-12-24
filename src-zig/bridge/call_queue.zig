@@ -9,6 +9,8 @@ pub const NativeCallRequest = struct {
     token: u32,
     fn_id: u16,
     is_async: bool,
+    /// The call came as JSON, and so does its reply.
+    json: bool = false,
     payload: []const u8,
     /// Owns `payload`.
     msg_data: []u8,
