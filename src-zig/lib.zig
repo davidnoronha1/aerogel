@@ -52,7 +52,8 @@ pub const Options = app_mod.Options;
 // Scheduling
 // ---------------------------------------------------------------------------
 
-/// Run native work on a poll loop: the app's (`App.tasks()`) or one of your own.
+/// Run native work on a poll loop: the app's (`App.tasks()`), its `worker()` for
+/// what takes a while, or one of your own.
 pub const Tasks = tasks_mod.Tasks;
 pub const Source = tasks_mod.Source;
 /// What a `Source` waits on.

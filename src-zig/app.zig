@@ -28,6 +28,7 @@ const FileGrants = files_mod.FileGrants;
 
 const Config = config_mod.Config;
 const Tasks = @import("server/tasks.zig").Tasks;
+const client = @import("daemon/client.zig");
 
 pub const Options = struct {
     /// In-code configuration. Ignored if an embedded package is present or
@@ -393,7 +394,8 @@ pub const App = struct {
     }
 
     /// The app's own loop, for native code to schedule work on. It runs inside
-    /// `run` or `wait`. Null without a server.
+    /// `run` or `wait`; its `worker()` is for work that takes a while. Null
+    /// without a server.
     pub fn tasks(self: *App) ?*Tasks {
         const daemon = self.daemon orelse return null;
         return &daemon.loop.tasks;
@@ -422,6 +424,32 @@ pub const App = struct {
         try self.start();
         const daemon = self.daemon orelse return error.NoServer;
         try daemon.run();
+    }
+
+    /// Show the app in a window of the shared daemon and serve it until the
+    /// window closes or stop is requested. `options.stop_flag` is replaced.
+    pub fn runInDaemonWindow(self: *App, process_init: std.process.Init, options: client.WindowOptions) !client.WindowExitReason {
+        try self.start();
+        var stop: std.atomic.Value(bool) = .init(false);
+        // `openWindow` waits for the window to close; the loop serves it meanwhile.
+        const Window = struct {
+            app: *App,
+            process_init: std.process.Init,
+            options: client.WindowOptions,
+            result: anyerror!client.WindowExitReason = .stopped,
+
+            fn open(window: *@This()) void {
+                window.result = client.openWindow(window.process_init, window.options);
+                window.app.requestStop();
+            }
+        };
+        var window: Window = .{ .app = self, .process_init = process_init, .options = options };
+        window.options.stop_flag = &stop;
+        const thread = try std.Thread.spawn(.{}, Window.open, .{&window});
+        self.wait();
+        stop.store(true, .release);
+        thread.join();
+        return window.result;
     }
 
     pub fn deinit(self: *App) void {

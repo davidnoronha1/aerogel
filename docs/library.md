@@ -212,7 +212,40 @@ _ = app.files.?.revoke(&info.token);
 
 ---
 
-## 4. Packaging & Installer Hooks
+## 4. Background Work
+
+Native code needs no threads, locks or queues of its own. `app.tasks()` is the app's own event loop,
+which runs inside `run` or `wait`; anything quick can run there. `worker()` is a second loop on a
+thread aerogel starts when it is first asked for, shared by everything that takes a while.
+
+```zig
+const loop = app.tasks().?;
+const worker = try loop.worker();
+
+// A source: runs `step` when a descriptor is ready or its deadline has come.
+try loop.add(.init(&watcher));
+
+try worker.post(&reader, Reader.read);              // soon
+try worker.postOnce(&reader, Reader.read, 200);     // in 200 ms, however often it is asked for
+try worker.postWith(&reader, Reader.open, .{ .path = path }); // with a copy of the argument
+```
+
+A source is any type with `deadline() ?i64` and `step(fds, now_ms)`, and `pollfds()` if it waits for
+descriptors:
+
+```zig
+pub fn pollfds(self: *const Watcher) [1]aerogel.PollFd { ... }
+pub fn deadline(self: *const Watcher) ?i64 { return self.at; }
+pub fn step(self: *Watcher, fds: []const aerogel.PollFd, now: i64) void { ... }
+```
+
+All of these can be called from any thread. Before freeing what was handed to a loop, call
+`remove(&it)`: it drops what is still waiting and returns once nothing of it is running.
+
+`app.runInDaemonWindow(init, options)` opens the app in a window of the shared daemon and serves it
+until that closes.
+
+## 5. Packaging & Installer Hooks
 
 `App` detects a self-extracting package appended to its own executable
 automatically. Package the consumer binary with `aerogel-tool` (built from the
