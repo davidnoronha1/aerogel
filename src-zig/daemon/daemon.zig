@@ -13,7 +13,6 @@
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const bridge_mod = @import("../bridge/bridge.zig");
-const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("../server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
 const EventLoop = @import("../server/event_loop.zig").EventLoop;
@@ -623,7 +622,7 @@ pub const Daemon = struct {
                 .appId = a.dupe(u8, app.app_id) catch "",
                 .origin = a.dupe(u8, app.origin) catch "",
                 .windows = app.targets.items.len,
-                .nativeLoaded = app.native_cap != null,
+                .nativeLoaded = app.native_caps.items.len > 0,
                 .singleInstance = app.config.singleInstance,
                 .unloadOnClose = app.config.unloadOnClose,
                 .targets = tids,
@@ -654,11 +653,8 @@ pub const Daemon = struct {
         }
         const dir = req.appDir orelse return error.MissingLaunchTarget;
         const abs_dir = try protocol.absolutePath(a, req.cwd, dir);
-        for (config_mod.default_names) |name| {
-            const p = try std.fs.path.join(a, &.{ abs_dir, name });
-            if (std.Io.Dir.cwd().access(self.io, p, .{})) |_| return p else |_| {}
-        }
-        return error.ConfigNotFound;
+        const name = config_mod.findDefaultName(self.io, abs_dir) orelse return error.ConfigNotFound;
+        return std.fs.path.join(a, &.{ abs_dir, name });
     }
 
     pub fn deinit(self: *Daemon) void {

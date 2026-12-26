@@ -91,6 +91,7 @@
   }
 
   function _onJson({ id, method, params, result, error }) {
+    if (method === "aerogel.reload") return location.reload();
     if (method === "aerogel.channels") return _publish(params);
     if (method === "launch") {
       _launchArgs = params;
@@ -215,7 +216,7 @@
       _launchHandlers.add(cb);
       return () => _launchHandlers.delete(cb);
     },
-    async callFn(name, params) {
+    async callRaw(name, params) {
       await readyPromise;
       const fn = _fns ? _fns.get(name) : null;
       if (!fn) throw new Error(`[🦆] unknown or unauthorized native function '${name}'`);

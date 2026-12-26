@@ -94,6 +94,7 @@ pub const Disk = struct {
     verifyShortcutsOnRun: ?bool = null,
     autoRun: ?[]const u8 = null,
     pwa: ?bool = null,
+    requirePwa: ?bool = null,
     daemon: ?bool = null,
     singleInstance: ?bool = null,
     unloadOnClose: ?bool = null,
@@ -125,6 +126,8 @@ pub const Config = struct {
     verifyShortcutsOnRun: bool = false,
     autoRun: ?[]const u8 = null,
     pwa: bool = false,
+    /// Daemon launches must open a standalone PWA or report an error.
+    requirePwa: bool = false,
     daemon: bool = true,
     singleInstance: bool = false,
     unloadOnClose: bool = false,

@@ -394,6 +394,23 @@ test "builtinFs: fs_mkdir creates once, only inside a writable root" {
     try std.testing.expectError(error.ReadOnlyRoot, ro.callRel("fs_mkdir", "inside/made"));
 }
 
+test "builtinFs: fs_search and fs_preview enforce configured roots" {
+    const roots = [_]Root{.{ .path = "inside", .access = .read }};
+    var env = try TestEnv.init(std.testing.allocator, &roots);
+    defer env.deinit();
+
+    const search_json = try env.fs.call("fs_search", "{\"query\":\"doc\"}", std.testing.allocator);
+    defer std.testing.allocator.free(search_json);
+    try std.testing.expect(std.mem.indexOf(u8, search_json, "doc.txt") != null);
+
+    const preview_json = try env.callRel("fs_preview", "inside/doc.txt");
+    defer std.testing.allocator.free(preview_json);
+    try std.testing.expect(std.mem.indexOf(u8, preview_json, "\"kind\":\"text\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview_json, "\"token\":\"") != null);
+
+    try std.testing.expectError(error.OutsideRoots, env.callRel("fs_preview", "outside/secret.txt"));
+}
+
 test "builtinFs: fs_roots reports HOME only when it is inside a root" {
     const alloc = std.testing.allocator;
     var env = try TestEnv.init(alloc, &rw_inside);

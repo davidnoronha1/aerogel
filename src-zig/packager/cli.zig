@@ -8,29 +8,16 @@ const pack = @import("pack.zig");
 const typegen = @import("typegen.zig");
 const banner = @import("../banner.zig");
 const cli_args = @import("../cli_args.zig");
+const path_util = @import("../util/path.zig");
 
 fn findDefaultAerogelBinary(allocator: std.mem.Allocator, io: std.Io, is_debug: bool) ?[]const u8 {
-    const debug_candidates = [_][]const u8{
-        "zig-out/bin/aerogel-debug",
-        "../zig-out/bin/aerogel-debug",
-        "aerogel-debug",
-        "zig-out/bin/aerogel",
-        "../zig-out/bin/aerogel",
-        "aerogel",
-    };
-    const prod_candidates = [_][]const u8{
-        "zig-out/bin/aerogel-prod",
-        "../zig-out/bin/aerogel-prod",
-        "aerogel-prod",
-        "zig-out/bin/aerogel",
-        "../zig-out/bin/aerogel",
-        "aerogel",
-    };
-    const candidates = if (is_debug) &debug_candidates else &prod_candidates;
-    for (candidates) |c| {
-        if (std.Io.Dir.cwd().access(io, c, .{})) |_| {
-            return allocator.dupe(u8, c) catch null;
-        } else |_| {}
+    const preferred = if (is_debug) "aerogel-debug" else "aerogel-prod";
+    for ([_][]const u8{ preferred, "aerogel" }) |name| {
+        for ([_][]const u8{ "zig-out/bin/", "../zig-out/bin/", "" }) |prefix| {
+            var buf: [64]u8 = undefined;
+            const c = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name }) catch continue;
+            if (std.Io.Dir.cwd().access(io, c, .{})) |_| return allocator.dupe(u8, c) catch null else |_| {}
+        }
     }
     return null;
 }
@@ -52,6 +39,8 @@ fn printUsage() void {
         \\  # Build a self-extracting package with solid gzip compression:
         \\  aerogel-tool package --config <path> --buildPackage <out> [--aerogelBinary <bin>] [--workingDir <dir>]
         \\
+        \\  aerogel-tool package --appDirectory <dir> --aerogelBinary <host> --buildPackage <out>
+        \\
         \\  # Inspect a package (solid tar archive tree, sizes, gzip ratio):
         \\  aerogel-tool inspect <package_path>
         \\
@@ -70,6 +59,7 @@ fn printUsage() void {
         \\  --no-upx, --skip-upx       Skip UPX compression of host binary
         \\  --workingDir, -w <dir>     Base working directory
         \\  --aerogelBinary, -b <path> Aerogel runtime executable to prepend
+        \\  --appDirectory <dir>       Attach assets to a configured host without JSON, gzip or UPX
         \\  --buildPackage, -o <out>   Output path for the self-extracting package
         \\
         \\Options (inspect/unpack):
@@ -130,6 +120,7 @@ pub fn main(init: std.process.Init) !void {
     var variant: ?[]const u8 = null;
     var working_dir: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
+    var frontend_dir: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
     var inspect_path: ?[]const u8 = null;
     var unpack_path: ?[]const u8 = null;
@@ -171,6 +162,8 @@ pub fn main(init: std.process.Init) !void {
             working_dir = v orelse working_dir;
         } else if (cli_args.value(&args_iter, a, &.{ "--buildPackage", "--build", "-o" })) |v| {
             build_package = v orelse build_package;
+        } else if (cli_args.value(&args_iter, a, &.{ "--appDirectory", "--app-directory" })) |v| {
+            frontend_dir = v orelse return error.MissingArg;
         } else if (cli_args.value(&args_iter, a, &.{ "--aerogelBinary", "--binary", "-b" })) |v| {
             aerogel_binary = v orelse aerogel_binary;
         } else if (cli_args.value(&args_iter, a, &.{ "--inspect", "-i", "inspect" })) |v| {
@@ -204,6 +197,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (frontend_dir) |dir| {
+        if (config_path != null or variant != null) return error.ConflictingPackageOptions;
+        return pack.attachFrontend(init, aerogel_binary, working_dir, dir, build_package orelse return error.MissingArg, ignore_files.items);
+    }
+
     if (build_package) |out| {
         if (config_path == null) config_path = config_mod.findDefaultName(init.io, working_dir);
 
@@ -226,16 +224,7 @@ pub fn main(init: std.process.Init) !void {
             return error.MissingArg;
         };
 
-        var resolved_config_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var resolved_config_path = config_path.?;
-        if (working_dir) |wd| {
-            if (!std.fs.path.isAbsolute(config_path.?)) {
-                const exists_direct = if (std.Io.Dir.cwd().access(init.io, config_path.?, .{})) |_| true else |_| false;
-                if (!exists_direct) {
-                    resolved_config_path = std.fmt.bufPrint(&resolved_config_path_buf, "{s}/{s}", .{ wd, config_path.? }) catch config_path.?;
-                }
-            }
-        }
+        const resolved_config_path = path_util.resolveConfigPath(allocator, init.io, working_dir, config_path.?) catch config_path.?;
 
         const var_name = variant orelse "package";
         var cfg = try config_mod.Config.fromFile(allocator, init.io, resolved_config_path, var_name);
@@ -248,18 +237,16 @@ pub fn main(init: std.process.Init) !void {
         const cfg_text = try cfg.toJson(allocator);
         defer allocator.free(cfg_text);
 
-        const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
-        if (lib == null) {
-            log_mod.logger.err("Config missing loadLibrary for packaging", .{});
-            return error.MissingConfig;
-        }
+        const libs = cfg.loadLibrary orelse &.{};
 
         var path_arena = std.heap.ArenaAllocator.init(allocator);
         defer path_arena.deinit();
-        const resolved_lib = try config_mod.pathIn(path_arena.allocator(), working_dir, lib.?);
-        const resolved_app_dir = try config_mod.pathIn(path_arena.allocator(), working_dir, app_dir);
+        const pa = path_arena.allocator();
+        const resolved_libs = try pa.alloc([]const u8, libs.len);
+        for (libs, 0..) |lib, i| resolved_libs[i] = try config_mod.pathIn(pa, working_dir, lib);
+        const resolved_app_dir = try config_mod.pathIn(pa, working_dir, app_dir);
 
-        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, skip_upx);
+        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_libs, resolved_app_dir, cfg_text, out, ignore_files.items, skip_upx);
         return;
     }
 

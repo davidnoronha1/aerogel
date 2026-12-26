@@ -260,26 +260,27 @@ pub const LaunchFileProbe = struct {
 /// regular file. The daemon re-resolves and re-opens the canonical path itself
 /// in `grantWithInfoScoped`, so this is a client-side pre-check, not a trust
 /// boundary.
-pub fn probeLaunchPath(allocator: std.mem.Allocator, path: []const u8) !LaunchFileProbe {
+fn openCanonicalRegular(path: []const u8, real_buf: *pfs.PathBuf) !struct { real: [:0]const u8, fd: pfs.Fd } {
     if (path.len == 0 or path.len >= PATH_MAX) return error.InvalidPath;
-
     var in_buf: [PATH_MAX]u8 = undefined;
     @memcpy(in_buf[0..path.len], path);
     in_buf[path.len] = 0;
-    const in_z: [*:0]const u8 = @ptrCast(&in_buf);
-
-    var real_buf: pfs.PathBuf = undefined;
-    const real_slice = pfs.canonicalize(in_z, &real_buf) catch return error.FileNotFound;
-
-    const fd = try openNoFollowRead(real_slice.ptr);
-    defer pfs.close(fd);
+    const real = pfs.canonicalize(@ptrCast(&in_buf), real_buf) catch return error.FileNotFound;
+    const fd = try openNoFollowRead(real.ptr);
+    errdefer pfs.close(fd);
     const st = try statFd(fd);
     if (!st.is_reg) return error.NotRegularFile;
+    return .{ .real = real, .fd = fd };
+}
 
-    const can_write = pfs.isWritable(real_slice.ptr);
+pub fn probeLaunchPath(allocator: std.mem.Allocator, path: []const u8) !LaunchFileProbe {
+    var real_buf: pfs.PathBuf = undefined;
+    const opened = try openCanonicalRegular(path, &real_buf);
+    pfs.close(opened.fd);
+
     return .{
-        .path = try allocator.dupe(u8, real_slice),
-        .can_write = can_write,
+        .path = try allocator.dupe(u8, opened.real),
+        .can_write = pfs.isWritable(opened.real.ptr),
     };
 }
 
@@ -412,21 +413,14 @@ pub const FileGrants = struct {
     /// Like `grantWithInfo`, but tags the grant with an owner scope. Revoke the
     /// whole scope with `revokeScope` (daemon mode uses one scope per window).
     pub fn grantWithInfoScoped(self: *FileGrants, path: []const u8, flags: GrantFlags, scope: u64) !GrantInfo {
-        if (path.len == 0 or path.len >= PATH_MAX) return error.InvalidPath;
         if (!flags.read and !flags.write) return error.InvalidFlags;
 
-        var in_buf: [PATH_MAX]u8 = undefined;
-        @memcpy(in_buf[0..path.len], path);
-        in_buf[path.len] = 0;
-        const in_z: [*:0]const u8 = @ptrCast(&in_buf);
-
         var real_buf: pfs.PathBuf = undefined;
-        const real_slice = pfs.canonicalize(in_z, &real_buf) catch return error.FileNotFound;
-
-        const fd = try openNoFollowRead(real_slice.ptr);
+        const opened = try openCanonicalRegular(path, &real_buf);
+        const real_slice = opened.real;
+        const fd = opened.fd;
         defer pfs.close(fd);
         const st = try statFd(fd);
-        if (!st.is_reg) return error.NotRegularFile;
 
         const dir_slice = std.fs.path.dirname(real_slice) orelse "/";
         const base_slice = std.fs.path.basename(real_slice);

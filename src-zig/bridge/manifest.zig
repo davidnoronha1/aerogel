@@ -30,7 +30,7 @@ pub const MessageManifest = struct {
 };
 
 pub const Manifest = struct {
-    /// The native library exports `__aerogel_on_message`.
+    /// A loaded library exports `__aerogel_on_message`.
     listens: bool,
     popoutHeight: ?u31 = null,
     functions: []const FunctionManifest,
@@ -49,7 +49,7 @@ pub fn build(self: *BridgeServer, id: ?u32) ![]u8 {
     var fn_manifests = std.array_list.Managed(FunctionManifest).init(arena_alloc);
     var msg_manifests = std.array_list.Managed(MessageManifest).init(arena_alloc);
 
-    const fns_list = try caller.listFunctions(arena_alloc, self.native, self.builtin);
+    const fns_list = try caller.listFunctions(arena_alloc, self.natives, self.builtin);
     for (fns_list) |f| {
         if (!self.functionAllowed(f.name)) continue;
         try fn_manifests.append(.{
@@ -75,8 +75,14 @@ pub fn build(self: *BridgeServer, id: ?u32) ![]u8 {
         }
     }
 
-    if (self.native) |nat| {
+    // The schema is one flat list of message structs, so two libraries that
+    // export the same struct name would silently collide in the page's
+    // `AEROGEL.compileSchema`.
+    var seen_messages = std.StringHashMap(void).init(arena_alloc);
+    for (self.natives) |nat| {
         for (nat.messages.items) |m| {
+            if (seen_messages.contains(m.name)) return error.DuplicateMessageType;
+            try seen_messages.put(m.name, {});
             var field_manifests = std.array_list.Managed(FieldManifest).init(arena_alloc);
             for (m.fields) |f| {
                 try field_manifests.append(.{

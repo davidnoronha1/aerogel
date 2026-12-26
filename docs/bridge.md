@@ -123,7 +123,7 @@ Only bytes use that frame. Everything that is JSON goes in WebSocket text frames
 {"method":"progress","params":{...}}                     event: no id, no reply
 ```
 
-`aerogel.call(name, params)` makes such a request and resolves with the parsed result. `aerogel.callFn(name, bytes)` uses the binary frame, for functions of native libraries and `fs_save_as`. The host's own methods are `aerogel.hello`, `aerogel.popout`, `aerogel.install` and `aerogel.uninstall`. `onMessage(name, cb)` receives a value from an event and a `Uint8Array` from a binary message.
+`aerogel.call(name, input)` makes a JSON request when the function's `inputType` is `"json"`, or a schema-encoded binary frame for native library functions. `aerogel.callRaw(name, bytes)` is the low-level escape hatch that always sends a raw binary frame (no schema), for `fs_save_as` or custom binary codecs. Multiple shared libraries may be loaded; function IDs span them in load order (`lib0 sync`, `lib0 async`, `lib1 sync`, ...), and each library receives its own `host_api` context so async replies and owned blobs are freed by the library that allocated them. The host's own methods are `aerogel.hello`, `aerogel.popout`, `aerogel.install` and `aerogel.uninstall`. `onMessage(name, cb)` receives a value from an event and a `Uint8Array` from a binary message.
 
 ---
 

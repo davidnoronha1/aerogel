@@ -51,12 +51,7 @@ pub const AerogelFnDef = extern struct {
     outputType: ?[*:0]const u8 = null,
 };
 
-pub const AerogelAsyncFnDef = extern struct {
-    funcPtr: ?*const anyopaque = null,
-    name: ?[*:0]const u8 = null,
-    inputType: ?[*:0]const u8 = null,
-    outputType: ?[*:0]const u8 = null,
-};
+pub const AerogelAsyncFnDef = AerogelFnDef;
 
 pub const AerogelHostApi = extern struct {
     ctx: ?*anyopaque = null,
@@ -74,6 +69,32 @@ var _host: ?*const AerogelHostApi = null;
 
 pub export fn __aerogel_set_host(api: ?*const AerogelHostApi) callconv(.c) void {
     _host = api;
+}
+
+/// Push a binary message to every page listening with `aerogel.onMessage(topic)`.
+pub fn sendMessage(topic: [*:0]const u8, data: []const u8) void {
+    const h = _host orelse return;
+    const f = h.send_message orelse return;
+    const ptr: ?*const anyopaque = if (data.len > 0) @ptrCast(data.ptr) else null;
+    f(h.ctx, topic, ptr, @intCast(data.len));
+}
+
+/// Ask the host to grant `/_aerogel/file/<token>` access to `path`.
+/// Returns the null-terminated token slice inside `out_token` on success.
+pub fn grantFile(path: [*:0]const u8, flags: c_int, out_token: []u8) ?[]const u8 {
+    const h = _host orelse return null;
+    const f = h.grant_file orelse return null;
+    if (out_token.len == 0) return null;
+    if (f(h.ctx, path, flags, out_token.ptr, @intCast(out_token.len)) != 0) return null;
+    const nul = std.mem.indexOfScalar(u8, out_token, 0) orelse out_token.len;
+    return out_token[0..nul];
+}
+
+/// Revoke a token previously returned by `grantFile`.
+pub fn revokeFile(token: [*:0]const u8) bool {
+    const h = _host orelse return false;
+    const f = h.revoke_file orelse return false;
+    return f(h.ctx, token) == 0;
 }
 
 // Buffers come from libc's allocator, as in aerogel.h: the native library
@@ -105,6 +126,7 @@ pub const String = extern struct {
     }
 };
 
+// Distinct from `String` so comptime reflection maps it to `AG_BYTES`.
 pub const Bytes = extern struct {
     off: u32 = 0,
     len: u32 = 0,

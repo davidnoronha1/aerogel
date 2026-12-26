@@ -1,7 +1,6 @@
 const subject = @import("../../src-zig/server/bridge_http_server.zig");
 const std = @import("std");
 const platform = @import("../../src-zig/platform/platform.zig");
-const arena_retain_limit = subject.arena_retain_limit;
 const decodeUrlPath = subject.decodeUrlPath;
 const splitForShim = subject.splitForShim;
 const BridgeHttpServer = subject.BridgeHttpServer;
@@ -92,35 +91,4 @@ test "bridge_http_server: default middleware is the file server only" {
     try fs.addDefaultMiddleware();
     try fs.addDefaultMiddleware(); // idempotent
     try std.testing.expectEqual(@as(usize, 1), fs.middlewares.items.len);
-}
-
-test "bridge_http_server: cached request arena reuses and caps retained memory" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fs = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = "." } });
-    defer fs.deinit();
-
-    // Unused arenas are not cached.
-    var empty = fs.acquireRequestArena();
-    fs.releaseRequestArena(&empty);
-    try std.testing.expect(fs.cached_arena == null);
-
-    // Oversized allocation is shrunk on release and the warm arena is reused.
-    var a1 = fs.acquireRequestArena();
-    _ = try a1.allocator().alloc(u8, arena_retain_limit * 2);
-    fs.releaseRequestArena(&a1);
-    try std.testing.expect(fs.cached_arena != null);
-
-    // Concurrent request gets its own temporary arena and frees it on release.
-    var a2 = fs.acquireRequestArena();
-    try std.testing.expect(fs.cached_arena == null);
-    try std.testing.expect(a2.queryCapacity() > 0);
-    try std.testing.expect(a2.queryCapacity() <= arena_retain_limit);
-
-    var a3 = fs.acquireRequestArena();
-    _ = try a3.allocator().alloc(u8, 128);
-    fs.releaseRequestArena(&a2);
-    fs.releaseRequestArena(&a3);
-    try std.testing.expect(fs.cached_arena != null);
 }

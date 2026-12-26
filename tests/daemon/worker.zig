@@ -85,5 +85,5 @@ test "worker: urgent jobs overtake queued long ones, keeping their own order" {
         try std.testing.expectEqual(want, at.?);
         at = want.next;
     }
-    try std.testing.expectEqual(&long_b.job, w.queue_tail.?);
+    try std.testing.expect(at == null);
 }

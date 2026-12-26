@@ -252,7 +252,11 @@ pub fn inspectPackage(allocator: std.mem.Allocator, io: std.Io, path: []const u8
 
     var buf_sav_extra: [64]u8 = undefined;
     const str_sav_extra = std.fmt.bufPrint(&buf_sav_extra, "(-{d:.1}% solid gzip compression)", .{total_savings}) catch "";
-    printSummaryRow("Payload (Compressed Size):", C_BOLD, str_tot_comp, C_WHITE, str_sav_extra, C_BRIGHT_GREEN);
+    if (std.mem.startsWith(u8, payload_slice, "\x1f\x8b")) {
+        printSummaryRow("Payload (Compressed Size):", C_BOLD, str_tot_comp, C_WHITE, str_sav_extra, C_BRIGHT_GREEN);
+    } else {
+        printSummaryRow("Payload (Plain Tar):", C_BOLD, str_tot_comp, C_WHITE, "", "");
+    }
 
     printSummaryRow("Total Package Size:", C_BOLD ++ C_BRIGHT_CYAN, str_file_sz, C_BOLD ++ C_BRIGHT_GREEN, "", "");
 
@@ -308,14 +312,32 @@ pub fn unpackPackage(allocator: std.mem.Allocator, io: std.Io, package_path: []c
     std.debug.print("\n" ++ C_BOLD ++ C_BRIGHT_GREEN ++ "✓ Successfully unpacked {d} file(s) into {s}" ++ C_RESET ++ "\n\n", .{ reader.entries.len, out_dir });
 }
 
+/// Package a custom executable that supplies its own App.init configuration.
+pub fn attachFrontend(
+    init: std.process.Init,
+    binary: ?[]const u8,
+    working_dir: ?[]const u8,
+    directory: []const u8,
+    output: []const u8,
+    ignores: []const []const u8,
+) !void {
+    const host = binary orelse {
+        log_mod.logger.err("--appDirectory requires --aerogelBinary with built-in app configuration", .{});
+        return error.MissingArg;
+    };
+    const arena = init.arena.allocator();
+    const dir = try @import("../config.zig").pathIn(arena, working_dir, directory);
+    try createPackage(init.gpa, init.io, init.environ_map, host, &.{}, dir, null, output, ignores, true);
+}
+
 pub fn createPackage(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: ?*const std.process.Environ.Map,
     aerogel_binary: []const u8,
-    native_lib: []const u8,
+    native_libs: []const []const u8,
     frontend_dir: []const u8,
-    config_json: []const u8,
+    config_json: ?[]const u8,
     output_path: []const u8,
     custom_ignore_files: []const []const u8,
     skip_upx: bool,
@@ -374,8 +396,8 @@ pub fn createPackage(
         owned_names.deinit();
     }
 
-    // 1. Native library
-    {
+    // 1. Native libraries (in load order; prefix index preserves order across extraction)
+    for (native_libs) |native_lib| {
         const native_data = try std.Io.Dir.cwd().readFileAlloc(io, native_lib, allocator, .limited(100 * 1024 * 1024));
         const name_raw = try std.fmt.allocPrint(allocator, "native/{s}", .{std.fs.path.basename(native_lib)});
         try owned_names.append(name_raw);
@@ -385,6 +407,7 @@ pub fn createPackage(
 
     // 2. Frontend assets
     {
+        var has_index = false;
         var dir = try std.Io.Dir.cwd().openDir(io, frontend_dir, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walk(allocator);
@@ -392,7 +415,12 @@ pub fn createPackage(
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file) continue;
             if (ignore_list.isIgnored(entry.path)) continue;
-            const data = dir.readFileAlloc(io, entry.path, allocator, .limited(100 * 1024 * 1024)) catch continue;
+            if (config_json == null and std.mem.eql(u8, entry.path, "config")) return error.ReservedPackageEntry;
+            if (std.mem.eql(u8, entry.path, "index.html")) has_index = true;
+            const data = dir.readFileAlloc(io, entry.path, allocator, .limited(100 * 1024 * 1024)) catch |err| {
+                if (config_json == null) return err;
+                continue;
+            };
             try owned_buffers.append(data);
             const name_dupe = try allocator.dupe(u8, entry.path);
             for (name_dupe) |*c| {
@@ -401,13 +429,14 @@ pub fn createPackage(
             try owned_names.append(name_dupe);
             try files.append(.{ .name = name_dupe, .content = data, .mode = 0o644 });
         }
+        if (config_json == null and !has_index) return error.MissingFrontendIndex;
     }
 
-    // 3. Embedded config
-    {
+    // Compiled hosts can supply the configuration directly in App.init.
+    if (config_json) |json| {
         const name = try allocator.dupe(u8, "config");
         try owned_names.append(name);
-        const data = try allocator.dupe(u8, config_json);
+        const data = try allocator.dupe(u8, json);
         try owned_buffers.append(data);
         try files.append(.{ .name = name, .content = data, .mode = 0o644 });
     }
@@ -424,9 +453,10 @@ pub fn createPackage(
     const tar_data = try tar_out.toOwnedSlice();
     defer allocator.free(tar_data);
 
-    // Compress solid tar stream with Gzip/Deflate
-    const compressed_payload = try compressPayload(allocator, tar_data);
-    defer allocator.free(compressed_payload);
+    // Hosts with their own configuration map a plain archive directly from the executable.
+    const compressed = if (config_json != null) try compressPayload(allocator, tar_data) else null;
+    defer if (compressed) |data| allocator.free(data);
+    const payload = compressed orelse tar_data;
 
     // Assembly & UPX Compression
     const raw_bin_data = try std.Io.Dir.cwd().readFileAlloc(io, aerogel_binary, allocator, .unlimited);
@@ -435,7 +465,7 @@ pub fn createPackage(
     var upx_compressed_bin: ?[]u8 = null;
     if (!skip_upx) {
         upx_compressed_bin = tryUpxCompress(allocator, io, environ_map, aerogel_binary, raw_bin_data) catch null;
-    } else {
+    } else if (config_json != null) {
         log_mod.logger.info("Skipping UPX compression (--debug or --no-upx enabled)", .{});
     }
     defer if (upx_compressed_bin) |ub| allocator.free(ub);
@@ -446,14 +476,19 @@ pub fn createPackage(
     var out = try std.Io.Dir.cwd().createFile(io, output_path, .{});
     defer out.close(io);
     try out.writeStreamingAll(io, bin_data);
-    try out.writeStreamingAll(io, compressed_payload);
+    try out.writeStreamingAll(io, payload);
 
     var len_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_buf, compressed_payload.len, .little);
+    std.mem.writeInt(u64, &len_buf, payload.len, .little);
     try out.writeStreamingAll(io, &len_buf);
     try out.writeStreamingAll(io, package_mod.MAGIC_TRAILER);
 
     platform.fs.setExecutable(io, out);
+
+    if (compressed == null) {
+        log_mod.logger.info("Attached {d} files to {s} (uncompressed tar)", .{ files.items.len, output_path });
+        return;
+    }
 
     // Detailed Report with Unicode Box Drawing & File Type Colors
     printTableHead("42", "AEROGEL PACKAGE REPORT", "43", "File");
@@ -465,12 +500,12 @@ pub fn createPackage(
     var buf_out: [32]u8 = undefined;
 
     const str_tot_u = formatBytes(&buf_total_u, total_uncompressed);
-    const str_tot_comp = formatBytes(&buf_total_comp, compressed_payload.len);
+    const str_tot_comp = formatBytes(&buf_total_comp, payload.len);
     const str_bin = formatBytes(&buf_bin, bin_data.len);
-    const total_pkg_len = bin_data.len + compressed_payload.len + 16;
+    const total_pkg_len = bin_data.len + payload.len + 16;
     const str_out = formatBytes(&buf_out, total_pkg_len);
 
-    const total_savings = savingsPercent(total_uncompressed, compressed_payload.len);
+    const total_savings = savingsPercent(total_uncompressed, payload.len);
 
     const total_orig_all = total_uncompressed + raw_bin_data.len;
     const overall_savings = savingsPercent(total_orig_all, total_pkg_len);

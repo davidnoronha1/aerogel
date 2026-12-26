@@ -80,7 +80,8 @@ pub const MessageDef = struct {
 };
 
 pub const NativeCapability = struct {
-    dll: platform.dynlib.Library,
+    /// Null for a capability that was built in memory instead of loaded from a file.
+    dll: ?platform.dynlib.Library = null,
     allocator: std.mem.Allocator,
     functions: std.array_list.Managed(SyncFn),
     async_functions: std.array_list.Managed(AsyncFn),
@@ -118,9 +119,15 @@ pub const NativeCapability = struct {
         return self;
     }
 
+    /// Look a symbol up in the loaded library; null without one.
+    fn lookup(self: *NativeCapability, comptime T: type, symbol: [:0]const u8) ?T {
+        const dll = if (self.dll) |*d| d else return null;
+        return dll.lookup(T, symbol);
+    }
+
     /// Append the functions listed by the export `symbol`. False if the library has no such export.
     fn loadTable(self: *NativeCapability, comptime Fn: type, list: *std.array_list.Managed(Fn), symbol: [:0]const u8) !bool {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const AerogelFnDef, symbol) orelse return false;
+        const sym = self.lookup(*const fn () callconv(.c) ?[*]const AerogelFnDef, symbol) orelse return false;
         const ptr = sym() orelse return true;
         var i: usize = 0;
         while (true) : (i += 1) {
@@ -138,7 +145,7 @@ pub const NativeCapability = struct {
     }
 
     fn loadMessages(self: *NativeCapability) !void {
-        const sym = self.dll.lookup(*const fn () callconv(.c) ?[*]const ?*const AgMsg, "__aerogel_export_messages") orelse return;
+        const sym = self.lookup(*const fn () callconv(.c) ?[*]const ?*const AgMsg, "__aerogel_export_messages") orelse return;
         const list = sym() orelse return;
         var count: usize = 0;
         while (list[count] != null) count += 1;
@@ -181,9 +188,9 @@ pub const NativeCapability = struct {
 
     pub fn installHostApi(self: *NativeCapability, api: AerogelHostApi) void {
         self.host_api = api;
-        if (self.dll.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_set_host")) |set_host| {
+        if (self.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_set_host")) |set_host| {
             set_host(&self.host_api);
-        } else if (self.dll.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_init")) |init_fn| {
+        } else if (self.lookup(*const fn (*const AerogelHostApi) callconv(.c) void, "__aerogel_init")) |init_fn| {
             init_fn(&self.host_api);
         }
     }
@@ -192,7 +199,7 @@ pub const NativeCapability = struct {
         if (ptr == null) return;
         if (!self._free_ptr_resolved) {
             self._free_ptr_resolved = true;
-            self._free_ptr = self.dll.lookup(*const fn (?*anyopaque) callconv(.c) void, "__aerogel_free_ptr");
+            self._free_ptr = self.lookup(*const fn (?*anyopaque) callconv(.c) void, "__aerogel_free_ptr");
         }
         if (self._free_ptr) |fp| fp(ptr);
     }
@@ -201,7 +208,7 @@ pub const NativeCapability = struct {
     pub fn listensForMessages(self: *NativeCapability) bool {
         if (!self._on_message_resolved) {
             self._on_message_resolved = true;
-            self._on_message = self.dll.lookup(*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void, "__aerogel_on_message");
+            self._on_message = self.lookup(*const fn ([*:0]const u8, ?*const anyopaque, u32) callconv(.c) void, "__aerogel_on_message");
         }
         return self._on_message != null;
     }
@@ -221,7 +228,7 @@ pub const NativeCapability = struct {
     }
 
     pub fn deinit(self: *NativeCapability) void {
-        self.dll.close();
+        if (self.dll) |*dll| dll.close();
         self.functions.deinit();
         self.async_functions.deinit();
         for (self.messages.items) |m| {
@@ -240,6 +247,17 @@ pub const NativeCapability = struct {
         return list.toOwnedSlice();
     }
 };
+
+/// The libraries an app loaded, in load order. Function ids span them in that
+/// order, so the slice must not be reordered or appended to once a bridge
+/// borrows it.
+pub const LibraryList = std.array_list.Managed(NativeCapability);
+
+/// Close and free every loaded library, then the list itself.
+pub fn deinitAll(list: *LibraryList) void {
+    for (list.items) |*cap| cap.deinit();
+    list.deinit();
+}
 
 pub const FunctionInfo = struct {
     id: u32,

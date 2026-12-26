@@ -4,7 +4,6 @@ const std = @import("std");
 const config_mod = @import("../config.zig");
 const Config = config_mod.Config;
 const native_mod = @import("../native.zig");
-const NativeCapability = native_mod.NativeCapability;
 const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const server_mod = @import("../server/bridge_http_server.zig");
@@ -48,7 +47,7 @@ pub const DaemonApp = struct {
     working_dir: []u8,
     config: Config,
 
-    native_cap: ?NativeCapability = null,
+    native_caps: native_mod.LibraryList,
     /// Built-in `fs_*` functions, if the config opts in. Runs on `worker_thread`,
     /// inside the worker's Landlock sandbox when that is enabled.
     builtin_fs: ?*BuiltinFs = null,
@@ -70,7 +69,7 @@ pub const DaemonApp = struct {
     }
 
     pub fn startWorker(self: *DaemonApp) !void {
-        if ((self.native_cap == null and self.builtin_fs == null) or self.worker_thread != null) return;
+        if ((self.native_caps.items.len == 0 and self.builtin_fs == null) or self.worker_thread != null) return;
         self.bridge.queue.stopping.store(false, .release);
         self.worker_thread = try std.Thread.spawn(.{ .stack_size = WORKER_STACK_SIZE }, workerMain, .{self});
     }
@@ -90,7 +89,7 @@ pub const DaemonApp = struct {
         self.bridge.deinit();
         if (self.builtin_fs) |b| b.deinit();
         self.files.deinit();
-        if (self.native_cap) |*nc| nc.deinit();
+        native_mod.deinitAll(&self.native_caps);
         self.config.deinit();
 
         self.allocator.free(self.slug);
@@ -116,12 +115,12 @@ pub const AttachAppParams = struct {
     ws_url: []const u8,
     working_dir: []const u8,
     config: Config,
-    native_cap: ?NativeCapability = null,
+    native_caps: native_mod.LibraryList,
     services: app_core.Services,
 };
 
 /// Register an already-constructed app (e.g. from `App` in single-app mode) on
-/// this daemon. The daemon takes ownership of `config`, `native_cap`, and `services`.
+/// this daemon. The daemon takes ownership of `config`, `native_caps`, and `services`.
 pub fn attachSingleApp(self: *Daemon, params: AttachAppParams) !*DaemonApp {
     const slug = try origin_mod.sanitizeAppSlug(self.allocator, params.app_id);
     errdefer self.allocator.free(slug);
@@ -148,7 +147,7 @@ pub fn attachSingleApp(self: *Daemon, params: AttachAppParams) !*DaemonApp {
         .ws_url = ws_url_owned,
         .working_dir = wd_owned,
         .config = params.config,
-        .native_cap = params.native_cap,
+        .native_caps = params.native_caps,
         .builtin_fs = params.services.builtin_fs,
         .files = params.services.files,
         .bridge = params.services.bridge,
@@ -212,13 +211,11 @@ pub fn getOrLoadApp(
     const ws_url = try std.fmt.allocPrint(self.allocator, "ws://{s}.localhost:{d}{s}", .{ slug, self.http_port, bridge_mod.WsPath });
     errdefer self.allocator.free(ws_url);
 
-    var native_cap: ?NativeCapability = null;
-    errdefer if (native_cap) |*nc| nc.deinit();
-    if (cfg.loadLibrary) |libs| {
-        if (libs.len > 0) {
-            native_cap = try app_core.loadNativeFrom(self.allocator, self.io, slug, abs_wd, libs[0]);
-        }
-    }
+    var native_caps = if (cfg.loadLibrary) |libs|
+        try app_core.loadAllNativesFrom(self.allocator, self.io, slug, abs_wd, libs)
+    else
+        native_mod.LibraryList.init(self.allocator);
+    errdefer native_mod.deinitAll(&native_caps);
 
     const cfg_app_dir = cfg.appDirectory orelse ".";
     const resolved_app_dir = if (std.fs.path.isAbsolute(cfg_app_dir))
@@ -240,20 +237,20 @@ pub fn getOrLoadApp(
         .ws_url = ws_url,
         .working_dir = abs_wd,
         .config = cfg,
-        .native_cap = native_cap,
+        .native_caps = native_caps,
         .files = undefined,
         .bridge = undefined,
         .sub_server = undefined,
     };
     cfg = .{};
-    native_cap = null;
+    native_caps = native_mod.LibraryList.init(self.allocator);
     // `app` owns these now; its struct is destroyed last on failure.
     errdefer app.config.deinit();
-    errdefer if (app.native_cap) |*nc| nc.deinit();
+    errdefer native_mod.deinitAll(&app.native_caps);
 
     const services = try app_core.createServices(self.allocator, self.io, .{
         .label = slug,
-        .native = if (app.native_cap) |*nc| nc else null,
+        .natives = app.native_caps.items,
         .origin = app.origin,
         .config = &app.config,
         .base_dir = abs_wd,
@@ -283,7 +280,7 @@ pub fn getOrLoadApp(
     self.apps_by_config.putAssumeCapacity(app.config_key, app);
 
     log_mod.logger.info("[daemon:{s}] App loaded (origin={s}, native={}, workerStack={d}KB)", .{
-        app.slug, app.origin, app.native_cap != null, WORKER_STACK_SIZE / 1024,
+        app.slug, app.origin, app.native_caps.items.len > 0, WORKER_STACK_SIZE / 1024,
     });
     return app;
 }

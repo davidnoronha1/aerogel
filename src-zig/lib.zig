@@ -68,6 +68,8 @@ pub const PollFd = @import("platform/platform.zig").event.PollFd;
 pub const Capability = @import("capability.zig").Capability;
 /// What a capability's `start` receives.
 pub const CapabilityHost = @import("capability.zig").Host;
+/// Pre-serialized JSON text returned directly from a capability's `run`.
+pub const JsonRaw = @import("protocol/message.zig").Raw;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -100,6 +102,12 @@ pub const MiddlewareHandlerFn = server_mod.MiddlewareHandlerFn;
 
 /// Built-in `fs_*` bridge functions; set `Config.builtinFs` to turn them on.
 pub const builtin_fs = @import("files/builtin_fs.zig");
+
+/// Dynamically loaded SQLite3 wrapper (`libsqlite3.so.0`, no headers required).
+pub const sqlite = @import("util/sqlite.zig");
+
+/// Generic two-tier (in-memory + optional SQLite) cache with TTL and background refresh.
+pub const cache = @import("util/cache.zig");
 
 /// Thin client of the shared daemon, for launchers.
 pub const client = client_mod;

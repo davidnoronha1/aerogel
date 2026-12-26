@@ -2,7 +2,6 @@ const std = @import("std");
 const cdp = @import("cdp.zig");
 const CdpSession = cdp.CdpSession;
 const time_mod = @import("../util/time.zig");
-const platform = @import("../platform/platform.zig");
 
 // ============================================================
 // PWA domain — Chrome DevTools Protocol (experimental)

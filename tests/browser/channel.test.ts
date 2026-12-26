@@ -65,7 +65,7 @@ test("a call is answered by id, and an event reaches onMessage", async () => {
   receive({ id: a.id, result: { level: 3 } });
   expect(await good).toEqual({ level: 3 });
   await refused;
-  await expect(page.aerogel.callFn("lamp.set")).rejects.toThrow("use call()");
+  await expect(page.aerogel.callRaw("lamp.set")).rejects.toThrow("use call()");
 
   const seen: any[] = [];
   page.aerogel.onMessage("launch", (args: any) => seen.push(args));

@@ -19,7 +19,7 @@ const usage =
     \\
     \\Options:
     \\  --config FILE   Widget rules (JSON, see README.md)
-    \\  --control PATH  Register widgets and dialogs at runtime via a datagram socket
+    \\  --control PATH  Register widgets and dialogs at runtime via a stream socket
     \\  --log           Log proxy activity and translations to stderr
     \\  -h, --help      Show this help
     \\
@@ -120,6 +120,15 @@ fn closeUnownedFds(keep: []linux.fd_t) void {
     }
 }
 
+fn nextArg(i: *usize, argv: []const [*:0]const u8, msg: []const u8) []const u8 {
+    i.* += 1;
+    if (i.* >= argv.len) {
+        io.logStderr(msg);
+        linux.exit(2);
+    }
+    return std.mem.span(argv[i.*]);
+}
+
 pub fn main(init: std.process.Init.Minimal) void {
     const alloc = std.heap.page_allocator;
 
@@ -143,27 +152,16 @@ pub fn main(init: std.process.Init.Minimal) void {
         } else if (std.mem.eql(u8, arg, "--log")) {
             log_enabled = true;
         } else if (std.mem.eql(u8, arg, "--control")) {
-            i += 1;
-            if (i >= argv_vec.len or control_path != null) {
+            if (control_path != null) {
                 io.logStderr("--control requires one path");
                 linux.exit(2);
             }
-            control_path = std.mem.span(argv_vec[i]);
+            control_path = nextArg(&i, argv_vec, "--control requires one path");
         } else if (std.mem.eql(u8, arg, "--config")) {
-            i += 1;
-            if (i >= argv_vec.len) {
-                io.logStderr("--config requires a path");
-                linux.exit(2);
-            }
-            config_path = std.mem.span(argv_vec[i]);
+            config_path = nextArg(&i, argv_vec, "--config requires a path");
         } else if (std.mem.eql(u8, arg, "--record")) {
             // Hidden option for capturing raw Wayland binary test fixtures.
-            i += 1;
-            if (i >= argv_vec.len) {
-                io.logStderr("--record requires a directory");
-                linux.exit(2);
-            }
-            record_dir = std.mem.span(argv_vec[i]);
+            record_dir = nextArg(&i, argv_vec, "--record requires a directory");
         } else {
             io.logStderrFmt("unknown option: {s}", .{arg});
             io.writeAllFd(2, usage);

@@ -7,7 +7,7 @@ const call = subject.call;
 const freeOutput = subject.freeOutput;
 
 test "caller: resolve distinguishes missing capabilities and unknown ids" {
-    try std.testing.expectError(error.NoCapabilities, resolve(null, null, 0));
+    try std.testing.expectError(error.NoCapabilities, resolve(&.{}, null, 0));
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -21,23 +21,23 @@ test "caller: resolve distinguishes missing capabilities and unknown ids" {
     const b = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &roots }, files, null)).?;
     defer b.deinit();
 
-    const first = try resolve(null, b, 0);
+    const first = try resolve(&.{}, b, 0);
     try std.testing.expectEqualStrings(builtin_fs_mod.function_names[0], first.name);
     try std.testing.expect(!first.is_async);
 
-    try std.testing.expectError(error.UnknownFunction, resolve(null, b, @intCast(builtin_fs_mod.function_names.len)));
+    try std.testing.expectError(error.UnknownFunction, resolve(&.{}, b, @intCast(builtin_fs_mod.function_names.len)));
 
-    const res = call(alloc, null, b, 0, false, 1, "{}");
+    const res = call(alloc, &.{}, b, 0, false, 1, "{}");
     switch (res) {
         .output => |out| {
-            defer freeOutput(alloc, null, out);
+            defer freeOutput(alloc, &.{}, out);
             try std.testing.expectEqual(OutputOwner.allocator, out.owner);
             try std.testing.expect(out.bytes.len > 0);
         },
         else => return error.TestUnexpectedResult,
     }
 
-    const bad = call(alloc, null, b, 0, true, 1, "{}");
+    const bad = call(alloc, &.{}, b, 0, true, 1, "{}");
     switch (bad) {
         .err => |msg| try std.testing.expectEqualStrings("Async function not found", msg),
         else => return error.TestUnexpectedResult,

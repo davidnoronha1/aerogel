@@ -6,7 +6,6 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const native_mod = @import("../native.zig");
 const NativeCapability = native_mod.NativeCapability;
-const FunctionInfo = native_mod.FunctionInfo;
 const log_mod = @import("../util/log.zig");
 const files_mod = @import("../files/grants.zig");
 const builtin_fs_mod = @import("../files/builtin_fs.zig");
@@ -40,14 +39,19 @@ const HostMethod = enum { @"aerogel.popout", @"aerogel.install", @"aerogel.unins
 pub const BridgeServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    native: ?*NativeCapability,
+    /// The app's loaded libraries, in load order (borrowed; the app owns them).
+    /// Function ids span them in this order, see `caller.listFunctions`.
+    natives: []NativeCapability,
+    /// One callback context per library, kept alive as long as the libraries may
+    /// call back into the host.
+    host_ctxs: []host_api.HostCtx,
     files: ?*files_mod.FileGrants = null,
     /// `launchArgs` JSON for the page, set before the first page loads.
     /// Null outside a launch that carries files. Borrowed: the caller keeps it
     /// alive until the server stops.
     launch_args_json: ?[]const u8 = null,
     /// Built-in `fs_*` functions (borrowed; the app owns it). Their function ids
-    /// follow the native library's, see `caller.listFunctions`.
+    /// follow every native library's, see `caller.listFunctions`.
     builtin: ?*builtin_fs_mod.BuiltinFs = null,
     /// Compiled-in capabilities (borrowed; the app owns them).
     capabilities: ?*Capabilities = null,
@@ -68,17 +72,20 @@ pub const BridgeServer = struct {
     install_handler: ?InstallerHook = null,
     uninstall_handler: ?InstallerHook = null,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability, permissions: ?config_mod.PermissionsConfig) !*BridgeServer {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, natives: []NativeCapability, permissions: ?config_mod.PermissionsConfig) !*BridgeServer {
         const self = try allocator.create(BridgeServer);
+        errdefer allocator.destroy(self);
+        const host_ctxs = try allocator.alloc(host_api.HostCtx, natives.len);
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .native = native,
+            .natives = natives,
+            .host_ctxs = host_ctxs,
             .secret = platform.random.hex16(),
             .permissions = permissions orelse .{},
             .queue = .{ .allocator = allocator, .io = io },
             .outbox = .{ .allocator = allocator, .io = io },
-            .blobs = blobs_mod.BlobStore.init(allocator, io, native),
+            .blobs = blobs_mod.BlobStore.init(allocator, io, natives),
             .pending_async = std.AutoHashMap(u32, Peer).init(allocator),
         };
 
@@ -86,9 +93,9 @@ pub const BridgeServer = struct {
     }
 
     pub fn deinit(self: *BridgeServer) void {
-        // First the worker and the library, so that nothing calls in while we free.
+        // First the worker and the libraries, so that nothing calls in while we free.
         self.queue.stop();
-        if (self.native) |nat| nat.installHostApi(.{});
+        for (self.natives) |*nat| nat.installHostApi(.{});
         self.queue.deinit();
 
         self.pending_async_lock.lockUncancelable(self.io);
@@ -97,6 +104,7 @@ pub const BridgeServer = struct {
 
         self.outbox.deinit();
         self.blobs.deinit();
+        self.allocator.free(self.host_ctxs);
 
         self.allocator.destroy(self);
     }
@@ -119,10 +127,10 @@ pub const BridgeServer = struct {
 
     pub fn executeNativeCall(self: *BridgeServer, req: NativeCallRequest) void {
         defer self.allocator.free(req.msg_data);
-        switch (caller.call(self.allocator, self.native, self.builtin, req.fn_id, req.is_async, req.token, req.payload)) {
+        switch (caller.call(self.allocator, self.natives, self.builtin, req.fn_id, req.is_async, req.token, req.payload)) {
             .pending => {},
             .output => |out| {
-                defer caller.freeOutput(self.allocator, self.native, out);
+                defer caller.freeOutput(self.allocator, self.natives, out);
                 if (req.json) {
                     self.sendJson(req.peer, message.result(self.allocator, req.token, message.Raw{ .text = out.bytes }));
                 } else self.sendResult(req.peer, req.token, out.bytes);
@@ -131,7 +139,9 @@ pub const BridgeServer = struct {
         }
     }
 
-    pub fn deliverAsyncResult(self: *BridgeServer, token: u32, data_ptr: ?*const anyopaque, len: u32) void {
+    /// A library's reply to an async call. `lib_idx` is the library the callback
+    /// came from, whose `__aerogel_free_ptr` owns `data_ptr`.
+    pub fn deliverAsyncResult(self: *BridgeServer, token: u32, lib_idx: usize, data_ptr: ?*const anyopaque, len: u32) void {
         self.pending_async_lock.lockUncancelable(self.io);
         const pending = self.pending_async.fetchRemove(token);
         self.pending_async_lock.unlock(self.io);
@@ -139,7 +149,7 @@ pub const BridgeServer = struct {
 
         const data = data_ptr orelse return self.sendError(peer, token, "async call returned no data");
         self.sendResult(peer, token, @as([*]const u8, @ptrCast(data))[0..len]);
-        if (self.native) |nat| nat.freeOutput(@constCast(data));
+        if (lib_idx < self.natives.len) self.natives[lib_idx].freeOutput(@constCast(data));
     }
 
     // -----------------------------------------------------------------------
@@ -167,7 +177,7 @@ pub const BridgeServer = struct {
             return false;
         }
 
-        const target = caller.resolve(self.native, self.builtin, fn_id) catch |err| {
+        const target = caller.resolve(self.natives, self.builtin, fn_id) catch |err| {
             self.sendError(peer, token, switch (err) {
                 error.NoCapabilities => "No native capabilities loaded",
                 error.UnknownFunction => "Unknown function id",
@@ -215,13 +225,13 @@ pub const BridgeServer = struct {
         const a = arena.allocator();
         const request = std.json.parseFromSliceLeaky(message.Request(std.json.Value), a, json, .{}) catch |err|
             return self.sendJsonError(peer, null, @errorName(err));
-        const queued = self.callJson(peer, a, request) catch |err|
+        const reply = self.callJson(peer, a, request) catch |err|
             return self.sendJsonError(peer, request.id, @errorName(err));
-        if (!queued) self.sendJson(peer, message.result(self.allocator, request.id, message.Raw{ .text = "null" }));
+        if (reply) |json_result| self.sendJson(peer, message.result(self.allocator, request.id, message.Raw{ .text = json_result }));
     }
 
-    /// True if the reply comes later, from the queue.
-    fn callJson(self: *BridgeServer, peer: Peer, arena: std.mem.Allocator, request: message.Request(std.json.Value)) !bool {
+    /// Returns the JSON result text, or null if the reply comes later from the queue.
+    fn callJson(self: *BridgeServer, peer: Peer, arena: std.mem.Allocator, request: message.Request(std.json.Value)) !?[]const u8 {
         const name = request.method;
         if (std.meta.stringToEnum(HostMethod, name)) |method| {
             switch (method) {
@@ -232,43 +242,48 @@ pub const BridgeServer = struct {
                 .@"aerogel.install" => if (self.install_handler) |h| h.callback(h.ctx),
                 .@"aerogel.uninstall" => if (self.uninstall_handler) |h| h.callback(h.ctx),
             }
-            return false;
+            return "null";
         }
 
         const function = if (self.capabilities) |c| c.find(name) else null;
-        const builtin_id = caller.findJson(self.native, self.builtin, name);
+        const builtin_id = caller.findJson(self.natives, self.builtin, name);
         if (function == null and builtin_id == null) return error.UnknownFunction;
         if (!self.functionAllowed(name)) {
             log_mod.logger.warn("Bridge: permission denied for function '{s}'", .{name});
             return error.PermissionDenied;
         }
         if (function) |f| {
-            try f.call(arena, request.params);
-            return false;
+            return try f.call(arena, request.params);
         }
         const id = request.id orelse return error.MissingId;
         const params = try std.json.Stringify.valueAlloc(self.allocator, request.params, .{});
         errdefer self.allocator.free(params);
         try self.queue.push(.{ .token = id, .fn_id = builtin_id.?, .is_async = false, .json = true, .payload = params, .msg_data = params, .peer = peer });
-        return true;
+        return null;
     }
 
-    /// Whether the library takes messages sent by pages. The manifest tells the page,
-    /// which otherwise sends none.
+    /// Whether any loaded library takes messages sent by pages. The manifest
+    /// tells the page, which otherwise sends none.
     pub fn nativeListens(self: *BridgeServer) bool {
         self.native_lock.lockUncancelable(self.io);
         defer self.native_lock.unlock(self.io);
-        return if (self.native) |nat| nat.listensForMessages() else false;
+        for (self.natives) |*nat| {
+            if (nat.listensForMessages()) return true;
+        }
+        return false;
     }
 
-    /// `payload` is `u16 topic length | topic | bytes`.
+    /// `payload` is `u16 topic length | topic | bytes`. Every library that
+    /// listens gets it.
     fn handlePageMessage(self: *BridgeServer, payload: []const u8) void {
         if (payload.len < 2) return;
         const topic_len: usize = std.mem.readInt(u16, payload[0..2], .little);
         if (2 + topic_len > payload.len) return;
         self.native_lock.lockUncancelable(self.io);
         defer self.native_lock.unlock(self.io);
-        if (self.native) |nat| _ = nat.trySendMessageToNative(payload[2 .. 2 + topic_len], payload[2 + topic_len ..]);
+        for (self.natives) |*nat| {
+            _ = nat.trySendMessageToNative(payload[2 .. 2 + topic_len], payload[2 + topic_len ..]);
+        }
     }
 
     /// Forget a closed page: its async calls have nowhere to reply.
@@ -340,9 +355,9 @@ pub const BridgeServer = struct {
     // -----------------------------------------------------------------------
 
     /// Attach the built-in filesystem functions. Fails, and attaches nothing, if
-    /// the native library already exports a function with one of their names.
+    /// a loaded library already exports a function with one of their names.
     pub fn attachBuiltinFs(self: *BridgeServer, b: *builtin_fs_mod.BuiltinFs) !void {
-        try caller.checkBuiltinCollisions(self.native);
+        try caller.checkBuiltinCollisions(self.natives);
         self.builtin = b;
     }
 

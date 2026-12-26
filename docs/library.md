@@ -289,8 +289,7 @@ level.onmessage = (event) => show(event.data);   // or addEventListener("message
 level.close();
 ```
 
-- Each field of `Command` is a function. Its input is JSON. The call resolves without a value, or is
-  rejected with the name of the error `run` returned. `permissions.functions` applies to these names too.
+- Each field of `Command` is a function. Its input is JSON. `run` may return `!void` (resolves to `null`/`undefined`), or any JSON-serializable value (or `protocol.message.Raw` for pre-serialized JSON). It may also take a call-scoped `arena: std.mem.Allocator` as its second parameter (`fn run(self: *T, arena: std.mem.Allocator, command: Command)`). An error rejects the call with the error name. `permissions.functions` applies to these names too.
 - `run` is called on the app's loop, so it must not wait for long. Hand slow work to `host.loop.worker()`.
 - `host.publish` works from any thread. aerogel keeps the latest value of each channel: a new or
   reloaded page gets all of them at once, and later only those that changed.
@@ -312,8 +311,20 @@ aerogel-tool package \
   --aerogelBinary zig-out/bin/my-app
 ```
 
-Running `my-app-package` opens the embedded config/assets/native library through
-`App.init` with no extra code.
+Running `my-app-package` opens the embedded config and assets through `App.init`.
+Native libraries are optional. Omit `loadLibrary` when the app has none.
+
+For a host that supplies its own configuration to `App.init`, pass the frontend
+directory directly. This skips config discovery and keeps the archive uncompressed
+so the executable can memory-map it.
+
+```bash
+aerogel-tool package --aerogelBinary zig-out/bin/my-app \
+  --appDirectory dist --buildPackage zig-out/bin/my-app-package
+```
+
+The same arguments work with `aerogel` without the `package` subcommand.
+Keep embedded package detection enabled in the host and use a separate output path.
 
 ### First-run installer flow
 

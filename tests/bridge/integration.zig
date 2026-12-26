@@ -19,7 +19,7 @@ test "bridge: manifest filtering based on permissions" {
         .strictOrigin = true,
     };
 
-    var bridge = try BridgeServer.init(alloc, std.testing.io, null, perms);
+    var bridge = try BridgeServer.init(alloc, std.testing.io, &.{}, perms);
     defer bridge.deinit();
 
     try std.testing.expect(bridge.permissions.isFunctionAllowed("allowed_fn"));
@@ -32,7 +32,7 @@ test "bridge: manifest filtering based on permissions" {
 
 test "bridge: the manifest says whether the library listens, and install requests reach the app" {
     const alloc = std.testing.allocator;
-    const br = try BridgeServer.init(alloc, std.testing.io, null, null);
+    const br = try BridgeServer.init(alloc, std.testing.io, &.{}, null);
     defer br.deinit();
 
     const silent = try manifest_mod.build(br, 1);
@@ -54,13 +54,15 @@ test "bridge: host_api ctx isolates messages across multiple bridges" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const br_a = try BridgeServer.init(alloc, io, null, null);
+    const br_a = try BridgeServer.init(alloc, io, &.{}, null);
     defer br_a.deinit();
-    const br_b = try BridgeServer.init(alloc, io, null, null);
+    const br_b = try BridgeServer.init(alloc, io, &.{}, null);
     defer br_b.deinit();
 
-    host_api.sendMessageCb(br_a, "topic_a", "hello_a", 7);
-    host_api.sendMessageCb(br_b, "topic_b", "hello_b", 7);
+    var ctx_a: host_api.HostCtx = .{ .bridge = br_a, .lib_idx = 0 };
+    var ctx_b: host_api.HostCtx = .{ .bridge = br_b, .lib_idx = 0 };
+    host_api.sendMessageCb(&ctx_a, "topic_a", "hello_a", 7);
+    host_api.sendMessageCb(&ctx_b, "topic_b", "hello_b", 7);
 
     for ([_]*BridgeServer{ br_a, br_b }, [_][]const u8{ "\x07\x00topic_ahello_a", "\x07\x00topic_bhello_b" }) |br, expected| {
         const frames = br.outbox.frames.items;
@@ -85,7 +87,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
     defer b.deinit();
 
     // Permissions that allow everything else (`functions` null) do not imply fs_*.
-    var bridge = try BridgeServer.init(alloc, io, null, .{});
+    var bridge = try BridgeServer.init(alloc, io, &.{}, .{});
     defer bridge.deinit();
     try bridge.attachBuiltinFs(b);
     try std.testing.expect(!bridge.functionAllowed("fs_open"));
@@ -102,7 +104,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
 
     // The manifest lists exactly the permitted built-ins, with ids after natives.
     bridge.permissions.functions = &only_stat;
-    const list = try caller.listFunctions(alloc, bridge.native, bridge.builtin);
+    const list = try caller.listFunctions(alloc, bridge.natives, bridge.builtin);
     defer alloc.free(list);
     try std.testing.expectEqual(@as(usize, builtin_fs_mod.function_names.len), list.len);
     try std.testing.expectEqualStrings("fs_roots", list[0].name);
@@ -115,7 +117,7 @@ test "bridge: built-in fs functions need an attached capability and an explicit 
 test "popout messages are scoped to the opted-in host and cannot override its target" {
     const DesktopWindow = @import("../../src-zig/desktop.zig");
     const alloc = std.testing.allocator;
-    const br = try BridgeServer.init(alloc, std.testing.io, null, null);
+    const br = try BridgeServer.init(alloc, std.testing.io, &.{}, null);
     defer br.deinit();
     const window: DesktopWindow = .{
         .arena = alloc,
@@ -154,7 +156,7 @@ test "bridge: only the right token gets the manifest, and JSON functions reply i
     defer files.deinit();
     const fs = (try builtin_fs_mod.BuiltinFs.init(alloc, root, .{ .roots = &.{.{ .path = "." }} }, files, null)).?;
     defer fs.deinit();
-    const br = try BridgeServer.init(alloc, io, null, .{ .functions = &.{"*"} });
+    const br = try BridgeServer.init(alloc, io, &.{}, .{ .functions = &.{"*"} });
     defer br.deinit();
     try br.attachBuiltinFs(fs);
 

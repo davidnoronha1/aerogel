@@ -47,7 +47,7 @@ const Fixture = struct {
     fn init(self: *Fixture, list: []const Capability) !void {
         self.loop = try .init(alloc, io);
         self.env = .init(alloc);
-        self.bridge = try .init(alloc, io, null, null);
+        self.bridge = try .init(alloc, io, &.{}, null);
         self.bridge.capabilities = try .start(alloc, io, list, .{
             .environ_map = &self.env,
             .loop = &self.loop,
@@ -169,7 +169,7 @@ test "capability: one that can't start is left out, and names are unique" {
 
     var loop: Tasks = try .init(alloc, io);
     defer loop.deinit();
-    const br: *BridgeServer = try .init(alloc, io, null, null);
+    const br: *BridgeServer = try .init(alloc, io, &.{}, null);
     defer br.deinit();
     var env: std.process.Environ.Map = .init(alloc);
     defer env.deinit();
@@ -178,4 +178,41 @@ test "capability: one that can't start is left out, and names are unique" {
         .loop = &loop,
         .outbox = &br.outbox,
     }));
+}
+
+test "capability: commands can return JSON values" {
+    const message = @import("../src-zig/protocol/message.zig");
+
+    const Math = struct {
+        pub const Command = union(enum) { add: struct { a: i32, b: i32 } };
+        pub fn start(_: *@This(), _: capability.Host) !void {}
+        pub fn stop(_: *@This()) void {}
+        pub fn run(_: *@This(), cmd: Command) !struct { sum: i32 } {
+            return switch (cmd) {
+                .add => |x| .{ .sum = x.a + x.b },
+            };
+        }
+    };
+
+    const RawCap = struct {
+        pub const Command = union(enum) { echo: struct { items: []const []const u8 }, empty };
+        pub fn start(_: *@This(), _: capability.Host) !void {}
+        pub fn stop(_: *@This()) void {}
+        pub fn run(_: *@This(), arena: std.mem.Allocator, cmd: Command) !message.Raw {
+            return switch (cmd) {
+                .echo => |x| .{ .text = try std.json.Stringify.valueAlloc(arena, x.items, .{}) },
+                .empty => .{ .text = "null" },
+            };
+        }
+    };
+
+    var math: Math = .{};
+    var raw: RawCap = .{};
+    var f: Fixture = undefined;
+    try f.init(&.{ .init("math", &math), .init("raw", &raw) });
+    defer f.deinit();
+
+    try f.call("math.add", "{\"a\":2,\"b\":5}", "{\"id\":7,\"result\":{\"sum\":7}}");
+    try f.call("raw.echo", "{\"items\":[\"a\",\"b\"]}", "{\"id\":7,\"result\":[\"a\",\"b\"]}");
+    try f.call("raw.empty", "{}", ok);
 }

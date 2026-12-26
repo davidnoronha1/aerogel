@@ -56,7 +56,7 @@ Two keys in `aerogel.cfg.json`. Both are required.
 ## Functions
 
 All functions are synchronous and take and return JSON (`aerogel.call`), except
-`fs_save_as`, which takes bytes (`aerogel.callFn`, see below). An error arrives as a rejected
+`fs_save_as`, which takes bytes (`aerogel.callRaw`, see below). An error arrives as a rejected
 promise whose message is the error name, for example `OutsideRoots`,
 `PathAlreadyExists`, `ReadOnlyRoot`, `SymlinkRefused`, `NotRegularFile`.
 
@@ -69,6 +69,8 @@ promise whose message is the error name, for example `OutsideRoots`,
 | `fs_revoke` | `{ token }` | `{ ok }` — `false` if the token is unknown or already revoked |
 | `fs_save_as` | binary, see below | `{ path, size, mtimeMs, mode }` |
 | `fs_mkdir` | `{ path }` (parent in a writable root) | `{ path }` |
+| `fs_search` | `{ query, limit?, root?, maxDepth? }` | `{ matches: [{ path, name, size, mtimeMs, kind, mime, language }] }` |
+| `fs_preview` | `{ path }` (a regular file) | `{ path, kind, mime, language, text, token, size }` |
 
 `fs_open` makes a file grant, the same kind as `/_aerogel/file/<token>`. Read the
 bytes with `fetch(window.aerogel.fileUrl(token))`, including `Range` requests. Writes
@@ -108,7 +110,7 @@ async function saveAs(path, text, overwrite = false) {
   new DataView(frame.buffer).setUint32(0, header.length, true);
   frame.set(header, 4);
   frame.set(body, 4 + header.length);
-  return JSON.parse(new TextDecoder().decode(await aerogel.callFn("fs_save_as", frame)));
+  return JSON.parse(new TextDecoder().decode(await aerogel.callRaw("fs_save_as", frame)));
 }
 
 const { roots } = await aerogel.call("fs_roots", {});

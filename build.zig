@@ -1,13 +1,16 @@
 const std = @import("std");
 
 /// A module of the host program or its tests, which embed the page runtime.
-fn hostModule(b: *std.Build, options: std.Build.Module.CreateOptions) *std.Build.Module {
+fn hostModule(b: *std.Build, options: std.Build.Module.CreateOptions, sqlite_c_mod: *std.Build.Module) *std.Build.Module {
     var opts = options;
     opts.root_source_file = options.root_source_file orelse b.path("src-zig/main.zig");
     const mod = b.createModule(opts);
     mod.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
+    if (opts.link_libc orelse false) {
+        mod.addImport("sqlite_c", sqlite_c_mod);
+    }
     return mod;
 }
 
@@ -72,6 +75,16 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target_os = target.result.os.tag;
 
+    // Translate system <sqlite3.h> once and share it across all libc targets.
+    const sqlite_header = b.addWriteFiles().add("sqlite3_c.h", "#include <sqlite3.h>\n");
+    const sqlite_tc = b.addTranslateC(.{
+        .root_source_file = sqlite_header,
+        .target = target,
+        .optimize = optimize,
+    });
+    sqlite_tc.linkSystemLibrary("sqlite3", .{});
+    const sqlite_c_mod = sqlite_tc.createModule();
+
     // Public library module: consumers use `dep.module("aerogel")`.
     const aerogel_mod = b.addModule("aerogel", .{
         .root_source_file = b.path("src-zig/lib.zig"),
@@ -79,6 +92,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    aerogel_mod.addImport("sqlite_c", sqlite_c_mod);
     aerogel_mod.addAnonymousImport("aerogel_js", .{
         .root_source_file = b.path("runtime/aerogel.js"),
     });
@@ -91,7 +105,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSmall,
             .strip = true,
             .link_libc = true,
-        }),
+        }, sqlite_c_mod),
     });
     b.installArtifact(exe_prod);
 
@@ -102,7 +116,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .Debug,
             .link_libc = true,
-        }),
+        }, sqlite_c_mod),
     });
     b.installArtifact(exe_debug);
 
@@ -121,7 +135,7 @@ pub fn build(b: *std.Build) void {
             .optimize = aerogel_opt,
             .strip = (aerogel_opt != .debug),
             .link_libc = true,
-        }),
+        }, sqlite_c_mod),
     });
     b.installArtifact(exe_libc);
 
@@ -139,7 +153,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = false,
-        }),
+        }, sqlite_c_mod),
     });
     const install_nolibc = b.addInstallArtifact(exe_nolibc, .{});
     const nolibc_step = b.step("nolibc", "Build aerogel-nolibc binary");
@@ -265,7 +279,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .Debug,
         .link_libc = true,
-    });
+    }, sqlite_c_mod);
     const exe_tests = b.addTest(.{
         .root_module = test_mod,
     });

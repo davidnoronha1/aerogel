@@ -169,11 +169,6 @@ pub const wl_registry = struct {
     pub const ev_global_remove: u16 = 1; // (name: uint)
 };
 
-pub const wl_callback = struct {
-    // events
-    pub const ev_done: u16 = 0; // (callback_data: uint)
-};
-
 pub const wl_compositor = struct {
     // requests
     pub const req_create_surface: u16 = 0; // (id: new_id<wl_surface>)
@@ -215,8 +210,6 @@ pub const wl_shm_pool = struct {
 pub const wl_buffer = struct {
     // requests
     pub const req_destroy: u16 = 0;
-    // events
-    pub const ev_release: u16 = 0;
 };
 
 pub const wl_output = struct {
@@ -263,7 +256,6 @@ pub const zwp_linux_buffer_params_v1 = struct {
     pub const req_create: u16 = 2; // (width: int, height: int, format: uint, flags: uint)
     // events
     pub const ev_created: u16 = 0; // (buffer: new_id<wl_buffer>)
-    pub const ev_failed: u16 = 1;
 };
 
 /// viewporter.xml (wayland-protocols 1.49, v1)

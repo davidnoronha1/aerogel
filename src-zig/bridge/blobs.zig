@@ -13,19 +13,21 @@ const Blob = struct {
     len: u32,
     mime: []const u8,
     owned: bool,
+    /// The library that allocated `ptr` (owned blobs only).
+    lib_idx: usize,
     expires: i64,
 };
 
 pub const BlobStore = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    /// Frees owned blob memory.
-    native: ?*NativeCapability,
+    /// Frees owned blob memory; indexed by `Blob.lib_idx`.
+    natives: []NativeCapability,
     lock: std.Io.Mutex = .init,
     map: std.AutoHashMap(u64, Blob),
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, native: ?*NativeCapability) BlobStore {
-        return .{ .allocator = allocator, .io = io, .native = native, .map = std.AutoHashMap(u64, Blob).init(allocator) };
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, natives: []NativeCapability) BlobStore {
+        return .{ .allocator = allocator, .io = io, .natives = natives, .map = std.AutoHashMap(u64, Blob).init(allocator) };
     }
 
     pub fn deinit(self: *BlobStore) void {
@@ -37,14 +39,14 @@ pub const BlobStore = struct {
     }
 
     fn release(self: *BlobStore, blob: Blob) void {
-        if (blob.owned) {
-            if (self.native) |nat| nat.freeOutput(blob.ptr);
+        if (blob.owned and blob.lib_idx < self.natives.len) {
+            self.natives[blob.lib_idx].freeOutput(blob.ptr);
         }
         self.allocator.free(blob.mime);
     }
 
     /// Returns the handle id, or 0 on failure.
-    pub fn register(self: *BlobStore, ptr: ?*anyopaque, len: u32, mime: []const u8, owned: bool) u64 {
+    pub fn register(self: *BlobStore, ptr: ?*anyopaque, len: u32, mime: []const u8, owned: bool, lib_idx: usize) u64 {
         var id: u64 = platform.random.int(u64);
         if (id == 0) id = 1;
 
@@ -58,6 +60,7 @@ pub const BlobStore = struct {
             .len = len,
             .mime = mime_dupe,
             .owned = owned,
+            .lib_idx = lib_idx,
             .expires = time_mod.milliTimestamp() + 300_000,
         }) catch {
             self.allocator.free(mime_dupe);

@@ -158,7 +158,7 @@ pub fn generateTypes(
         \\export interface AerogelBridge {
         \\  ready: Promise<unknown>;
         \\  call(name: string, input?: unknown): Promise<unknown>;
-        \\  callFn(name: string, params?: Uint8Array): Promise<Uint8Array>;
+        \\  callRaw(name: string, params?: Uint8Array): Promise<Uint8Array>;
         \\  send(topic: string, data?: Uint8Array): Promise<void>;
         \\  onMessage(topic: string, cb: (data: Uint8Array) => void): () => void;
         \\  fileUrl(token: string): string | null;

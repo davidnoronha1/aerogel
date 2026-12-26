@@ -15,7 +15,7 @@ test "bridge_http_server: injects the bridge token into HTML" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const br = try BridgeServer.init(alloc, io, null, null);
+    const br = try BridgeServer.init(alloc, io, &.{}, null);
     defer br.deinit();
 
     var srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:8080", .assets = .{ .disk = "." }, .bridge = br });
@@ -30,7 +30,7 @@ test "bridge_http_server: bridge routes win over middleware and check the page's
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const br = try BridgeServer.init(alloc, io, null, .{ .csp = "default-src 'self'" });
+    const br = try BridgeServer.init(alloc, io, &.{}, .{ .csp = "default-src 'self'" });
     defer br.deinit();
     const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = .{ .disk = "." }, .bridge = br });
     defer srv.deinit();
@@ -114,7 +114,7 @@ test "bridge_http_server: embedded files, and pages that need the token" {
             .{ .path = "app.js", .bytes = "script" },
         } },
     }) |assets| {
-        const br = try BridgeServer.init(alloc, io, null, null);
+        const br = try BridgeServer.init(alloc, io, &.{}, null);
         defer br.deinit();
         const srv = try BridgeHttpServer.init(alloc, io, .{ .origin = "http://localhost:0", .assets = assets, .bridge = br });
         defer srv.deinit();
@@ -198,7 +198,7 @@ test "file capability HTTP integration: 200/206/416/304/412/409/404/403, PUT, ap
     const ro_tok = try fg.grant(file_abs, .{ .read = true, .write = false });
     const sp_tok = try fg.grant(sparse_abs, .{ .read = true, .write = false });
 
-    const br = try BridgeServer.init(alloc, io, null, null);
+    const br = try BridgeServer.init(alloc, io, &.{}, null);
     defer br.deinit();
     br.files = fg;
 
@@ -415,7 +415,7 @@ const LaunchFixture = struct {
         );
         errdefer alloc.free(launch_json);
 
-        const br = try BridgeServer.init(alloc, io, null, null);
+        const br = try BridgeServer.init(alloc, io, &.{}, null);
         errdefer br.deinit();
         br.files = fg;
         br.launch_args_json = launch_json;

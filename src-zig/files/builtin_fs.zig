@@ -29,6 +29,8 @@ const platform = @import("../platform/platform.zig");
 const pfs = platform.fs;
 const files_mod = @import("grants.zig");
 const FileGrants = files_mod.FileGrants;
+const preview_mod = @import("preview.zig");
+const index_cache_mod = @import("index_cache.zig");
 
 pub const max_payload_header: usize = 64 * 1024;
 
@@ -58,6 +60,8 @@ pub const function_names = [_][]const u8{
     "fs_revoke",
     "fs_save_as",
     "fs_mkdir",
+    "fs_search",
+    "fs_preview",
 };
 
 /// Expands a leading `~` (or `~/`) in a configured root to `home`. Any other
@@ -98,6 +102,8 @@ pub const BuiltinFs = struct {
     files: *FileGrants,
     /// Canonical HOME when it lies inside a root, else empty. Reported by `fs_roots`.
     home: []u8 = &.{},
+    /// Two-tier file index cache (in-memory + optional SQLite persistence).
+    cache: index_cache_mod.IndexCache,
 
     /// Returns null when the config does not opt in. Fails (and the caller
     /// should log and continue without the capability) if a root is missing,
@@ -143,10 +149,17 @@ pub const BuiltinFs = struct {
             try resolved.append(.{ .dir = dir, .label = label, .access = r.access });
         }
 
+        const cache_path: ?[]u8 = if (home) |h|
+            std.fs.path.join(allocator, &.{ h, ".cache", "aerogel", "file-index.sqlite" }) catch null
+        else
+            null;
+        defer if (cache_path) |p| allocator.free(p);
+
         self.* = .{
             .allocator = allocator,
             .roots = try resolved.toOwnedSlice(),
             .files = files,
+            .cache = try index_cache_mod.IndexCache.init(allocator, files.io, cache_path),
         };
         if (home) |h| {
             const z = try allocator.dupeSentinel(u8, h, 0);
@@ -161,6 +174,7 @@ pub const BuiltinFs = struct {
     }
 
     pub fn deinit(self: *BuiltinFs) void {
+        self.cache.deinit();
         for (self.roots) |r| {
             self.allocator.free(r.dir);
             self.allocator.free(r.label);
@@ -201,6 +215,8 @@ pub const BuiltinFs = struct {
         if (std.mem.eql(u8, name, "fs_revoke")) return self.fsRevoke(a, out_alloc, payload);
         if (std.mem.eql(u8, name, "fs_save_as")) return self.fsSaveAs(a, out_alloc, payload);
         if (std.mem.eql(u8, name, "fs_mkdir")) return self.fsMkdir(a, out_alloc, payload);
+        if (std.mem.eql(u8, name, "fs_search")) return self.fsSearch(a, out_alloc, payload);
+        if (std.mem.eql(u8, name, "fs_preview")) return self.fsPreview(a, out_alloc, payload);
         return error.UnknownFunction;
     }
 
@@ -377,6 +393,118 @@ pub const BuiltinFs = struct {
         return .{ .parent = parent.canon, .root = parent.root, .path = try std.fs.path.joinZ(a, &.{ parent.canon, base }) };
     }
 
+    /// Search filenames within configured roots (or one validated `root` beneath them).
+    /// Backed by the two-tier in-memory + SQLite `IndexCache` with background refresh.
+    fn fsSearch(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
+        const Req = struct {
+            query: []const u8 = "",
+            limit: u32 = 50,
+            root: ?[]const u8 = null,
+            maxDepth: u32 = preview_mod.max_walk_depth,
+            refresh: bool = false,
+        };
+        const req = try parse(Req, a, payload);
+
+        var roots: std.ArrayList([]const u8) = .empty;
+        if (req.root) |r| {
+            const found = try self.resolveExisting(r);
+            defer self.allocator.free(found.canon);
+            const v = try openVerified(found.root, found.canon, true);
+            pfs.close(v.fd);
+            if (v.st.kind != .directory) return error.NotDirectory;
+            try roots.append(a, try a.dupe(u8, found.canon));
+        } else {
+            for (self.roots) |r| try roots.append(a, r.dir);
+        }
+
+        const hits = try self.cache.search(
+            a,
+            roots.items,
+            @min(req.maxDepth, 12),
+            req.query,
+            req.limit,
+            req.refresh,
+        );
+
+        const Match = struct {
+            path: []const u8,
+            name: []const u8,
+            size: u64,
+            mtimeMs: i64,
+            kind: []const u8,
+            mime: []const u8,
+            language: []const u8,
+        };
+        const Out = struct { matches: []const Match };
+        const matches = try a.alloc(Match, hits.len);
+        for (hits, 0..) |h, i| {
+            const info = preview_mod.classify(h.path);
+            matches[i] = .{
+                .path = h.path,
+                .name = h.name,
+                .size = h.size,
+                .mtimeMs = h.mtime_ms,
+                .kind = @tagName(info.kind),
+                .mime = info.mime,
+                .language = info.language,
+            };
+        }
+        return std.json.Stringify.valueAlloc(out_alloc, Out{ .matches = matches }, .{});
+    }
+
+    fn openAndGrant(self: *BuiltinFs, path: []const u8, allow_write: bool) !struct {
+        canon: [:0]u8,
+        info: files_mod.GrantInfo,
+        writable: bool,
+    } {
+        const found = try self.resolveExisting(path);
+        errdefer self.allocator.free(found.canon);
+        const v = try openVerified(found.root, found.canon, false);
+        defer pfs.close(v.fd);
+        if (v.st.kind != .file) return error.NotRegularFile;
+
+        const writable = allow_write and found.root.access == .read_write;
+        const info = try self.files.grantWithInfo(found.canon, .{ .read = true, .write = writable });
+        errdefer self.files.allocator.free(info.path);
+        // The grant re-opened the path itself. It must be the object we verified.
+        if (info.identity.dev != v.st.id.dev or info.identity.ino != v.st.id.ino) {
+            _ = self.files.revoke(&info.token);
+            return error.IdentityChanged;
+        }
+        return .{ .canon = found.canon, .info = info, .writable = writable };
+    }
+
+    /// Preview a file inside a configured root, returning text/metadata plus a
+    /// read-only `/_aerogel/file/<token>` grant for media, PDFs, or raw bytes.
+    fn fsPreview(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
+        const Req = struct { path: []const u8 = "" };
+        const req = try parse(Req, a, payload);
+        const opened = try self.openAndGrant(req.path, false);
+        defer self.allocator.free(opened.canon);
+        defer self.files.allocator.free(opened.info.path);
+
+        const p = try preview_mod.previewFile(a, self.files.io, opened.canon);
+
+        const Out = struct {
+            path: []const u8,
+            kind: []const u8,
+            mime: []const u8,
+            language: []const u8,
+            text: []const u8,
+            token: []const u8,
+            size: u64,
+        };
+        return std.json.Stringify.valueAlloc(out_alloc, Out{
+            .path = opened.canon,
+            .kind = @tagName(p.kind),
+            .mime = p.mime,
+            .language = p.language,
+            .text = p.text,
+            .token = &opened.info.token,
+            .size = p.size,
+        }, .{});
+    }
+
     /// Create one directory. Its parent must exist inside a writable root.
     fn fsMkdir(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
         const Req = struct { path: []const u8 = "" };
@@ -391,20 +519,10 @@ pub const BuiltinFs = struct {
     fn fsOpen(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
         const Req = struct { path: []const u8 = "" };
         const req = try parse(Req, a, payload);
-        const found = try self.resolveExisting(req.path);
-        defer self.allocator.free(found.canon);
-        const v = try openVerified(found.root, found.canon, false);
-        defer pfs.close(v.fd);
-        if (v.st.kind != .file) return error.NotRegularFile;
+        const opened = try self.openAndGrant(req.path, true);
+        defer self.allocator.free(opened.canon);
+        defer self.files.allocator.free(opened.info.path);
 
-        const writable = found.root.access == .read_write;
-        const info = try self.files.grantWithInfo(found.canon, .{ .read = true, .write = writable });
-        defer self.files.allocator.free(info.path);
-        // The grant re-opened the path itself. It must be the object we verified.
-        if (info.identity.dev != v.st.id.dev or info.identity.ino != v.st.id.ino) {
-            _ = self.files.revoke(&info.token);
-            return error.IdentityChanged;
-        }
         var etag_buf: [98]u8 = undefined;
         const Out = struct {
             token: []const u8,
@@ -417,14 +535,14 @@ pub const BuiltinFs = struct {
             write: bool,
         };
         return std.json.Stringify.valueAlloc(out_alloc, Out{
-            .token = &info.token,
-            .path = found.canon,
-            .etag = info.identity.formatQuoted(&etag_buf),
-            .size = info.identity.size,
-            .mtimeMs = info.identity.mtimeMs(),
-            .mode = info.mode,
+            .token = &opened.info.token,
+            .path = opened.canon,
+            .etag = opened.info.identity.formatQuoted(&etag_buf),
+            .size = opened.info.identity.size,
+            .mtimeMs = opened.info.identity.mtimeMs(),
+            .mode = opened.info.mode,
             .read = true,
-            .write = writable,
+            .write = opened.writable,
         }, .{});
     }
 

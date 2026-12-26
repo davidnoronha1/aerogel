@@ -44,7 +44,7 @@
 // that happens inline (fast validation error) or minutes later from another
 // thread. There is deliberately no separate "accepted" reply: exactly one
 // reply is ever sent per call, sync or async alike, so the JS side needs no
-// different code path — the same call()/callFn() promise just resolves late.
+// different code path — the same call()/callRaw() promise just resolves late.
 //
 // fn##_complete only supports scalar-only (no ag_str/ag_array) output types
 // today — it's a flat memcpy into the arena, not a builder. A result needing
@@ -97,39 +97,20 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
 #define AEROGEL_BEGIN_EXPORT
 #define AEROGEL_END_EXPORT
 
-#define AEROGEL_EXPORT(fn, in_t, out_t)                                        \
-    void fn##_glue(uint8_t *in, uint32_t inLen, uint8_t **out, uint32_t *outLen) { \
-        *out = NULL; *outLen = 0;                                              \
-        const in_t *input = (const in_t *)ag_validate_root(&in_t##__desc, in, inLen); \
-        if (!input) return;              /* hostile or truncated input */      \
-        aerogel_arena a;                                                       \
-        if (!ag_arena_init(&a, 512)) return;                                   \
-        uint32_t _root = AG_RESERVE_ROOT(&a, out_t);                           \
-        out_t _out; memset(&_out, 0, sizeof _out);                             \
-        fn(&a, input, &_out);                                                  \
-        if (a.failed) { free(a.buf); return; }                                 \
-        memcpy(a.buf + _root, &_out, sizeof _out);                             \
-        *out = a.buf; *outLen = a.len;                                         \
-    }
-
-#define AEROGEL_EXPORTA(fn, out_t)                                             \
-    void fn##_glue(uint8_t *in, uint32_t inLen, uint8_t **out, uint32_t *outLen) { \
-        (void)in; (void)inLen;                                                 \
+#define AG_SYNC_WRAP(out_t, call_expr)                                         \
+    do {                                                                       \
         *out = NULL; *outLen = 0;                                              \
         aerogel_arena a;                                                       \
         if (!ag_arena_init(&a, 512)) return;                                   \
         uint32_t _root = AG_RESERVE_ROOT(&a, out_t);                           \
         out_t _out; memset(&_out, 0, sizeof _out);                             \
-        fn(&a, &_out);                                                         \
+        call_expr;                                                             \
         if (a.failed) { free(a.buf); return; }                                 \
         memcpy(a.buf + _root, &_out, sizeof _out);                             \
         *out = a.buf; *outLen = a.len;                                         \
-    }
+    } while (0)
 
-// fn##_complete is generated here (not in a later pass) because it has to be
-// visible to `fn`'s own body, which calls it — possibly inline, for a
-// synchronous validation failure.
-#define AEROGEL_EXPORT_ASYNC(fn, in_t, out_t)                                  \
+#define AG_ASYNC_COMPLETE(fn, out_t)                                           \
     void fn##_complete(uint32_t token, const out_t *value) {                   \
         aerogel_arena a;                                                       \
         if (!ag_arena_init(&a, sizeof(out_t) + 64)) return;                    \
@@ -139,7 +120,27 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
         if (__ag_host && __ag_host->async_result)                              \
             __ag_host->async_result(__ag_host->ctx, token, a.buf, a.len);      \
         else free(a.buf);                                                      \
-    }                                                                          \
+    }
+
+#define AEROGEL_EXPORT(fn, in_t, out_t)                                        \
+    void fn##_glue(uint8_t *in, uint32_t inLen, uint8_t **out, uint32_t *outLen) { \
+        *out = NULL; *outLen = 0;                                              \
+        const in_t *input = (const in_t *)ag_validate_root(&in_t##__desc, in, inLen); \
+        if (!input) return;              /* hostile or truncated input */      \
+        AG_SYNC_WRAP(out_t, fn(&a, input, &_out));                             \
+    }
+
+#define AEROGEL_EXPORTA(fn, out_t)                                             \
+    void fn##_glue(uint8_t *in, uint32_t inLen, uint8_t **out, uint32_t *outLen) { \
+        (void)in; (void)inLen;                                                 \
+        AG_SYNC_WRAP(out_t, fn(&a, &_out));                                    \
+    }
+
+// fn##_complete is generated here (not in a later pass) because it has to be
+// visible to `fn`'s own body, which calls it — possibly inline, for a
+// synchronous validation failure.
+#define AEROGEL_EXPORT_ASYNC(fn, in_t, out_t)                                  \
+    AG_ASYNC_COMPLETE(fn, out_t)                                               \
     void fn##_async_glue(uint8_t *in, uint32_t inLen, uint32_t token) {        \
         const in_t *input = (const in_t *)ag_validate_root(&in_t##__desc, in, inLen); \
         if (!input) { if (__ag_host && __ag_host->async_result) __ag_host->async_result(__ag_host->ctx, token, NULL, 0); return; } \
@@ -147,16 +148,7 @@ void __aerogel_free_ptr(void *ptr) { free(ptr); }
     }
 
 #define AEROGEL_EXPORTA_ASYNC(fn, out_t)                                       \
-    void fn##_complete(uint32_t token, const out_t *value) {                   \
-        aerogel_arena a;                                                       \
-        if (!ag_arena_init(&a, sizeof(out_t) + 64)) return;                    \
-        uint32_t _root = AG_RESERVE_ROOT(&a, out_t);                           \
-        memcpy(a.buf + _root, value, sizeof(out_t));                           \
-        if (a.failed) { free(a.buf); return; }                                 \
-        if (__ag_host && __ag_host->async_result)                              \
-            __ag_host->async_result(__ag_host->ctx, token, a.buf, a.len);      \
-        else free(a.buf);                                                      \
-    }                                                                          \
+    AG_ASYNC_COMPLETE(fn, out_t)                                               \
     void fn##_async_glue(uint8_t *in, uint32_t inLen, uint32_t token) {        \
         (void)in; (void)inLen;                                                 \
         fn(token);                                                             \

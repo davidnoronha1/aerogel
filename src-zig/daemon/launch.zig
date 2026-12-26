@@ -52,6 +52,7 @@ pub const PendingLaunch = struct {
     /// Ownership transfers to the TargetEntry in `finishPendingLaunch()`; any
     /// other exit revokes the scope.
     grant_scope: u64 = 0,
+    require_pwa: bool,
     used_pwa: bool = false,
     standalone_display_mode: bool = true,
     /// Tracks whether the `Target.setAutoAttach` command reply has arrived
@@ -78,6 +79,7 @@ pub const PendingLaunch = struct {
             .allocator = allocator,
             .client = .{},
             .app_slug = app_slug,
+            .require_pwa = app.config.requirePwa,
             .app_id = app_id,
             .origin = origin,
             .app_url = url,
@@ -269,6 +271,7 @@ fn attachAndRequeue(self: *Daemon, pl: *PendingLaunch, target_id: []const u8) vo
 }
 
 pub fn sendCreateTarget(self: *Daemon, pl: *PendingLaunch) !void {
+    if (pl.require_pwa) return error.StandaloneAppWindowRequired;
     const CreateParams = struct { url: []const u8, newWindow: bool = true };
     pl.stage = .create_target;
     pl.used_pwa = false;
@@ -291,11 +294,23 @@ pub fn sendAttachTarget(self: *Daemon, pl: *PendingLaunch, tid_raw: []const u8) 
     );
 }
 
-pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const u8) void {
-    const Reply = struct {
-        result: struct { targetId: []const u8 = "", sessionId: []const u8 = "" } = .{},
-        @"error": ?cdp.CdpErrorDetail = null,
+fn launchInstalled(self: *Daemon, pl: *PendingLaunch) void {
+    const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch {
+        self.failPendingLaunch(pl, "oom", "OutOfMemory");
+        return;
     };
+    defer self.allocator.free(manifest_id);
+    pl.stage = .pwa_launch_retry;
+    pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
+        .manifestId = manifest_id,
+        .url = pl.app_url,
+    }) catch return fallBackToTarget(self, pl);
+    requeue(self, pl);
+}
+
+pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const u8) void {
+    const Result = struct { targetId: []const u8 = "", sessionId: []const u8 = "" };
+    const Reply = cdp.CdpResponse(Result);
     const parsed = std.json.parseFromSlice(Reply, self.allocator, raw_json, .{
         .ignore_unknown_fields = true,
     }) catch {
@@ -303,7 +318,7 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
         return;
     };
     defer parsed.deinit();
-    const result = parsed.value.result;
+    const result = parsed.value.result orelse Result{};
 
     const has_err = (parsed.value.@"error" != null);
     if (has_err) {
@@ -313,6 +328,9 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
 
     switch (pl.stage) {
         .pwa_launch_try => {
+            // Strict launches set standalone mode first, even for an existing
+            // installation whose saved display preference may have changed.
+            if (pl.require_pwa and !has_err) return launchInstalled(self, pl);
             if (!has_err and result.targetId.len > 0) {
                 pl.used_pwa = true;
                 return attachAndRequeue(self, pl, result.targetId);
@@ -322,15 +340,10 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
                 return;
             };
             defer self.allocator.free(manifest_id);
-            const install_url = std.fmt.allocPrint(self.allocator, "{s}/", .{std.mem.trimEnd(u8, pl.origin, "/")}) catch {
-                self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                return;
-            };
-            defer self.allocator.free(install_url);
             pl.stage = .pwa_install;
             pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.InstallParams, "PWA.install", null, .{
                 .manifestId = manifest_id,
-                .installUrlOrBundleUrl = install_url,
+                .installUrlOrBundleUrl = manifest_id,
             }) catch return fallBackToTarget(self, pl);
             requeue(self, pl);
         },
@@ -356,17 +369,8 @@ pub fn advancePendingLaunch(self: *Daemon, pl: *PendingLaunch, raw_json: []const
             if (has_err) {
                 log_mod.logger.warn("[daemon:{s}] PWA.changeAppUserSettings(standalone) failed; window identity will not be reported", .{pl.app_slug});
             }
-            const manifest_id = pwa.manifestIdFor(self.allocator, pl.origin) catch {
-                self.failPendingLaunch(pl, "oom", "OutOfMemory");
-                return;
-            };
-            defer self.allocator.free(manifest_id);
-            pl.stage = .pwa_launch_retry;
-            pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
-                .manifestId = manifest_id,
-                .url = pl.app_url,
-            }) catch return fallBackToTarget(self, pl);
-            requeue(self, pl);
+            if (has_err and pl.require_pwa) return self.failPendingLaunch(pl, "window_open_failed", "StandaloneModeUnavailable");
+            launchInstalled(self, pl);
         },
         .pwa_launch_retry => {
             if (!has_err and result.targetId.len > 0) {
@@ -513,35 +517,27 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
+    var transferred = false;
+    errdefer if (!transferred) self.allocator.free(owned_tid);
     const owned_sid = self.allocator.dupe(u8, sid) catch {
-        self.allocator.free(owned_tid);
         if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
-    const owned_ik: ?[]u8 = if (pl.instance_key) |k|
-        (self.allocator.dupe(u8, k) catch null)
-    else
-        null;
+    errdefer if (!transferred) self.allocator.free(owned_sid);
+    const owned_ik: ?[]u8 = if (pl.instance_key) |k| self.allocator.dupe(u8, k) catch null else null;
+    errdefer if (!transferred) if (owned_ik) |k| self.allocator.free(k);
     const owned_win_id: ?[]u8 = self.computeWindowIdentity(pl);
-    var win_id_transferred = false;
-    defer if (!win_id_transferred) {
-        if (owned_win_id) |w| self.allocator.free(w);
-    };
+    errdefer if (!transferred) if (owned_win_id) |w| self.allocator.free(w);
     const map_tid = self.allocator.dupe(u8, tid) catch {
-        self.allocator.free(owned_tid);
-        self.allocator.free(owned_sid);
-        if (owned_ik) |k| self.allocator.free(k);
         if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
+    errdefer if (!transferred) self.allocator.free(map_tid);
     const map_slug = self.allocator.dupe(u8, app.slug) catch {
-        self.allocator.free(map_tid);
-        self.allocator.free(owned_tid);
-        self.allocator.free(owned_sid);
-        if (owned_ik) |k| self.allocator.free(k);
         if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
+    errdefer if (!transferred) self.allocator.free(map_slug);
 
     app.targets.append(self.allocator, .{
         .target_id = owned_tid,
@@ -550,15 +546,10 @@ pub fn finishPendingLaunch(self: *Daemon, pl: *PendingLaunch) void {
         .window_identity = owned_win_id,
         .grant_scope = pl.grant_scope,
     }) catch {
-        self.allocator.free(map_tid);
-        self.allocator.free(map_slug);
-        self.allocator.free(owned_tid);
-        self.allocator.free(owned_sid);
-        if (owned_ik) |k| self.allocator.free(k);
         if (pl.client.connected()) self.writeError(pl.client, "oom", "OutOfMemory");
         return;
     };
-    win_id_transferred = true;
+    transferred = true;
     grants_transferred = true;
     self.target_to_slug.put(map_tid, map_slug) catch {};
     self.idle_timer.onWindowOpened();
@@ -783,13 +774,19 @@ fn startPendingLaunch(
     pl.grant_scope = grant_scope;
 
     send: {
-        if (app.config.pwa) {
+        if (app.config.pwa or pl.require_pwa) {
             if (pwa.manifestIdFor(a, app.origin)) |manifest_id| {
                 pl.stage = .pwa_launch_try;
-                pl.pending_cdp_id = self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
-                    .manifestId = manifest_id,
-                    .url = app_url,
-                }) catch |err| return .{ .code = "window_open_failed", .msg = @errorName(err) };
+                pl.pending_cdp_id = (if (pl.require_pwa)
+                    self.cdp.sendAsyncTyped(pwa.ChangeAppUserSettingsParams, "PWA.changeAppUserSettings", null, .{
+                        .manifestId = manifest_id,
+                        .displayMode = .standalone,
+                    })
+                else
+                    self.cdp.sendAsyncTyped(pwa.LaunchParams, "PWA.launch", null, .{
+                        .manifestId = manifest_id,
+                        .url = app_url,
+                    })) catch |err| return .{ .code = "window_open_failed", .msg = @errorName(err) };
                 break :send;
             } else |_| {}
         }

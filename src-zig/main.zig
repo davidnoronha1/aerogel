@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const config_mod = @import("config.zig");
 const app_mod = @import("app.zig");
 const path_util = @import("util/path.zig");
@@ -58,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     var working_dir: ?[]const u8 = null;
     var browser_wrapper: ?[]const u8 = null;
     var build_package: ?[]const u8 = null;
+    var frontend_dir: ?[]const u8 = null;
     var aerogel_binary: ?[]const u8 = null;
     var auto_run_override: ?[]const u8 = null;
     var ignore_files: std.ArrayList([]const u8) = .empty;
@@ -77,6 +77,8 @@ pub fn main(init: std.process.Init) !void {
             browser_wrapper = v orelse return error.MissingBrowserWrapperArgument;
         } else if (cli_args.value(&args_iter, a, &.{"--buildPackage"})) |v| {
             build_package = v orelse build_package;
+        } else if (cli_args.value(&args_iter, a, &.{ "--appDirectory", "--app-directory" })) |v| {
+            frontend_dir = v orelse return error.MissingArg;
         } else if (cli_args.value(&args_iter, a, &.{"--aerogelBinary"})) |v| {
             aerogel_binary = v orelse aerogel_binary;
         } else if (cli_args.value(&args_iter, a, &.{ "--ignoreFile", "--ignore" })) |v| {
@@ -104,6 +106,12 @@ pub fn main(init: std.process.Init) !void {
         defer app.deinit();
         try app.run();
         return;
+    }
+
+    const pack = @import("packager/pack.zig");
+    if (frontend_dir) |dir| {
+        if (config_path != null or variant != null) return error.ConflictingPackageOptions;
+        return pack.attachFrontend(init, aerogel_binary, working_dir, dir, build_package orelse return error.MissingArg, ignore_files.items);
     }
 
     if (config_path == null) config_path = config_mod.findDefaultName(init.io, working_dir);
@@ -136,17 +144,13 @@ pub fn main(init: std.process.Init) !void {
             log_mod.logger.err("Config missing appDirectory for packaging", .{});
             return error.MissingConfig;
         };
-        const pack = @import("packager/pack.zig");
-        const lib = if (cfg.loadLibrary) |ll| if (ll.len > 0) ll[0] else null else null;
-        if (lib == null) {
-            log_mod.logger.err("Config missing loadLibrary for packaging", .{});
-            return error.MissingConfig;
-        }
+        const libs = cfg.loadLibrary orelse &.{};
 
-        const resolved_lib = try config_mod.pathIn(arena, working_dir, lib.?);
+        const resolved_libs = try arena.alloc([]const u8, libs.len);
+        for (libs, 0..) |lib, i| resolved_libs[i] = try config_mod.pathIn(arena, working_dir, lib);
         const resolved_app_dir = try config_mod.pathIn(arena, working_dir, app_dir);
 
-        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_lib, resolved_app_dir, cfg_text, out, ignore_files.items, false);
+        try pack.createPackage(allocator, init.io, init.environ_map, bin, resolved_libs, resolved_app_dir, cfg_text, out, ignore_files.items, false);
         log_mod.logger.info("Package written to {s}", .{out});
         return;
     }
@@ -236,14 +240,14 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
 fn runInstallPwaCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytype) !void {
     var opts: pwa_install.Options = .{};
     while (args_iter.next()) |a| {
-        if (std.mem.eql(u8, a, "--dir")) {
-            opts.dir = args_iter.next();
-        } else if (std.mem.eql(u8, a, "--port")) {
-            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
-        } else if (std.mem.eql(u8, a, "--profile")) {
-            opts.profile = args_iter.next();
-        } else if (std.mem.eql(u8, a, "--browser")) {
-            opts.browser = args_iter.next();
+        if (cli_args.value(args_iter, a, &.{"--dir"})) |v| {
+            opts.dir = v;
+        } else if (cli_args.value(args_iter, a, &.{"--port"})) |v| {
+            if (v) |s| opts.port = try std.fmt.parseInt(u16, s, 10);
+        } else if (cli_args.value(args_iter, a, &.{"--profile"})) |v| {
+            opts.profile = v;
+        } else if (cli_args.value(args_iter, a, &.{"--browser"})) |v| {
+            opts.browser = v;
         } else if (std.mem.eql(u8, a, "--uninstall")) {
             opts.uninstall = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -261,16 +265,16 @@ fn runAppCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: anytyp
     const web_app = @import("web_app.zig");
     var opts: web_app.Options = .{};
     while (args_iter.next()) |a| {
-        if (std.mem.eql(u8, a, "--dir")) {
-            opts.dir = args_iter.next();
-        } else if (std.mem.eql(u8, a, "--port")) {
-            if (args_iter.next()) |v| opts.port = try std.fmt.parseInt(u16, v, 10);
-        } else if (std.mem.eql(u8, a, "--profile")) {
-            opts.profile = args_iter.next();
-        } else if (std.mem.eql(u8, a, "--file")) {
-            opts.file = args_iter.next();
-        } else if (std.mem.eql(u8, a, "--browser")) {
-            opts.browser = args_iter.next();
+        if (cli_args.value(args_iter, a, &.{"--dir"})) |v| {
+            opts.dir = v;
+        } else if (cli_args.value(args_iter, a, &.{"--port"})) |v| {
+            if (v) |s| opts.port = try std.fmt.parseInt(u16, s, 10);
+        } else if (cli_args.value(args_iter, a, &.{"--profile"})) |v| {
+            opts.profile = v;
+        } else if (cli_args.value(args_iter, a, &.{"--file"})) |v| {
+            opts.file = v;
+        } else if (cli_args.value(args_iter, a, &.{"--browser"})) |v| {
+            opts.browser = v;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             std.debug.print("{s}", .{app_usage});
             return;
@@ -397,6 +401,7 @@ fn printUsage() void {
         \\  --browser-wrapper <cmd> run the browser through this argv wrapper (overrides AEROGEL_BROWSER_WRAPPER)
         \\  --browser-args <str>   extra browser arguments appended after aerogel's own (overrides AEROGEL_BROWSER_ARGS)
         \\  --autoRun <cmd>        command to run in background on startup (uses user's $PATH)
+        \\  --appDirectory <dir>       Attach assets to a configured host without JSON, gzip or UPX
         \\  --buildPackage <out>   build self-extracting package (needs --aerogelBinary)
         \\  --aerogelBinary <path> host binary to prepend for --buildPackage
         \\  --ignoreFile <glob>    ignore pattern for --buildPackage (alias: --ignore)

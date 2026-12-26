@@ -9,9 +9,13 @@
 
 const builtin = @import("builtin");
 
-const impl = switch (builtin.os.tag) {
-    .linux => @import("linux/sandbox.zig"),
-    else => @import("none/sandbox.zig"),
+const impl = if (builtin.os.tag == .linux) @import("linux/sandbox.zig") else struct {
+    pub fn abiVersion() i32 {
+        return -1;
+    }
+    pub fn apply(_: Policy) !Outcome {
+        return .unsupported_os;
+    }
 };
 
 /// What the sandbox should allow. Paths must be absolute.

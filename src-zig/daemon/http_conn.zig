@@ -37,8 +37,6 @@ const platform = @import("../platform/platform.zig");
 const server_mod = @import("../server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
 const files_mod = @import("../files/grants.zig");
-const socket_mod = @import("../net/socket.zig");
-const compress_mod = @import("../util/compress.zig");
 const log_mod = @import("../util/log.zig");
 const worker_mod = @import("worker.zig");
 
@@ -658,7 +656,6 @@ pub const Engine = struct {
             .query = if (path_end < raw_url.len) raw_url[path_end + 1 ..] else "",
             .headers = http_req.head_buffer,
             .body = c.body.items,
-            .body_deferred = c.upload_candidate,
             .http = &http_req,
         };
         var res = server_mod.Response{
@@ -879,9 +876,3 @@ fn responseAllowsReuse(head: []const u8) bool {
     }
     return delimited;
 }
-
-// ---------------------------------------------------------------------------
-// Test harness: a poll loop around one Engine on its own thread.
-// ---------------------------------------------------------------------------
-
-const EventLoop = @import("../server/event_loop.zig").EventLoop;

@@ -39,7 +39,6 @@ pub const Worker = struct {
     lock: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     queue_head: ?*Job = null,
-    queue_tail: ?*Job = null,
     done_head: ?*Job = null,
     done_tail: ?*Job = null,
     thread: ?std.Thread = null,
@@ -82,7 +81,6 @@ pub const Worker = struct {
         }
         job.next = at;
         if (prev) |p| p.next = job else self.queue_head = job;
-        if (at == null) self.queue_tail = job;
     }
 
     /// Take every finished job, oldest first, as a linked list via `next`.
@@ -121,7 +119,6 @@ pub const Worker = struct {
         while (true) {
             if (self.queue_head) |job| {
                 self.queue_head = job.next;
-                if (self.queue_head == null) self.queue_tail = null;
                 job.next = null;
                 self.lock.unlock(self.io);
 

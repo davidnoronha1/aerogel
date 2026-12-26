@@ -8,9 +8,10 @@ const config_mod = @import("config.zig");
 const log_mod = @import("util/log.zig");
 const native_mod = @import("native.zig");
 const app_core = @import("app_core.zig");
-const NativeCapability = native_mod.NativeCapability;
+const wrapper_mod = @import("browser/wrapper.zig");
 const bridge_mod = @import("bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
+const Outbox = @import("bridge/outbox.zig").Outbox;
 const server_mod = @import("server/bridge_http_server.zig");
 const BridgeHttpServer = server_mod.BridgeHttpServer;
 const package_mod = @import("packager/package.zig");
@@ -57,6 +58,55 @@ pub const Options = struct {
     /// Files compiled into this program, which the file server then serves
     /// instead of `config.appDirectory`. They must outlive the app.
     assets: ?[]const server_mod.Asset = null,
+    /// Watch `index.html` in `config.appDirectory` (when serving from disk) and
+    /// send `aerogel.reload` whenever it changes. Also disables HTTP caching.
+    watch_ui: bool = false,
+};
+
+const UiWatcher = struct {
+    io: std.Io,
+    index_path: []u8,
+    outbox: *Outbox,
+    next_check: i64,
+    last_mtime: ?i96 = null,
+    last_size: ?u64 = null,
+
+    const interval_ms: i64 = 250;
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, outbox: *Outbox, now: i64) !UiWatcher {
+        return .{
+            .io = io,
+            .index_path = try std.fs.path.join(allocator, &.{ dir, "index.html" }),
+            .outbox = outbox,
+            .next_check = now + interval_ms,
+        };
+    }
+
+    fn deinit(self: *UiWatcher, allocator: std.mem.Allocator) void {
+        allocator.free(self.index_path);
+    }
+
+    pub fn deadline(self: *const UiWatcher) ?i64 {
+        return self.next_check;
+    }
+
+    pub fn step(self: *UiWatcher, _: []const platform.event.PollFd, now: i64) void {
+        if (now < self.next_check) return;
+        self.next_check = now + interval_ms;
+        const file = std.Io.Dir.cwd().openFile(self.io, self.index_path, .{}) catch return;
+        defer file.close(self.io);
+        const st = file.stat(self.io) catch return;
+        if (self.last_mtime) |prev_mtime| {
+            if (st.mtime.nanoseconds != prev_mtime or st.size != self.last_size.?) {
+                self.last_mtime = st.mtime.nanoseconds;
+                self.last_size = st.size;
+                self.outbox.sendEvent("aerogel.reload", .{});
+            }
+            return;
+        }
+        self.last_mtime = st.mtime.nanoseconds;
+        self.last_size = st.size;
+    }
 };
 
 pub const App = struct {
@@ -74,7 +124,8 @@ pub const App = struct {
     browser_data_dir: ?[]const u8 = null,
 
     package: ?PackageReader = null,
-    native_cap: ?NativeCapability = null,
+    /// Owned only until handed off to `daemon` in `init()`.
+    native_caps: native_mod.LibraryList,
     daemon: ?*Daemon = null,
     hosted_app: ?*DaemonApp = null,
     /// Borrowed pointers into `hosted_app` (owned by `daemon`).
@@ -83,6 +134,7 @@ pub const App = struct {
     bridge: ?*BridgeServer = null,
     server: ?*BridgeHttpServer = null,
     capabilities: ?*capability_mod.Capabilities = null,
+    ui_watcher: ?*UiWatcher = null,
     auto_run_child: ?std.process.Child = null,
     install_target_config: ?*Config = null,
 
@@ -100,6 +152,7 @@ pub const App = struct {
             .io = io,
             .environ_map = process_init.environ_map,
             .config = .{},
+            .native_caps = native_mod.LibraryList.init(allocator),
         };
         errdefer self.deinit();
 
@@ -206,21 +259,17 @@ pub const App = struct {
         std.Io.Dir.cwd().createDirPath(io, data_dir) catch {};
         self.browser_data_dir = data_dir;
 
-        // 5. Resolve and load the native library.
-        var native_lib_path: ?[]const u8 = null;
-        if (self.package) |*pkg| {
-            if (pkg.extractNativeLibToTempFile(io, process_init.environ_map)) |path| {
-                native_lib_path = path;
-            } else |err| {
-                log_mod.logger.warn("Failed to extract native lib from package: {any}", .{err});
-            }
-        } else if (self.config.loadLibrary) |libs| {
-            if (libs.len > 0) native_lib_path = libs[0];
-        }
-
+        // 5. Resolve and load the native libraries.
         const label = self.config.appId orelse "app";
-        if (native_lib_path) |nlp| {
-            self.native_cap = try app_core.loadNativeFrom(allocator, io, label, self.working_dir orelse ".", nlp);
+        if (self.package) |*pkg| {
+            const paths = pkg.extractNativeLibs(io, process_init.environ_map) catch |err| blk: {
+                log_mod.logger.warn("Failed to extract native libs from package: {any}", .{err});
+                break :blk @as([][]const u8, &.{});
+            };
+            defer allocator.free(paths);
+            self.native_caps = try app_core.loadAllNativesFrom(allocator, io, label, self.working_dir orelse ".", paths);
+        } else if (self.config.loadLibrary) |libs| {
+            self.native_caps = try app_core.loadAllNativesFrom(allocator, io, label, self.working_dir orelse ".", libs);
         } else {
             log_mod.logger.warn("No native library specified, only launching browser.", .{});
         }
@@ -262,7 +311,7 @@ pub const App = struct {
 
         const services = try app_core.createServices(allocator, io, .{
             .label = label,
-            .native = if (self.native_cap) |*nc| nc else null,
+            .natives = self.native_caps.items,
             .origin = self.origin.?,
             .config = &self.config,
             .base_dir = self.working_dir orelse ".",
@@ -290,12 +339,12 @@ pub const App = struct {
             .ws_url = ws_url,
             .working_dir = self.working_dir orelse ".",
             .config = self.config,
-            .native_cap = self.native_cap,
+            .native_caps = self.native_caps,
             .services = services,
         });
         // Ownership transferred to `daemon`.
         self.config = .{};
-        self.native_cap = null;
+        self.native_caps = native_mod.LibraryList.init(allocator);
         self.hosted_app = hosted;
         self.files = hosted.files;
         self.builtin_fs = hosted.builtin_fs;
@@ -309,6 +358,17 @@ pub const App = struct {
                 .outbox = &hosted.bridge.outbox,
             });
             hosted.bridge.capabilities = self.capabilities;
+        }
+
+        if (options.watch_ui and hosted.sub_server.assets == .disk and process_init.environ_map.get("AEROGEL_DEV_URL") == null) {
+            hosted.sub_server.no_cache = true;
+            hosted.sub_server.compress_assets = false;
+            const watcher = try allocator.create(UiWatcher);
+            errdefer allocator.destroy(watcher);
+            watcher.* = try UiWatcher.init(allocator, io, hosted.sub_server.assets.disk, &hosted.bridge.outbox, daemon.loop.tasks.now());
+            errdefer watcher.deinit(allocator);
+            try daemon.loop.tasks.add(.init(watcher));
+            self.ui_watcher = watcher;
         }
 
         log_mod.logger.info("Starting app {s} on port {d} (daemon single-app mode)", .{
@@ -381,10 +441,10 @@ pub const App = struct {
         log_mod.logger.info("Auto-running startup command: {s}", .{cmd});
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const auto_argv = parseCommandArgs(arena.allocator(), cmd) catch |err| {
+        const auto_argv = (wrapper_mod.parse(arena.allocator(), cmd, .args) catch |err| {
             log_mod.logger.err("Failed to parse autoRun command '{s}': {any}", .{ cmd, err });
             return;
-        };
+        }) orelse return;
         if (auto_argv.len == 0) return;
         if (std.process.spawn(self.io, .{
             .argv = auto_argv,
@@ -489,6 +549,17 @@ pub const App = struct {
         const token = if (opts.token) |t| t.* else platform.random.hex16();
         server.page_token = token;
         var options = try window.options(server.port, &token);
+        if (process_init.environ_map.get("AEROGEL_DEV_URL")) |dev_url| {
+            const dev = std.mem.trimEnd(u8, dev_url, "/");
+            const bridge_secret: []const u8 = if (self.bridge) |b| &b.secret else "";
+            try notifyDevServer(self.allocator, self.io, dev, self.origin.?, bridge_secret);
+            options.url = try std.fmt.allocPrint(process_init.arena.allocator(), "{s}{s}{s}{s}", .{
+                dev,
+                window.path,
+                if (opts.token != null) @as([]const u8, "?k=") else "",
+                if (opts.token) |t| t else "",
+            });
+        }
         if (opts.browser_args) |args| options.browser_args = args;
         try server.useFirst(self, desktopIndex);
         self.desktop_window = window;
@@ -547,6 +618,11 @@ pub const App = struct {
             d.deinit();
             self.daemon = null;
         }
+        if (self.ui_watcher) |w| {
+            w.deinit(self.allocator);
+            self.allocator.destroy(w);
+            self.ui_watcher = null;
+        }
         self.hosted_app = null;
         self.files = null;
         self.builtin_fs = null;
@@ -559,8 +635,7 @@ pub const App = struct {
         }
         self.auto_run_child = null;
 
-        if (self.native_cap) |*nat| nat.deinit();
-        self.native_cap = null;
+        native_mod.deinitAll(&self.native_caps);
         if (self.package) |*pkg| pkg.deinit();
         self.package = null;
         if (self.install_target_config) |cfg| {
@@ -598,45 +673,24 @@ pub const App = struct {
     }
 };
 
-fn parseCommandArgs(arena: std.mem.Allocator, cmd: []const u8) ![][]const u8 {
-    var args: std.ArrayList([]const u8) = .empty;
-    var token: std.ArrayList(u8) = .empty;
+fn notifyDevServer(allocator: std.mem.Allocator, io: std.Io, dev_url: []const u8, origin: []const u8, token: []const u8) !void {
+    const uri_str = try std.fmt.allocPrint(allocator, "{s}/__aerogel_ready", .{dev_url});
+    defer allocator.free(uri_str);
+    const body = try std.json.Stringify.valueAlloc(allocator, .{ .origin = origin, .token = token }, .{});
+    defer allocator.free(body);
 
-    var i: usize = 0;
-    while (i < cmd.len) {
-        while (i < cmd.len and std.ascii.isWhitespace(cmd[i])) : (i += 1) {}
-        if (i >= cmd.len) break;
-
-        token.clearRetainingCapacity();
-
-        while (i < cmd.len) {
-            const c = cmd[i];
-            if (std.ascii.isWhitespace(c)) {
-                break;
-            } else if (c == '"' or c == '\'') {
-                const quote = c;
-                i += 1;
-                while (i < cmd.len and cmd[i] != quote) : (i += 1) {
-                    if (cmd[i] == '\\' and i + 1 < cmd.len) i += 1;
-                    try token.append(arena, cmd[i]);
-                }
-                if (i < cmd.len and cmd[i] == quote) {
-                    i += 1;
-                }
-            } else if (c == '\\' and i + 1 < cmd.len) {
-                i += 1;
-                try token.append(arena, cmd[i]);
-                i += 1;
-            } else {
-                try token.append(arena, c);
-                i += 1;
-            }
-        }
-
-        if (token.items.len > 0) {
-            try args.append(arena, try arena.dupe(u8, token.items));
-        }
-    }
-
-    return args.items;
+    var http_client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer http_client.deinit();
+    var request = try http_client.request(.POST, try std.Uri.parse(uri_str), .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .accept_encoding = .omit,
+        },
+    });
+    defer request.deinit();
+    try request.sendBodyComplete(body);
+    const response = try request.receiveHead(&.{});
+    if (response.head.status != .ok) return error.DevServerRejected;
 }

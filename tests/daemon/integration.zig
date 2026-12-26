@@ -59,12 +59,13 @@ fn makeTestDaemonApp(
         .ws_url = ws_url,
         .working_dir = working_dir,
         .config = .{},
+        .native_caps = @import("../../src-zig/native.zig").LibraryList.init(alloc),
         .files = fg,
         .bridge = undefined,
         .sub_server = undefined,
     };
 
-    const br = try BridgeServer.init(alloc, io, null, null);
+    const br = try BridgeServer.init(alloc, io, &.{}, null);
     errdefer br.deinit();
     br.files = fg;
     br.secret = platform.random.hex16();

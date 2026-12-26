@@ -2,8 +2,6 @@
 //!
 //! Kept free of OS sleep/clock calls so all transitions are directly unit-testable.
 
-const std = @import("std");
-
 pub const IdleTimer = struct {
     /// Idle timeout in milliseconds. `0` disables automatic idle exit.
     timeout_ms: u64,

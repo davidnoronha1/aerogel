@@ -14,6 +14,7 @@ const Tasks = @import("server/tasks.zig").Tasks;
 const Channels = @import("bridge/channels.zig").Channels;
 const Outbox = @import("bridge/outbox.zig").Outbox;
 const log_mod = @import("util/log.zig");
+const message = @import("protocol/message.zig");
 
 /// What a capability gets to work with. Valid until its `stop` returns.
 pub const Host = struct {
@@ -44,8 +45,15 @@ pub const Capability = struct {
         commands: []const []const u8,
         start: *const fn (ctx: *anyopaque, host: Host) anyerror!void,
         stop: *const fn (ctx: *anyopaque) void,
-        run: *const fn (ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror!void,
+        run: *const fn (ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror![]const u8,
     };
+
+    fn encodeResult(arena: std.mem.Allocator, result: anytype) ![]const u8 {
+        const R = @TypeOf(result);
+        if (R == void) return "null";
+        if (R == message.Raw) return result.text;
+        return std.json.Stringify.valueAlloc(arena, result, .{});
+    }
 
     /// `pointer` must outlive the app.
     ///
@@ -65,13 +73,23 @@ pub const Capability = struct {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 self.stop();
             }
-            fn run(ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror!void {
+            fn run(ctx: *anyopaque, command: usize, arena: std.mem.Allocator, input: std.json.Value) anyerror![]const u8 {
                 const self: *T = @ptrCast(@alignCast(ctx));
                 inline for (commands, 0..) |field, i| {
                     if (i == command) {
                         const Input = @FieldType(T.Command, field);
                         const value: Input = if (Input == void) {} else try std.json.parseFromValueLeaky(Input, arena, input, .{});
-                        return self.run(@unionInit(T.Command, field, value));
+                        const cmd = @unionInit(T.Command, field, value);
+                        const fn_info = @typeInfo(@TypeOf(T.run)).@"fn";
+                        if (comptime fn_info.param_types.len == 3) {
+                            const res = self.run(arena, cmd);
+                            const out = if (comptime @typeInfo(@TypeOf(res)) == .error_union) try res else res;
+                            return encodeResult(arena, out);
+                        } else {
+                            const res = self.run(cmd);
+                            const out = if (comptime @typeInfo(@TypeOf(res)) == .error_union) try res else res;
+                            return encodeResult(arena, out);
+                        }
                     }
                 }
                 unreachable;
@@ -139,7 +157,7 @@ pub const Capabilities = struct {
             return std.mem.concat(arena, u8, &.{ self.capability.name, ".", self.capability.vtable.commands[self.command] });
         }
 
-        pub fn call(self: Function, arena: std.mem.Allocator, input: std.json.Value) !void {
+        pub fn call(self: Function, arena: std.mem.Allocator, input: std.json.Value) ![]const u8 {
             return self.capability.vtable.run(self.capability.ctx, self.command, arena, input);
         }
     };

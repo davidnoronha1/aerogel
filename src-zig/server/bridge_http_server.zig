@@ -16,8 +16,7 @@ const bridge_mod = @import("../bridge/bridge.zig");
 const BridgeServer = bridge_mod.BridgeServer;
 const js_api = @import("../browser/js_api.zig");
 
-pub const arena_retain_limit: usize = 32 * 1024;
-const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
+pub const gzip_cache_max_bytes: usize = 4 * 1024 * 1024;
 const gzip_cache_max_entry_bytes: usize = 2 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -112,9 +111,6 @@ pub const Request = struct {
     query: []const u8,
     headers: []const u8,
     body: []const u8,
-    /// True when the server deferred body reading so a streaming middleware
-    /// (e.g. `PUT /_aerogel/file/<token>`) can consume `req.http` directly.
-    body_deferred: bool = false,
     /// Underlying std.http.Server request for advanced use.
     http: *std.http.Server.Request,
 
@@ -313,6 +309,10 @@ fn gzipInjected(allocator: std.mem.Allocator, html: []const u8, tag: ?[]const u8
 // ---------------------------------------------------------------------------
 
 pub const BridgeHttpServer = struct {
+    /// Set before serving. Short-lived local windows can skip per-request gzip.
+    compress_assets: bool = true,
+    /// Set before serving to send `Cache-Control: no-store` (e.g. dev UI reload).
+    no_cache: bool = false,
     allocator: std.mem.Allocator,
     io: std.Io,
     port: u16,
@@ -332,8 +332,6 @@ pub const BridgeHttpServer = struct {
     /// If set, HTML pages, which carry the bridge's token, are only served to
     /// requests with `?k=<page_token>`.
     page_token: ?[32]u8 = null,
-    arena_lock: std.Io.Mutex = .init,
-    cached_arena: ?std.heap.ArenaAllocator = null,
     gzip_cache_lock: std.Io.Mutex = .init,
     gzip_cache: std.StringHashMap(GzipCacheEntry),
     gzip_cache_bytes: usize = 0,
@@ -450,10 +448,6 @@ pub const BridgeHttpServer = struct {
         if (self.listener) |*l| l.close(self.io);
         if (self.shim) |s| s.deinit(self.allocator);
         if (self.html_injection) |h| self.allocator.free(h);
-        if (self.cached_arena) |*a| {
-            a.deinit();
-            self.cached_arena = null;
-        }
         self.clearGzipCache();
         self.gzip_cache.deinit();
         self.allocator.free(self.origin);
@@ -512,28 +506,6 @@ pub const BridgeHttpServer = struct {
         if (self.defaults_added) return;
         try self.use(self, staticMiddleware);
         self.defaults_added = true;
-    }
-
-    pub fn acquireRequestArena(self: *BridgeHttpServer) std.heap.ArenaAllocator {
-        self.arena_lock.lockUncancelable(self.io);
-        defer self.arena_lock.unlock(self.io);
-        if (self.cached_arena) |arena| {
-            self.cached_arena = null;
-            return arena;
-        }
-        return std.heap.ArenaAllocator.init(self.allocator);
-    }
-
-    pub fn releaseRequestArena(self: *BridgeHttpServer, arena: *std.heap.ArenaAllocator) void {
-        if (arena.queryCapacity() == 0) return;
-        _ = arena.reset(.{ .retain_with_limit = arena_retain_limit });
-        self.arena_lock.lockUncancelable(self.io);
-        const stored = if (self.cached_arena == null) blk: {
-            self.cached_arena = arena.*;
-            break :blk true;
-        } else false;
-        self.arena_lock.unlock(self.io);
-        if (!stored) arena.deinit();
     }
 
     /// The caller holds `gzip_cache_lock`, or is the only user left.
@@ -726,7 +698,7 @@ pub const BridgeHttpServer = struct {
             return next.run();
         }
 
-        const accept_gzip = req.acceptsGzip();
+        const accept_gzip = self.compress_assets and req.acceptsGzip();
 
         var rel_path: []const u8 = req.path;
         if (std.mem.startsWith(u8, rel_path, "/")) {
@@ -872,14 +844,6 @@ pub const BridgeHttpServer = struct {
         const n = file.readPositionalAll(self.io, html_data, 0) catch return false;
         if (n != st.size) return false;
 
-        if (compress) {
-            if (gzipInjected(self.allocator, html_data, self.html_injection)) |gz| {
-                defer self.allocator.free(gz);
-                self.storeGzipCache(abs_path, st.mtime.nanoseconds, st.size, gz);
-                try self.sendWithSecurityHeaders(res, "text/html", gz, "gzip");
-                return true;
-            }
-        }
         try self.sendHtml(res, req.raw_url, abs_path, html_data, false, is_head);
         return true;
     }
@@ -906,7 +870,7 @@ pub const BridgeHttpServer = struct {
         if (res.sent) return error.ResponseAlreadySent;
         res.sent = true;
 
-        var headers_buf: [5]std.http.Header = undefined;
+        var headers_buf: [6]std.http.Header = undefined;
         const hdrs = self.buildContentHeaders(&headers_buf, "text/html", null);
         var body_buf: [16 * 1024]u8 = undefined;
         var empty_buf: [0]u8 = .{};
@@ -936,7 +900,7 @@ pub const BridgeHttpServer = struct {
         return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ split.prefix, tag, split.suffix });
     }
 
-    fn buildContentHeaders(self: *BridgeHttpServer, headers: *[5]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
+    fn buildContentHeaders(self: *BridgeHttpServer, headers: *[6]std.http.Header, content_type: []const u8, encoding: ?[]const u8) []std.http.Header {
         var n: usize = 0;
         headers[n] = .{ .name = "Content-Type", .value = content_type };
         n += 1;
@@ -944,6 +908,10 @@ pub const BridgeHttpServer = struct {
         n += 1;
         headers[n] = .{ .name = "X-Frame-Options", .value = "SAMEORIGIN" };
         n += 1;
+        if (self.no_cache) {
+            headers[n] = .{ .name = "Cache-Control", .value = "no-store" };
+            n += 1;
+        }
         if (self.bridge) |b| if (b.permissions.csp) |csp| {
             headers[n] = .{ .name = "Content-Security-Policy", .value = csp };
             n += 1;
@@ -956,7 +924,7 @@ pub const BridgeHttpServer = struct {
     }
 
     pub fn sendWithSecurityHeaders(self: *BridgeHttpServer, res: *Response, content_type: []const u8, data: []const u8, encoding: ?[]const u8) !void {
-        var headers_buf: [5]std.http.Header = undefined;
+        var headers_buf: [6]std.http.Header = undefined;
         const hdrs = self.buildContentHeaders(&headers_buf, content_type, encoding);
         try res.sendWithHeaderSlice(200, data, hdrs);
     }
@@ -981,7 +949,7 @@ pub const BridgeHttpServer = struct {
         if (res.sent) return error.ResponseAlreadySent;
         res.sent = true;
 
-        var headers_buf: [5]std.http.Header = undefined;
+        var headers_buf: [6]std.http.Header = undefined;
         var empty_buf: [0]u8 = .{};
         var body = try res.http.respondStreaming(&empty_buf, .{
             .content_length = file_size,

@@ -165,17 +165,17 @@ pub fn createListenSocket(runtime_dir: []const u8) !ListenSocket {
     return error.NoFreeSocket;
 }
 
-/// Bind the widgets' control socket (datagrams, mode 0600), replacing a stale one.
+/// Bind and listen on the widgets' control socket (Unix stream, mode 0600), replacing a stale one.
 pub fn createControlSocket(path: []const u8) !linux.fd_t {
     const sa = try makeSockaddrUn(path);
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: linux.fd_t = @intCast(rc);
     errdefer _ = linux.close(fd);
     const old_umask = setUmask(0o177);
     defer _ = setUmask(old_umask);
     switch (linux.errno(linux.bind(fd, @ptrCast(&sa.addr), sa.len))) {
-        .SUCCESS => return fd,
+        .SUCCESS => {},
         .ADDRINUSE => {
             // Recover from crashes without stealing another proxy's socket or
             // removing unrelated files at a misconfigured path.
@@ -187,10 +187,11 @@ pub fn createControlSocket(path: []const u8) !linux.fd_t {
                 return error.AddressInUse;
             if (linux.errno(linux.unlink(name)) != .SUCCESS or
                 linux.errno(linux.bind(fd, @ptrCast(&sa.addr), sa.len)) != .SUCCESS) return error.BindFailed;
-            return fd;
         },
         else => return error.BindFailed,
     }
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) return error.ListenFailed;
+    return fd;
 }
 
 pub fn closeControlSocket(fd: linux.fd_t, path: []const u8) void {
@@ -297,6 +298,72 @@ pub const ProxyOptions = struct {
     log: bool,
     record_dir: ?[]const u8,
 };
+
+fn pumpDirection(
+    alloc: std.mem.Allocator,
+    opts: ProxyOptions,
+    c: *Client,
+    comptime c2s: bool,
+    after_ms: u64,
+    recv_buf: *[recv_buf_size]u8,
+    fd_buf: *[max_recv_fds]linux.fd_t,
+) void {
+    const fd = if (c2s) c.client_fd else c.upstream_fd;
+    const eof_flag = if (c2s) &c.client_eof else &c.upstream_eof;
+    const out = if (c2s) &c.c2s_out else &c.s2c_out;
+    const fds = if (c2s) &c.c2s_fds else &c.s2c_fds;
+    const rec_fd = if (c2s) c.recording.client_to_server else c.recording.server_to_client;
+    const tag = if (c2s) "c2s" else "s2c";
+
+    while (!c.dead and !eof_flag.* and
+        out.len() < max_queue_bytes and
+        fds.len() + max_recv_fds <= max_queue_fds and
+        (!c2s or c.translator.hold_buf.items.len < max_queue_bytes))
+    {
+        switch (socket.recvWithFds(fd, recv_buf, fd_buf)) {
+            .data => |d| {
+                if (rec_fd >= 0) writeAllFd(rec_fd, recv_buf[0..d.nbytes]);
+                if (d.nfds > 0) {
+                    if (c2s and opts.config.hasKeys()) {
+                        for (fd_buf[0..d.nfds]) |f| c.translator.keyer.offerFd(f);
+                    }
+                    fds.buf.appendSlice(alloc, fd_buf[0..d.nfds]) catch {
+                        closeFds(fd_buf[0..d.nfds]);
+                        c.dead = true;
+                        break;
+                    };
+                }
+                const res = if (c2s)
+                    c.translator.feedClient(recv_buf[0..d.nbytes], after_ms, &c.c2s_out.buf, &c.s2c_out.buf)
+                else
+                    c.translator.feedServer(recv_buf[0..d.nbytes], &c.s2c_out.buf);
+                res catch |err| {
+                    if (opts.log) logStderrFmt("[c{d}] {s} translate error: {s}", .{ c.id, tag, @errorName(err) });
+                    c.dead = true;
+                    break;
+                };
+            },
+            .would_block => break,
+            .eof => {
+                eof_flag.* = true;
+                if (c2s) c.translator.expireHold(after_ms, &c.c2s_out.buf, &c.s2c_out.buf) catch {
+                    c.dead = true;
+                };
+                break;
+            },
+            .truncated => {
+                if (opts.log) logStderrFmt("[c{d}] {s} MSG_CTRUNC", .{ c.id, tag });
+                c.dead = true;
+                break;
+            },
+            .err => |e| {
+                if (opts.log) logStderrFmt("[c{d}] {s} recv error: {s}", .{ c.id, tag, @tagName(e) });
+                c.dead = true;
+                break;
+            },
+        }
+    }
+}
 
 pub fn runProxy(alloc: std.mem.Allocator, opts: ProxyOptions) void {
     // Ignore SIGPIPE so broken clients never kill the proxy.
@@ -441,17 +508,48 @@ pub fn runProxy(alloc: std.mem.Allocator, opts: ProxyOptions) void {
 
         if (control_idx) |i| {
             if ((pfds.items[i].revents & linux.POLL.IN) != 0) {
-                var datagram: [config_mod.max_datagram]u8 = undefined;
+                var line_buf: [config_mod.max_datagram + 1]u8 = undefined;
                 for (0..64) |_| {
-                    var addr: linux.sockaddr.un = undefined;
-                    var len: linux.socklen_t = @sizeOf(linux.sockaddr.un);
-                    const rc = linux.recvfrom(control_fd, &datagram, datagram.len, linux.MSG.TRUNC, @ptrCast(&addr), &len);
+                    const rc = linux.accept4(control_fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
                     if (linux.errno(rc) != .SUCCESS) break;
-                    const can_reply = len > @offsetOf(linux.sockaddr.un, "path") and len <= @sizeOf(linux.sockaddr.un);
+                    const conn: linux.fd_t = @intCast(rc);
+                    defer _ = linux.close(conn);
+
+                    var got: usize = 0;
+                    var truncated = false;
+                    var pfd = [_]linux.pollfd{.{ .fd = conn, .events = linux.POLL.IN, .revents = 0 }};
+                    read_loop: while (true) {
+                        const prc = linux.poll(&pfd, 1, 200);
+                        if (linux.errno(prc) != .SUCCESS or prc == 0) break;
+                        const room = line_buf.len - got;
+                        if (room == 0) {
+                            truncated = true;
+                            break;
+                        }
+                        const nrc = linux.read(conn, line_buf[got..].ptr, room);
+                        switch (linux.errno(nrc)) {
+                            .SUCCESS => {
+                                if (nrc == 0) break;
+                                got += nrc;
+                                if (std.mem.indexOfScalar(u8, line_buf[0..got], '\n') != null) break :read_loop;
+                            },
+                            .AGAIN, .INTR => continue,
+                            else => break :read_loop,
+                        }
+                    }
+                    if (got == 0) continue;
+                    const end = std.mem.indexOfScalar(u8, line_buf[0..got], '\n') orelse got;
+                    const msg = std.mem.trimEnd(u8, line_buf[0..end], "\r");
                     var arena = std.heap.ArenaAllocator.init(alloc);
                     defer arena.deinit();
-                    const reply = control(arena.allocator(), datagram[0..@min(rc, datagram.len)], rc > datagram.len, can_reply, opts, clients.items) catch break orelse continue;
-                    if (can_reply) _ = linux.sendto(control_fd, reply.ptr, reply.len, 0, @ptrCast(&addr), len);
+                    const reply = control(arena.allocator(), msg, truncated or end > config_mod.max_datagram, true, opts, clients.items) catch break orelse continue;
+                    var off: usize = 0;
+                    while (off < reply.len) {
+                        const w = linux.sendto(conn, reply[off..].ptr, reply.len - off, linux.MSG.NOSIGNAL, null, 0);
+                        if (linux.errno(w) != .SUCCESS or w == 0) break;
+                        off += w;
+                    }
+                    _ = linux.sendto(conn, "\n", 1, linux.MSG.NOSIGNAL, null, 0);
                 }
             }
         }
@@ -474,91 +572,12 @@ pub fn runProxy(alloc: std.mem.Allocator, opts: ProxyOptions) void {
 
             // Client -> proxy -> upstream
             if ((c_rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0 and !c.client_eof) {
-                while (!c.dead and !c.client_eof and
-                    c.c2s_out.len() < max_queue_bytes and
-                    c.c2s_fds.len() + max_recv_fds <= max_queue_fds and
-                    c.translator.hold_buf.items.len < max_queue_bytes)
-                {
-                    switch (socket.recvWithFds(c.client_fd, &recv_buf, &fd_buf)) {
-                        .data => |d| {
-                            if (c.recording.client_to_server >= 0) writeAllFd(c.recording.client_to_server, recv_buf[0..d.nbytes]);
-                            if (d.nfds > 0) {
-                                if (opts.config.hasKeys()) {
-                                    for (fd_buf[0..d.nfds]) |f| c.translator.keyer.offerFd(f);
-                                }
-                                c.c2s_fds.buf.appendSlice(alloc, fd_buf[0..d.nfds]) catch {
-                                    closeFds(fd_buf[0..d.nfds]);
-                                    c.dead = true;
-                                    break;
-                                };
-                            }
-                            c.translator.feedClient(recv_buf[0..d.nbytes], after_ms, &c.c2s_out.buf, &c.s2c_out.buf) catch |err| {
-                                if (opts.log) logStderrFmt("[c{d}] c2s translate error: {s}", .{ c.id, @errorName(err) });
-                                c.dead = true;
-                                break;
-                            };
-                        },
-                        .would_block => break,
-                        .eof => {
-                            c.client_eof = true;
-                            c.translator.expireHold(after_ms, &c.c2s_out.buf, &c.s2c_out.buf) catch {
-                                c.dead = true;
-                            };
-                            break;
-                        },
-                        .truncated => {
-                            if (opts.log) logStderrFmt("[c{d}] c2s MSG_CTRUNC", .{c.id});
-                            c.dead = true;
-                            break;
-                        },
-                        .err => |e| {
-                            if (opts.log) logStderrFmt("[c{d}] c2s recv error: {s}", .{ c.id, @tagName(e) });
-                            c.dead = true;
-                            break;
-                        },
-                    }
-                }
+                pumpDirection(alloc, opts, c, true, after_ms, &recv_buf, &fd_buf);
             }
 
             // Upstream -> proxy -> client
             if (!c.dead and (u_rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0 and !c.upstream_eof) {
-                while (!c.dead and !c.upstream_eof and
-                    c.s2c_out.len() < max_queue_bytes and
-                    c.s2c_fds.len() + max_recv_fds <= max_queue_fds)
-                {
-                    switch (socket.recvWithFds(c.upstream_fd, &recv_buf, &fd_buf)) {
-                        .data => |d| {
-                            if (c.recording.server_to_client >= 0) writeAllFd(c.recording.server_to_client, recv_buf[0..d.nbytes]);
-                            if (d.nfds > 0) {
-                                c.s2c_fds.buf.appendSlice(alloc, fd_buf[0..d.nfds]) catch {
-                                    closeFds(fd_buf[0..d.nfds]);
-                                    c.dead = true;
-                                    break;
-                                };
-                            }
-                            c.translator.feedServer(recv_buf[0..d.nbytes], &c.s2c_out.buf) catch |err| {
-                                if (opts.log) logStderrFmt("[c{d}] s2c translate error: {s}", .{ c.id, @errorName(err) });
-                                c.dead = true;
-                                break;
-                            };
-                        },
-                        .would_block => break,
-                        .eof => {
-                            c.upstream_eof = true;
-                            break;
-                        },
-                        .truncated => {
-                            if (opts.log) logStderrFmt("[c{d}] s2c MSG_CTRUNC", .{c.id});
-                            c.dead = true;
-                            break;
-                        },
-                        .err => |e| {
-                            if (opts.log) logStderrFmt("[c{d}] s2c recv error: {s}", .{ c.id, @tagName(e) });
-                            c.dead = true;
-                            break;
-                        },
-                    }
-                }
+                pumpDirection(alloc, opts, c, false, after_ms, &recv_buf, &fd_buf);
             }
 
             // Flush outgoing queues (including newly queued data).

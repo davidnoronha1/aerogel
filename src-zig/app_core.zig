@@ -37,6 +37,23 @@ pub fn loadNativeFrom(allocator: std.mem.Allocator, io: std.Io, label: []const u
     };
 }
 
+/// Load every path, in order. A library that fails to load is logged and left
+/// out; function ids span the ones that did load, in this order.
+pub fn loadAllNativesFrom(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    label: []const u8,
+    base_dir: []const u8,
+    paths: []const []const u8,
+) !native_mod.LibraryList {
+    var list = native_mod.LibraryList.init(allocator);
+    errdefer native_mod.deinitAll(&list);
+    for (paths) |path| {
+        if (try loadNativeFrom(allocator, io, label, base_dir, path)) |cap| try list.append(cap);
+    }
+    return list;
+}
+
 /// What stands behind an app's pages. The host owns all of it, and frees the
 /// server first, then the bridge, `builtin_fs` and the grants.
 pub const Services = struct {
@@ -50,8 +67,9 @@ pub const Services = struct {
 
 pub const ServicesOptions = struct {
     label: []const u8,
-    /// Must stay at this address while the bridge lives.
-    native: ?*NativeCapability,
+    /// The app's loaded libraries, in load order. Must stay at these addresses
+    /// while the bridge lives.
+    natives: []NativeCapability,
     origin: []const u8,
     config: *const Config,
     /// Relative `builtinFs` roots resolve against this.
@@ -69,7 +87,7 @@ pub const ServicesOptions = struct {
 pub fn createServices(allocator: std.mem.Allocator, io: std.Io, options: ServicesOptions) !Services {
     const files = try FileGrants.init(allocator, io);
     errdefer files.deinit();
-    const bridge = try BridgeServer.init(allocator, io, options.native, options.config.permissions);
+    const bridge = try BridgeServer.init(allocator, io, options.natives, options.config.permissions);
     var builtin_fs: ?*BuiltinFs = null;
     errdefer if (builtin_fs) |b| b.deinit();
     errdefer bridge.deinit();

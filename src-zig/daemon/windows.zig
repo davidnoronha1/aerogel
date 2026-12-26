@@ -362,27 +362,27 @@ pub fn handleWindow(self: *Daemon, client: protocol.Client, req: *const protocol
         .deadline_ms = time_mod.milliTimestamp() + 15_000,
     };
 
+    var queued = false;
+    defer if (!queued) {
+        pw.client.fd = platform.invalid_handle;
+        pw.deinit();
+    };
+
     if (req.desktop) |rule| {
         pw.registration = desktop.register(self.allocator, self.io, self.browser_wrapper_argv, url, rule) catch |err| {
-            pw.client.fd = platform.invalid_handle;
-            pw.deinit();
             self.writeError(client, "window_registration_failed", @errorName(err));
             return false;
         };
     }
 
-    const cdp_id = self.cdp.sendAsync("Target.getTargets", null, null) catch |err| {
-        pw.client.fd = platform.invalid_handle;
-        pw.deinit();
+    pw.pending_cdp_id = self.cdp.sendAsync("Target.getTargets", null, null) catch |err| {
         self.writeError(client, "window_open_failed", @errorName(err));
         return false;
     };
-    pw.pending_cdp_id = cdp_id;
     self.pending_windows.append(self.allocator, pw) catch {
-        pw.client.fd = platform.invalid_handle;
-        pw.deinit();
         self.writeError(client, "oom", "OutOfMemory");
         return false;
     };
+    queued = true;
     return true;
 }

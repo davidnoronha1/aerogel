@@ -22,7 +22,10 @@ test {
     _ = @import("tests/daemon/worker.zig");
     _ = @import("tests/files/builtin_fs.zig");
     _ = @import("tests/files/grants.zig");
+    _ = @import("tests/files.zig");
+    _ = @import("tests/sqlite_cache.zig");
     _ = @import("tests/installer.zig");
+    _ = @import("tests/native_multi.zig");
     _ = @import("tests/net/socket.zig");
     _ = @import("tests/net/ws_frame.zig");
     _ = @import("tests/platform/dynlib.zig");
