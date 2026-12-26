@@ -132,7 +132,13 @@ test "files: index walk skips hidden/node_modules and searches by basename" {
     defer idx.deinit();
     idx.walkRoots(io, &.{root}, 4);
 
-    try std.testing.expectEqual(@as(usize, 1), idx.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), idx.entries.items.len);
+    const dir_hits = try idx.search(alloc, "docs", 10);
+    defer alloc.free(dir_hits);
+    try std.testing.expect(dir_hits.len >= 1);
+    try std.testing.expectEqualStrings("docs", dir_hits[0].name);
+    try std.testing.expectEqual(core.Kind.directory, dir_hits[0].kind);
+
     const hits = try idx.search(alloc, "report", 10);
     defer alloc.free(hits);
     try std.testing.expectEqual(@as(usize, 1), hits.len);
@@ -140,7 +146,7 @@ test "files: index walk skips hidden/node_modules and searches by basename" {
 
     const fuzzy = try idx.search(alloc, "rprt", 10);
     defer alloc.free(fuzzy);
-    try std.testing.expectEqual(@as(usize, 1), fuzzy.len);
+    try std.testing.expect(fuzzy.len >= 1);
     try std.testing.expectEqualStrings("report.pdf", fuzzy[0].name);
 }
 

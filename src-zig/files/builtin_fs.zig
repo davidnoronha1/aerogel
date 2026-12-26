@@ -438,7 +438,10 @@ pub const BuiltinFs = struct {
         const Out = struct { matches: []const Match };
         const matches = try a.alloc(Match, hits.len);
         for (hits, 0..) |h, i| {
-            const info = preview_mod.classify(h.path);
+            const info: preview_mod.FileInfo = if (h.kind == .directory)
+                .{ .kind = .directory, .mime = "inode/directory", .language = "" }
+            else
+                preview_mod.classify(h.path);
             matches[i] = .{
                 .path = h.path,
                 .name = h.name,

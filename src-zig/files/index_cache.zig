@@ -171,7 +171,7 @@ pub const IndexCache = struct {
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.print(allocator, "d{d}|", .{max_depth});
+        try out.print(allocator, "v2|d{d}|", .{max_depth});
         for (sorted, 0..) |r, i| {
             if (i > 0) try out.append(allocator, '\n');
             try out.appendSlice(allocator, r);

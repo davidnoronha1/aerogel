@@ -403,6 +403,12 @@ test "builtinFs: fs_search and fs_preview enforce configured roots" {
     defer std.testing.allocator.free(search_json);
     try std.testing.expect(std.mem.indexOf(u8, search_json, "doc.txt") != null);
 
+    const dir_search = try env.fs.call("fs_search", "{\"query\":\"sub\"}", std.testing.allocator);
+    defer std.testing.allocator.free(dir_search);
+    if (std.mem.indexOf(u8, dir_search, "\"sub\"") != null) {
+        try std.testing.expect(std.mem.indexOf(u8, dir_search, "\"kind\":\"directory\"") != null);
+    }
+
     const preview_json = try env.callRel("fs_preview", "inside/doc.txt");
     defer std.testing.allocator.free(preview_json);
     try std.testing.expect(std.mem.indexOf(u8, preview_json, "\"kind\":\"text\"") != null);

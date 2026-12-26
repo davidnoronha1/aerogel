@@ -36,8 +36,13 @@ fn nativeLibStep(
     return step;
 }
 
-/// Installs md-layer-proxy, and exposes its Wayland code as `dep.module("wayland")`. Returns the step that runs its tests.
-fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step {
+const LayerProxySteps = struct {
+    install: *std.Build.Step,
+    tests: *std.Build.Step,
+};
+
+/// Installs md-layer-proxy, and exposes its Wayland code as `dep.module("wayland")`.
+fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) LayerProxySteps {
     const recording = b.createModule(.{ .root_source_file = b.path("wlproxy/tools/recording.zig") });
     const layer = b.createModule(.{ .root_source_file = b.path("src-zig/protocol/layer.zig") });
     const wayland = b.addModule("wayland", .{ .root_source_file = b.path("wlproxy/src/wayland.zig") });
@@ -54,7 +59,8 @@ fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Ste
     });
     exe.root_module.addImport("recording", recording);
     exe.root_module.addImport("layer", layer);
-    b.installArtifact(exe);
+    const install = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install.step);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("wlproxy/test.zig"),
@@ -67,7 +73,7 @@ fn addLayerProxy(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Ste
     test_mod.addAnonymousImport("fixture_c2s", .{ .root_source_file = b.path("wlproxy/testdata/chromium-c2s.bin") });
     test_mod.addAnonymousImport("fixture_s2c", .{ .root_source_file = b.path("wlproxy/testdata/chromium-s2c.bin") });
     const run = b.addRunArtifact(b.addTest(.{ .name = "md-layer-proxy-tests", .root_module = test_mod }));
-    return &run.step;
+    return .{ .install = &install.step, .tests = &run.step };
 }
 
 pub fn build(b: *std.Build) void {
@@ -107,7 +113,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }, sqlite_c_mod),
     });
-    b.installArtifact(exe_prod);
+    const install_prod = b.addInstallArtifact(exe_prod, .{});
+    b.getInstallStep().dependOn(&install_prod.step);
+    const runtime_step = b.step("runtime", "Build aerogel-prod and md-layer-proxy");
+    runtime_step.dependOn(&install_prod.step);
 
     // 2. Debug runtime (with libc) — with full symbols
     const exe_debug = b.addExecutable(.{
@@ -271,7 +280,8 @@ pub fn build(b: *std.Build) void {
     all_native_step.dependOn(bridge_demo_step);
 
     // md-layer-proxy, which shows Chromium windows as Wayland panels. A program of its own.
-    const proxy_test: ?*std.Build.Step = if (target_os == .linux) addLayerProxy(b, target) else null;
+    const proxy_steps: ?LayerProxySteps = if (target_os == .linux) addLayerProxy(b, target) else null;
+    if (proxy_steps) |ps| runtime_step.dependOn(ps.install);
 
     // Tests (runs with libc)
     const test_mod = hostModule(b, .{
@@ -286,7 +296,7 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_tests.step);
-    if (proxy_test) |step| test_step.dependOn(step);
+    if (proxy_steps) |ps| test_step.dependOn(ps.tests);
     // Tests only analyse what they reach; building the program too catches
     // compile errors in the rest (the daemon loop, the CLI).
     test_step.dependOn(&exe_debug.step);

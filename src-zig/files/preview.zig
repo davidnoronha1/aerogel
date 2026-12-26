@@ -19,6 +19,7 @@ pub const Kind = enum(u8) {
     archive = 6,
     binary = 7,
     audio = 8,
+    directory = 9,
 };
 
 pub const FileInfo = struct {
@@ -272,7 +273,22 @@ pub const Index = struct {
             defer self.allocator.free(full);
 
             switch (entry.kind) {
-                .directory => self.walkDir(io, full, depth + 1, max_depth, seen, stop),
+                .directory => {
+                    if (!seen.contains(full)) {
+                        if (self.allocator.dupe(u8, full)) |key| {
+                            if (seen.put(self.allocator, key, {})) |_| {
+                                var mtime_ms: i64 = 0;
+                                if (dir.statFile(io, entry.name, .{})) |st| {
+                                    mtime_ms = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_ms));
+                                } else |_| {}
+                                self.addEntry(full, entry.name, 0, mtime_ms, .directory) catch {};
+                            } else |_| {
+                                self.allocator.free(key);
+                            }
+                        } else |_| {}
+                    }
+                    self.walkDir(io, full, depth + 1, max_depth, seen, stop);
+                },
                 .file => {
                     if (seen.contains(full)) continue;
                     const key = self.allocator.dupe(u8, full) catch continue;
@@ -674,7 +690,7 @@ pub fn previewFile(allocator: Allocator, io: std.Io, path: []const u8) !Preview 
             const got = try file.readPositionalAll(io, buf[0..n], 0);
             break :blk try hexdump(allocator, buf[0..got], got);
         },
-        .image, .video, .audio, .pdf => try allocator.dupe(u8, ""),
+        .image, .video, .audio, .pdf, .directory => try allocator.dupe(u8, ""),
     };
 
     return .{
