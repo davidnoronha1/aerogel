@@ -222,6 +222,7 @@ console.log(node.children[0].name);   // "src"
 
 Comprehensive guides and specifications:
 
+- **[Developer Guide](docs/dev.md)**: The whole API in one place, from config and capabilities to the page API, files, desktop windows, the daemon and the channel hub, with examples from minidesktop.
 - **[Shared Daemon Mode](docs/daemon.md)**: Run many microapp windows inside one warm host + shared Chromium instance with per-app origins, lazy native loading, Landlock worker threads, and `aerogel.client.launch`.
 - **[Front-End-Only Web Apps (`aerogel app`)](docs/web_app.md)**: Serve a plain web folder in a window or install it and open a file in it, with no bridge, shim or secret.
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
@@ -230,7 +231,6 @@ Comprehensive guides and specifications:
 - **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
 - **[File Grants (`/_aerogel/file/<token>`)](docs/files.md)**: Capability tokens for streaming large local files in both directions, with byte ranges, atomic saves and strong ETags.
 - **[Built-in Filesystem Functions (`builtinFs`)](docs/builtin_fs.md)**: Read and save files from an app without writing a native library. Off by default.
-- **[Channel Hub (`daemon --hub`)](docs/hub.md)**: Named JSON channels in the daemon that browser extensions and local scripts publish to, and desktop tools read, watch and command.
 - **[Desktop Windows on Wayland](docs/desktop.md)**: Widgets, fixed-size dialogs and popouts with `app.runDesktopWindow`.
 - **[md-layer-proxy](wlproxy/README.md)** and its **[design notes](docs/layer-proxy-design.md)**: Showing Chromium windows as Wayland layer-shell panels (Linux only).
 - **[Progressive Web Apps & Window Controls Overlay](PWA.md)**: PWA installation, custom title bars, and OS shortcuts.
