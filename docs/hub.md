@@ -35,10 +35,6 @@ aerogel daemon --hub-token "$(openssl rand -hex 16)"
 picks a stable port derived from its profile directory. If 47311 is taken, the daemon logs a
 warning and uses another port, and hub clients that expect 47311 won't connect.
 
-The port is part of every app's origin (`http://<app>.localhost:<port>`), so turning the hub on or
-off moves every app to a new origin. Pages then start without their stored data (localStorage,
-IndexedDB) until the daemon runs on the old port again. Pick one and keep it.
-
 **Launchers don't pass these flags.** A launcher that autostarts the daemon starts it without the
 hub. To use the hub, start the daemon yourself first (for example from your compositor's startup),
 and launchers will reuse it.
@@ -72,12 +68,6 @@ Every HTTP or WebSocket request to `/_hub/<channel>` is checked in this order:
    - With `--hub-token`, the request needs `Authorization: Bearer <token>`. The comparison is
      constant-time.
    - Without a token, local requests are accepted.
-
-The Origin check keeps web pages out. It does not keep local programs out: any process on the
-machine, from any user, can reach `127.0.0.1:47311` and send an `Origin: chrome-extension://…`
-header, which passes the check whether or not `--hub-token` is set (the token only applies to
-requests with no Origin). Treat channels as readable and writable by everything local, and don't
-put secrets in them.
 
 The control socket (`daemon.sock`, mode `0600`, same-user peer check) needs none of this.
 
