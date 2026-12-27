@@ -37,6 +37,12 @@ md-layer-proxy [--config FILE | --control PATH] [--log] -- COMMAND ARGS...
   when `COMMAND` exits.
 - Exits and removes its socket once `COMMAND` has exited and no client remains.
 
+## Minimizing
+
+A window without an `app_id` that asks to be minimized is taken off the screen until it closes. That is
+Chromium's "is sharing your screen" bar, whose Hide button does nothing on compositors that can't
+minimize. Windows with an `app_id` are left alone, since nothing could bring them back.
+
 ## Runtime registration
 
 Aerogel apps can use [runDesktopWindow](../docs/desktop.md) directly. Each dynamic widget registration matches one live surface. The proxy only buffers new surface requests while a widget is waiting. It checks the exact app ID so a browser prompt arriving first cannot take the widget role. Dialog sizing works on ordinary toplevels without buffering.

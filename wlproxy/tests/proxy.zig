@@ -210,6 +210,52 @@ test "a dialog window is held at the size in its app_id" {
     try std.testing.expectEqualSlices(u8, want.items, c2s_out.items);
 }
 
+test "minimizing hides a window without an app_id, and no other" {
+    const alloc = std.testing.allocator;
+    var cfg = try config_mod.Config.parse(alloc, "{}", null);
+    defer cfg.deinit();
+
+    for ([_][]const u8{ "", "chromium" }) |app_id| {
+        var t = translator_mod.Translator.init(alloc, &cfg);
+        defer t.deinit();
+        try setupGlobals(&t, alloc, true);
+
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(alloc);
+        try appendGetXdgSurface(&req, alloc, 6, 44, 39);
+        try appendGetToplevel(&req, alloc, 44, 45);
+        try appendSetAppId(&req, alloc, 45, app_id);
+        try wire.writeMessage(&req, alloc, 39, wire.wl_surface.req_attach, &.{ 50, 0, 0 });
+        try wire.writeMessage(&req, alloc, 39, wire.wl_surface.req_commit, &.{});
+        const shown = req.items.len;
+        try wire.writeMessage(&req, alloc, 45, wire.xdg_toplevel.req_set_minimized, &.{});
+        try wire.writeMessage(&req, alloc, 44, wire.xdg_surface.req_ack_configure, &.{9});
+        try wire.writeMessage(&req, alloc, 39, wire.wl_surface.req_attach, &.{ 51, 0, 0 });
+        try wire.writeMessage(&req, alloc, 39, wire.wl_surface.req_commit, &.{});
+        const closing = req.items.len;
+        try wire.writeMessage(&req, alloc, 45, wire.xdg_toplevel.req_destroy, &.{});
+        try wire.writeMessage(&req, alloc, 44, wire.xdg_surface.req_destroy, &.{});
+
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(alloc);
+        if (app_id.len == 0) {
+            try want.appendSlice(alloc, req.items[0..shown]);
+            try wire.writeMessage(&want, alloc, 39, wire.wl_surface.req_attach, &.{ 0, 0, 0 });
+            try wire.writeMessage(&want, alloc, 39, wire.wl_surface.req_commit, &.{});
+            try want.appendSlice(alloc, req.items[closing..]);
+        } else {
+            try want.appendSlice(alloc, req.items);
+        }
+
+        var c2s_out: std.ArrayList(u8) = .empty;
+        defer c2s_out.deinit(alloc);
+        var s2c_out: std.ArrayList(u8) = .empty;
+        defer s2c_out.deinit(alloc);
+        try t.feedClient(req.items, 10, &c2s_out, &s2c_out);
+        try std.testing.expectEqualSlices(u8, want.items, c2s_out.items);
+    }
+}
+
 test "widget stays normal window without layer-shell global" {
     const alloc = std.testing.allocator;
     var cfg = try config_mod.Config.parse(alloc, "{\"widgets\":[{\"app_id\":\"chrome-widget-Default\",\"size\":{\"width\":300,\"height\":200}}]}", null);

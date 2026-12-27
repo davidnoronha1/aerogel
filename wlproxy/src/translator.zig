@@ -62,6 +62,11 @@ const WidgetState = struct {
     }
 };
 
+const Toplevel = struct {
+    wl_surface_id: u32,
+    has_app_id: bool = false,
+};
+
 const ObjectInfo = union(enum) {
     wl_registry,
     wl_compositor,
@@ -71,11 +76,12 @@ const ObjectInfo = union(enum) {
     wl_shm_pool,
     wl_buffer,
     wl_surface: *WidgetState, // a widget's surface
+    hidden_surface, // the wl_surface of a window that `hide` took off the screen
     wl_keyboard,
     wl_pointer,
     xdg_wm_base,
-    xdg_surface,
-    xdg_toplevel,
+    xdg_surface: u32, // its wl_surface
+    xdg_toplevel: Toplevel,
     dialog, // a toplevel held at the size its app_id gives
     xdg_popup,
     decoration_manager,
@@ -589,6 +595,13 @@ pub const Translator = struct {
         try c2s_out.appendSlice(self.alloc, msg);
     }
 
+    /// Takes a window off the screen for good, by detaching its buffer. What it draws later is dropped.
+    fn hide(self: *Translator, wl_surface_id: u32, c2s_out: *std.ArrayList(u8)) Error!void {
+        try wire.writeMessage(c2s_out, self.alloc, wl_surface_id, wire.wl_surface.req_attach, &.{ 0, 0, 0 });
+        try wire.writeMessage(c2s_out, self.alloc, wl_surface_id, wire.wl_surface.req_commit, &.{});
+        try self.putObject(wl_surface_id, .hidden_surface);
+    }
+
     /// Follow the shm objects, to know the memory behind a widget's buffers.
     fn trackShm(self: *Translator, obj: ObjectInfo, msg: []const u8, hdr: wire.Header) Error!void {
         var r = try wire.Reader.init(msg);
@@ -714,6 +727,10 @@ pub const Translator = struct {
                 try c2s_out.appendSlice(self.alloc, msg);
             },
             .wl_surface => |ws| try self.processSurfaceMsg(ws, msg, hdr, c2s_out),
+            .hidden_surface => switch (hdr.opcode) {
+                wire.wl_surface.req_attach, wire.wl_surface.req_commit => {},
+                else => try c2s_out.appendSlice(self.alloc, msg),
+            },
             .wl_compositor, .wl_output, .wl_keyboard, .wl_pointer => {
                 try c2s_out.appendSlice(self.alloc, msg);
             },
@@ -744,16 +761,19 @@ pub const Translator = struct {
                 if (hdr.opcode == wire.xdg_wm_base.req_get_xdg_surface) {
                     var r = try wire.Reader.init(msg);
                     const id = try r.readU32();
-                    _ = try r.readU32(); // wl_surface
-                    try self.putObject(id, .xdg_surface);
+                    try self.putObject(id, .{ .xdg_surface = try r.readU32() });
                 }
                 try c2s_out.appendSlice(self.alloc, msg);
             },
-            .xdg_surface => {
+            .xdg_surface => |wl_surface_id| {
+                if (hdr.opcode == wire.xdg_surface.req_ack_configure) {
+                    // Hiding reset the window, so a configure sent before that can't be acknowledged.
+                    if (self.objects.get(wl_surface_id)) |surface| if (surface == .hidden_surface) return;
+                }
                 if (hdr.opcode == wire.xdg_surface.req_get_toplevel) {
                     var r = try wire.Reader.init(msg);
                     const id = try r.readU32();
-                    try self.putObject(id, .xdg_toplevel);
+                    try self.putObject(id, .{ .xdg_toplevel = .{ .wl_surface_id = wl_surface_id } });
                     try c2s_out.appendSlice(self.alloc, msg);
                 } else if (hdr.opcode == wire.xdg_surface.req_get_popup) {
                     var r = try wire.Reader.init(msg);
@@ -784,10 +804,21 @@ pub const Translator = struct {
                 wire.xdg_toplevel.req_set_min_size, wire.xdg_toplevel.req_set_max_size => {},
                 else => try c2s_out.appendSlice(self.alloc, msg),
             },
-            .xdg_toplevel => {
+            .xdg_toplevel => |toplevel| {
+                // Chromium's "is sharing your screen" bar has a Hide button that minimizes it, which
+                // tiling compositors ignore. It is the window without an app_id. Others are left alone,
+                // since nothing could bring them back.
+                if (hdr.opcode == wire.xdg_toplevel.req_set_minimized and !toplevel.has_app_id) {
+                    self.log("toplevel#{d} minimized -> hidden", .{hdr.object_id});
+                    return self.hide(toplevel.wl_surface_id, c2s_out);
+                }
                 if (hdr.opcode == wire.xdg_toplevel.req_set_app_id) {
                     var r = try wire.Reader.init(msg);
                     const app_id = (try r.readString()) orelse "";
+                    try self.putObject(hdr.object_id, .{ .xdg_toplevel = .{
+                        .wl_surface_id = toplevel.wl_surface_id,
+                        .has_app_id = app_id.len > 0,
+                    } });
                     if (self.config.dialogSize(app_id)) |size| {
                         try self.putObject(hdr.object_id, .dialog);
                         try c2s_out.appendSlice(self.alloc, msg);

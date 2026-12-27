@@ -334,6 +334,7 @@ pub const xdg_toplevel = struct {
     pub const req_unset_maximized: u16 = 10;
     pub const req_set_fullscreen: u16 = 11; // (output: object<wl_output>?)
     pub const req_unset_fullscreen: u16 = 12;
+    pub const req_set_minimized: u16 = 13;
     // events
     pub const ev_configure: u16 = 0; // (width: int, height: int, states: array)
     pub const ev_close: u16 = 1;
