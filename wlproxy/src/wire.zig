@@ -6,6 +6,7 @@
 //!   - viewporter.xml                  (wayland-protocols 1.49, v1)
 //!   - xdg-shell.xml                   (wayland-protocols 1.49, v7)
 //!   - xdg-decoration-unstable-v1.xml  (wayland-protocols 1.49, v2)
+//!   - cursor-shape-v1.xml             (wayland-protocols 1.49, v2)
 //!   - wlr-layer-shell-unstable-v1.xml (wlroots/wlr-protocols master, v5)
 
 const std = @import("std");
@@ -74,6 +75,11 @@ pub const Reader = struct {
 
     pub fn readI32(self: *Reader) Error!i32 {
         return @bitCast(try self.readU32());
+    }
+
+    /// A signed number in 256ths.
+    pub fn readFixed(self: *Reader) Error!f32 {
+        return @as(f32, @floatFromInt(try self.readI32())) / 256;
     }
 
     /// Reads a Wayland string (excluding the trailing NUL).
@@ -183,6 +189,7 @@ pub const wl_surface = struct {
     pub const req_set_opaque_region: u16 = 4; // (region: object<wl_region>?)
     pub const req_set_input_region: u16 = 5; // (region: object<wl_region>?)
     pub const req_commit: u16 = 6;
+    pub const req_set_buffer_transform: u16 = 7; // (since v2) (transform: int, of enum wl_output.transform)
     pub const req_damage_buffer: u16 = 9; // (since v4) (x: int, y: int, width: int, height: int)
 };
 
@@ -222,18 +229,25 @@ pub const wl_output = struct {
     pub const ev_name: u16 = 4; // (since v4) (name: string)
     // enum mode (bitfield)
     pub const mode_current: u32 = 1;
+    // enum transform
+    pub const transform_flipped_180: u32 = 6;
 };
 
 pub const wl_seat = struct {
     // requests
     pub const req_get_pointer: u16 = 0; // (id: new_id<wl_pointer>)
     pub const req_get_keyboard: u16 = 1; // (id: new_id<wl_keyboard>)
+    // events
+    pub const ev_capabilities: u16 = 0; // (capabilities: uint)
+    // enum capability (bitfield)
+    pub const capability_pointer: u32 = 1;
 };
 
 pub const wl_pointer = struct {
     // events
     pub const ev_enter: u16 = 0; // (serial: uint, surface: object, surface_x: fixed, surface_y: fixed)
     pub const ev_leave: u16 = 1; // (serial: uint, surface: object)
+    pub const ev_motion: u16 = 2; // (time: uint, surface_x: fixed, surface_y: fixed)
     pub const ev_button: u16 = 3; // (serial: uint, time: uint, button: uint, state: uint)
 };
 
@@ -247,6 +261,14 @@ pub const wl_keyboard = struct {
 pub const zwp_linux_dmabuf_v1 = struct {
     // requests
     pub const req_create_params: u16 = 1; // (params_id: new_id<zwp_linux_buffer_params_v1>)
+    pub const req_get_default_feedback: u16 = 2; // (since v4) (id: new_id<zwp_linux_dmabuf_feedback_v1>)
+};
+
+pub const zwp_linux_dmabuf_feedback_v1 = struct {
+    // events
+    pub const ev_done: u16 = 0;
+    pub const ev_format_table: u16 = 1; // (fd, size: uint)
+    pub const ev_main_device: u16 = 2; // (device: array)
 };
 
 pub const zwp_linux_buffer_params_v1 = struct {
@@ -256,6 +278,19 @@ pub const zwp_linux_buffer_params_v1 = struct {
     pub const req_create: u16 = 2; // (width: int, height: int, format: uint, flags: uint)
     // events
     pub const ev_created: u16 = 0; // (buffer: new_id<wl_buffer>)
+};
+
+/// cursor-shape-v1.xml (wayland-protocols 1.49, v2)
+pub const wp_cursor_shape_manager_v1 = struct {
+    // requests
+    pub const req_get_pointer: u16 = 1; // (cursor_shape_device: new_id<wp_cursor_shape_device_v1>, pointer: object<wl_pointer>)
+};
+
+pub const wp_cursor_shape_device_v1 = struct {
+    // requests
+    pub const req_set_shape: u16 = 1; // (serial: uint, shape: uint)
+    // enum shape
+    pub const shape_default: u32 = 1;
 };
 
 /// viewporter.xml (wayland-protocols 1.49, v1)

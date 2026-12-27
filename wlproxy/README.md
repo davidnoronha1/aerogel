@@ -153,5 +153,7 @@ upstream XML (not vendored):
 - `wayland.xml` (wayland 1.26.0)
 - `xdg-shell.xml` (wayland-protocols 1.49, v7)
 - `xdg-decoration-unstable-v1.xml` (wayland-protocols 1.49, v2)
+- `linux-dmabuf-v1.xml` (wayland-protocols 1.49, v6)
+- `cursor-shape-v1.xml` (wayland-protocols 1.49, v2)
 - `wlr-layer-shell-unstable-v1.xml` (wlroots/wlr-protocols master, v5)
 - `wlr-virtual-pointer-unstable-v1.xml` (swaywm/wlr-protocols, v2; used by `tests/vpointer.py`)
