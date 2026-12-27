@@ -69,3 +69,16 @@ test "requests take descriptors along, and the end of the connection shows" {
     _ = linux.close(fds[1]);
     try std.testing.expectError(error.Disconnected, client.receive());
 }
+
+test "a connection that can't be sent on ends, even with nothing to read" {
+    const fds = try pair();
+    defer _ = linux.close(fds[1]);
+    var client: Client = .{ .alloc = alloc, .fd = fds[0] };
+    defer client.deinit();
+    _ = linux.shutdown(fds[0], linux.SHUT.WR);
+    try client.receive();
+    try client.send(2, 0, &.{});
+    var poll = [_]linux.pollfd{.{ .fd = client.fd, .events = client.flush(), .revents = 0 }};
+    try std.testing.expectEqual(1, linux.poll(&poll, 1, 1000));
+    try std.testing.expectError(error.Disconnected, client.receive());
+}

@@ -15,15 +15,22 @@ in: socket.ByteQueue = .{},
 in_fds: socket.FdQueue = .{},
 next_id: u32 = announced + 1,
 free_ids: std.ArrayList(u32) = .empty,
+/// Sending failed. What has arrived may still say why.
+broken: bool = false,
 
-/// `init` asks for the globals: they come as events of `registry`, and then `announced` has one.
+/// `init` and `connect` ask for the globals: they come as events of `registry`, and then `announced` has one.
 pub const registry: u32 = 2;
 pub const announced: u32 = 3;
 
 /// `runtime_dir` and `display` are XDG_RUNTIME_DIR and WAYLAND_DISPLAY.
-pub fn init(alloc: std.mem.Allocator, runtime_dir: []const u8, display: []const u8) !Client {
+pub fn connect(alloc: std.mem.Allocator, runtime_dir: []const u8, display: []const u8) !Client {
     var buf: [socket.max_un_path]u8 = undefined;
-    var client: Client = .{ .alloc = alloc, .fd = try socket.connect(try socket.displayPath(&buf, runtime_dir, display)) };
+    return init(alloc, try socket.connect(try socket.displayPath(&buf, runtime_dir, display)));
+}
+
+/// Owns `fd`, which is connected already.
+pub fn init(alloc: std.mem.Allocator, fd: linux.fd_t) !Client {
+    var client: Client = .{ .alloc = alloc, .fd = fd };
     errdefer client.deinit();
     try client.send(wire.wl_display_id, wire.wl_display.req_get_registry, &.{registry});
     try client.send(wire.wl_display_id, wire.wl_display.req_sync, &.{announced});
@@ -73,11 +80,11 @@ pub fn bind(client: *Client, name: u32, interface: []const u8, version: u32) !u3
     return id;
 }
 
-/// Sends what the socket takes now, and returns what to poll `fd` for. A closed connection shows
-/// in `receive`, after the events that say why.
+/// Sends what the socket takes now, and returns what to poll `fd` for. A connection that ended
+/// shows in `receive`, after the events that say why.
 pub fn flush(client: *Client) i16 {
-    const failed = socket.flush(client.fd, &client.out, &client.out_fds) != null;
-    return if (client.out.len() > 0 and !failed) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN;
+    if (socket.flush(client.fd, &client.out, &client.out_fds) != null) client.broken = true;
+    return if (client.out.len() > 0) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN;
 }
 
 /// Takes in what has arrived, if anything, for `next`.
@@ -94,7 +101,7 @@ pub fn receive(client: *Client) !void {
             socket.closeFds(fds[0..data.nfds]);
             return err;
         },
-        .would_block => {},
+        .would_block => if (client.broken) return error.Disconnected,
         .eof, .truncated, .err => return error.Disconnected,
     }
 }
