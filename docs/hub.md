@@ -30,10 +30,10 @@ aerogel daemon --hub-token "$(openssl rand -hex 16)"
 | `--hub-origin <origins>` | Comma-separated list of exact `Origin` values to accept. Implies `--hub` |
 | `--hub-token <token>` | Bearer token required from clients that send no `Origin` header. Implies `--hub` |
 
-**Port.** With the hub on and no `--port`, the daemon listens on the fixed port **47311**
-(`hub.default_port`), so extensions and scripts need no configuration. Without the hub, the daemon
-picks a stable port derived from its profile directory. If 47311 is taken, the daemon logs a
-warning and uses another port, and hub clients that expect 47311 won't connect.
+**Port.** Unless you pass `--port`, the daemon always listens on **47311** (`hub.default_port`),
+with the hub on or off, so apps keep the same origins and extensions and scripts need no
+configuration. If 47311 is taken, the daemon
+logs a warning and uses another port, and hub clients that expect 47311 won't connect.
 
 **Launchers don't pass these flags.** A launcher that autostarts the daemon starts it without the
 hub. To use the hub, start the daemon yourself first (for example from your compositor's startup),

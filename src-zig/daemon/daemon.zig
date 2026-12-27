@@ -191,15 +191,11 @@ pub const Daemon = struct {
         const browser_args_argv = try wrapper_mod.parseFromEnv(allocator, io, process_init.environ_map, options.browser_args, .args);
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
-        // A stable port keeps each app's origin, and so its stored data,
-        // across daemon restarts. With `--hub`, default to a single fixed
-        // port so external clients (e.g. browser extensions) need no config.
-        const preferred_port = if (options.port != 0)
-            options.port
-        else if (options.hub)
-            hub_mod.default_port
-        else
-            socket_mod.stablePort(profile_dir);
+        // One fixed port, hub or not: the port is part of every app's origin,
+        // so keeping it the same keeps each app's stored data across restarts
+        // and whether or not `--hub` is on. Hub clients (e.g. browser
+        // extensions) find the hub on it with no config.
+        const preferred_port = if (options.port != 0) options.port else hub_mod.default_port;
         const http_server = try BridgeHttpServer.init(allocator, io, .{
             .port = preferred_port,
             .origin = "http://localhost:0",
