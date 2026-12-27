@@ -209,6 +209,9 @@ fn runDaemonCli(init: std.process.Init, arena: std.mem.Allocator, args_iter: any
         } else if (cli_args.value(args_iter, a, &.{"--hub-token"})) |v| {
             opts.hub_token = v orelse return error.MissingHubTokenArgument;
             opts.hub = true;
+        } else if (cli_args.value(args_iter, a, &.{"--hub-port"})) |v| {
+            opts.hub_port = try std.fmt.parseInt(u16, v orelse return error.MissingHubPortArgument, 10);
+            opts.hub = true;
         } else if (cli_args.value(args_iter, a, &.{"--target"})) |v| {
             close_target = v orelse return error.MissingTargetArgument;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
@@ -399,7 +402,7 @@ fn printUsage() void {
         \\
         \\Usage:
         \\  aerogel --config <path> [--variant <name>] [--workingDir <dir>] [--browser-wrapper <cmd>] [--autoRun <cmd>] [--buildPackage <out> --aerogelBinary <path>]
-        \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>] [--hub] [--hub-origin <origins>] [--hub-token <token>]
+        \\  aerogel daemon [ping|list|close --target <id>|shutdown] [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>] [--hub] [--hub-port <port>] [--hub-origin <origins>] [--hub-token <token>]
         \\  aerogel launch [--config <path>] [--app-dir <dir>] [--variant <name>] [--socket <path>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--daemon-only | --no-daemon] [-- <argv...>]
         \\
         \\Options:

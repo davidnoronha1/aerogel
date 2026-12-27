@@ -64,6 +64,8 @@ pub const Options = struct {
     hub_origin: ?[]const u8 = null,
     /// Optional Bearer token required for `/_hub/<channel>` requests without `Origin`.
     hub_token: ?[]const u8 = null,
+    /// Port of the hub's own listener. The app port stays as it is.
+    hub_port: u16 = hub_mod.default_port,
 };
 
 /// Host-header routing shared by the daemon router middleware and its tests:
@@ -121,7 +123,8 @@ pub const Daemon = struct {
     pending_windows: std.ArrayList(*PendingWindow) = .empty,
     external_windows: std.ArrayList(ExternalWindow) = .empty,
     helper_pids: std.ArrayList(platform.process.Pid) = .empty,
-    hub: ?hub_mod.Hub = null,
+    /// The hub, on its own port (`--hub`).
+    hub_server: ?*hub_mod.Server = null,
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
@@ -192,12 +195,10 @@ pub const Daemon = struct {
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
         // A stable port keeps each app's origin, and so its stored data,
-        // across daemon restarts. With `--hub`, default to a single fixed
-        // port so external clients (e.g. browser extensions) need no config.
+        // across daemon restarts. The hub has a port of its own, so turning
+        // it on or off doesn't change this one.
         const preferred_port = if (options.port != 0)
             options.port
-        else if (options.hub)
-            hub_mod.default_port
         else
             socket_mod.stablePort(profile_dir);
         const http_server = try BridgeHttpServer.init(allocator, io, .{
@@ -218,10 +219,11 @@ pub const Daemon = struct {
 
         const now = time_mod.milliTimestamp();
 
-        const hub_opt: ?hub_mod.Hub = if (options.hub)
-            try hub_mod.Hub.init(allocator, .{ .origin = options.hub_origin, .token = options.hub_token })
+        const hub_opt: ?*hub_mod.Server = if (options.hub)
+            try hub_mod.Server.init(allocator, io, options.hub_port, .{ .origin = options.hub_origin, .token = options.hub_token })
         else
             null;
+        errdefer if (hub_opt) |h| h.deinit();
 
         self.* = .{
             .allocator = allocator,
@@ -237,18 +239,13 @@ pub const Daemon = struct {
             .control_fd = control_fd,
             .cdp = undefined,
             .loop = loop,
-            .hub = hub_opt,
+            .hub_server = hub_opt,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
             .idle_timer = idle_mod.IdleTimer.init(options.idle_timeout_ms, now),
             .started_at_ms = now,
         };
-
-        if (self.hub != null) {
-            self.loop.released_extra_ctx = self;
-            self.loop.released_extra_fn = onExtraSocketReleased;
-        }
 
         self.cdp = CdpHost.init(allocator, io, .{
             .ctx = self,
@@ -296,7 +293,7 @@ pub const Daemon = struct {
             self.reapHelperPids();
             self.sweepPendingLaunches();
             self.sweepPendingWindows();
-            if (self.hub) |*h| h.sweep();
+            if (self.hub_server) |h| h.sweep();
             self.loop.sweep();
 
             const now = time_mod.milliTimestamp();
@@ -325,7 +322,7 @@ pub const Daemon = struct {
             } else null;
 
             try self.loop.appendPollFds(&pollfds);
-            if (self.hub) |*h| try h.appendPollFds(&pollfds);
+            if (self.hub_server) |h| try h.appendPollFds(&pollfds);
 
             const pw_start = pollfds.items.len;
             const pw_count = self.pending_windows.items.len;
@@ -366,7 +363,7 @@ pub const Daemon = struct {
 
             // 2. WebSocket and HTTP connections.
             self.loop.processReady(pollfds.items, (pollfds.items[1].revents & POLL.IN) != 0);
-            if (self.hub) |*h| h.processReady(pollfds.items);
+            if (self.hub_server) |h| h.processReady(pollfds.items);
 
             // 4. External/pending window control connections.
             self.processPendingWindowPolls(pollfds.items, pw_start, pw_count);
@@ -403,11 +400,6 @@ pub const Daemon = struct {
         }
     }
 
-    pub fn onExtraSocketReleased(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
-        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
-        if (self.hub) |*h| _ = h.onSocketReleased(fd, pending);
-    }
-
     pub fn daemonRouterMiddleware(
         ctx: ?*anyopaque,
         req: *server_mod.Request,
@@ -416,11 +408,6 @@ pub const Daemon = struct {
     ) anyerror!void {
         _ = next;
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
-        if (self.hub) |*h| {
-            if (std.mem.startsWith(u8, req.path, hub_mod.path_prefix)) {
-                return h.handleHttp(self.http_port, req, res);
-            }
-        }
         if (self.single_app) |app| {
             if (origin_mod.routeHostToSlug(req.header("Host"), self.http_port) == null) {
                 return app.sub_server.dispatch(req, res);
@@ -606,7 +593,7 @@ pub const Daemon = struct {
     }
 
     fn requireHubChannel(self: *Daemon, client: protocol.Client, req: *const protocol.Params) ?struct { hub: *hub_mod.Hub, channel: []const u8 } {
-        const h = if (self.hub) |*hp| hp else {
+        const h = if (self.hub_server) |hs| &hs.hub else {
             self.writeError(client, "hub_disabled", "Hub not enabled (start daemon with --hub)");
             return null;
         };
@@ -622,7 +609,7 @@ pub const Daemon = struct {
     }
 
     pub fn handleHubList(self: *Daemon, client: protocol.Client) void {
-        const h = if (self.hub) |*hp| hp else {
+        const h = if (self.hub_server) |hs| &hs.hub else {
             self.writeError(client, "hub_disabled", "Hub not enabled (start daemon with --hub)");
             return;
         };
@@ -743,6 +730,7 @@ pub const Daemon = struct {
             .uptimeMs = @max(0, now - self.started_at_ms),
             .browserWrapper = self.browser_wrapper_argv,
             .browserArgs = self.browser_args_argv,
+            .hubPort = if (self.hub_server) |h| h.port else null,
         });
     }
 
@@ -833,8 +821,8 @@ pub const Daemon = struct {
 
         // Before apps go: closes WebSockets, finishes in-flight saves and frees upload jobs.
         self.loop.stopAndDestroy();
-        if (self.hub) |*h| h.deinit();
-        self.hub = null;
+        if (self.hub_server) |h| h.deinit();
+        self.hub_server = null;
 
         self.reapPendingUnloads();
 

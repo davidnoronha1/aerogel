@@ -13,6 +13,7 @@ test {
     _ = @import("tests/config.zig");
     _ = @import("tests/daemon/client.zig");
     _ = @import("tests/daemon/http_conn.zig");
+    _ = @import("tests/daemon/hub.zig");
     _ = @import("tests/daemon/idle.zig");
     _ = @import("tests/daemon/integration.zig");
     _ = @import("tests/daemon/origin.zig");
