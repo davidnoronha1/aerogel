@@ -283,6 +283,47 @@ pub fn shutdown(
     return request(allocator, environ, socket_override, .shutdown, .{});
 }
 
+pub fn hubList(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .@"hub.list", .{});
+}
+
+pub fn hubGet(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+    channel: []const u8,
+) !std.json.Parsed(protocol.Reply) {
+    return request(allocator, environ, socket_override, .@"hub.get", .{ .channel = channel });
+}
+
+pub fn hubSet(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+    channel: []const u8,
+    value_json: []const u8,
+) !std.json.Parsed(protocol.Reply) {
+    var parsed_val = try std.json.parseFromSlice(std.json.Value, allocator, value_json, .{});
+    defer parsed_val.deinit();
+    return request(allocator, environ, socket_override, .@"hub.set", .{ .channel = channel, .value = parsed_val.value });
+}
+
+pub fn hubSend(
+    allocator: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    socket_override: ?[]const u8,
+    channel: []const u8,
+    value_json: []const u8,
+) !std.json.Parsed(protocol.Reply) {
+    var parsed_val = try std.json.parseFromSlice(std.json.Value, allocator, value_json, .{});
+    defer parsed_val.deinit();
+    return request(allocator, environ, socket_override, .@"hub.send", .{ .channel = channel, .value = parsed_val.value });
+}
+
 // ---------------------------------------------------------------------------
 // Starting the daemon
 // ---------------------------------------------------------------------------

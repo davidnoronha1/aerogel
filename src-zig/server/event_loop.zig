@@ -24,6 +24,8 @@ pub const EventLoop = struct {
     ws_conns: std.ArrayList(*WsConn) = .empty,
     next_conn_id: u64 = 1,
     ws_start: usize = 0,
+    released_extra_ctx: ?*anyopaque = null,
+    released_extra_fn: ?*const fn (ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
 
@@ -98,7 +100,13 @@ pub const EventLoop = struct {
 
     pub fn onHttpSocketReleased(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
         const self: *EventLoop = @ptrCast(@alignCast(ctx orelse return));
-        ws_conn_mod.onReleased(self.ws_conns.items, fd, pending);
+        for (self.ws_conns.items) |conn| {
+            if (conn.fd == fd) {
+                ws_conn_mod.onReleased(self.ws_conns.items, fd, pending);
+                return;
+            }
+        }
+        if (self.released_extra_fn) |f| f(self.released_extra_ctx, fd, pending);
     }
 
     pub fn reapClosedWsConns(self: *EventLoop) void {

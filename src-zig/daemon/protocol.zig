@@ -29,6 +29,11 @@ pub const Command = enum {
     window,
     close,
     shutdown,
+    @"hub.list",
+    @"hub.get",
+    @"hub.set",
+    @"hub.send",
+    @"hub.subscribe",
 };
 
 pub const EnvEntry = struct {
@@ -58,6 +63,8 @@ pub const Params = struct {
     targetId: ?[]const u8 = null,
     url: ?[]const u8 = null,
     desktop: ?@import("../desktop.zig").Rule = null,
+    channel: ?[]const u8 = null,
+    value: ?std.json.Value = null,
     /// Explicitly requested files the launcher resolved and verified. Optional;
     /// omitted when empty (and when older clients send no explicit grants).
     /// Bare `argv` entries are never promoted to grants by the client.
@@ -196,6 +203,13 @@ pub const Result = struct {
     browserWrapper: ?[]const []const u8 = null,
     browserArgs: ?[]const []const u8 = null,
     windowIdentity: ?[]const u8 = null,
+    channel: ?[]const u8 = null,
+    value: ?std.json.Value = null,
+    channels: ?std.json.Value = null,
+    connected: ?bool = null,
+    sent: ?usize = null,
+    ok: ?bool = null,
+    updatedAtMs: ?i64 = null,
 };
 
 pub const Reply = message.Reply(Result);

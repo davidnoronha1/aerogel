@@ -31,6 +31,7 @@ const CdpHost = cdp_host_mod.CdpHost;
 const apps_mod = @import("hosted_app.zig");
 const launch_mod = @import("launch.zig");
 const windows_mod = @import("windows.zig");
+const hub_mod = @import("hub.zig");
 const DaemonApp = apps_mod.DaemonApp;
 const revokeWindowGrants = apps_mod.revokeWindowGrants;
 const PendingLaunch = launch_mod.PendingLaunch;
@@ -57,6 +58,12 @@ pub const Options = struct {
     /// Optional extra browser arguments (same argv syntax as the wrapper),
     /// overriding `AEROGEL_BROWSER_ARGS` and appended after aerogel's own args.
     browser_args: ?[]const u8 = null,
+    /// Enable the generic `/_hub/<channel>` endpoint and `hub.*` control methods.
+    hub: bool = false,
+    /// Comma-separated exact `Origin` allowlist for `/_hub/<channel>`.
+    hub_origin: ?[]const u8 = null,
+    /// Optional Bearer token required for `/_hub/<channel>` requests without `Origin`.
+    hub_token: ?[]const u8 = null,
 };
 
 /// Host-header routing shared by the daemon router middleware and its tests:
@@ -114,6 +121,7 @@ pub const Daemon = struct {
     pending_windows: std.ArrayList(*PendingWindow) = .empty,
     external_windows: std.ArrayList(ExternalWindow) = .empty,
     helper_pids: std.ArrayList(platform.process.Pid) = .empty,
+    hub: ?hub_mod.Hub = null,
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
@@ -184,8 +192,14 @@ pub const Daemon = struct {
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
         // A stable port keeps each app's origin, and so its stored data,
-        // across daemon restarts. Derived from the profile the data is in.
-        const preferred_port = if (options.port != 0) options.port else socket_mod.stablePort(profile_dir);
+        // across daemon restarts. With `--hub`, default to a single fixed
+        // port so external clients (e.g. browser extensions) need no config.
+        const preferred_port = if (options.port != 0)
+            options.port
+        else if (options.hub)
+            hub_mod.default_port
+        else
+            socket_mod.stablePort(profile_dir);
         const http_server = try BridgeHttpServer.init(allocator, io, .{
             .port = preferred_port,
             .origin = "http://localhost:0",
@@ -204,6 +218,11 @@ pub const Daemon = struct {
 
         const now = time_mod.milliTimestamp();
 
+        const hub_opt: ?hub_mod.Hub = if (options.hub)
+            try hub_mod.Hub.init(allocator, .{ .origin = options.hub_origin, .token = options.hub_token })
+        else
+            null;
+
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -218,12 +237,18 @@ pub const Daemon = struct {
             .control_fd = control_fd,
             .cdp = undefined,
             .loop = loop,
+            .hub = hub_opt,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
             .idle_timer = idle_mod.IdleTimer.init(options.idle_timeout_ms, now),
             .started_at_ms = now,
         };
+
+        if (self.hub != null) {
+            self.loop.released_extra_ctx = self;
+            self.loop.released_extra_fn = onExtraSocketReleased;
+        }
 
         self.cdp = CdpHost.init(allocator, io, .{
             .ctx = self,
@@ -271,6 +296,7 @@ pub const Daemon = struct {
             self.reapHelperPids();
             self.sweepPendingLaunches();
             self.sweepPendingWindows();
+            if (self.hub) |*h| h.sweep();
             self.loop.sweep();
 
             const now = time_mod.milliTimestamp();
@@ -299,6 +325,7 @@ pub const Daemon = struct {
             } else null;
 
             try self.loop.appendPollFds(&pollfds);
+            if (self.hub) |*h| try h.appendPollFds(&pollfds);
 
             const pw_start = pollfds.items.len;
             const pw_count = self.pending_windows.items.len;
@@ -339,6 +366,7 @@ pub const Daemon = struct {
 
             // 2. WebSocket and HTTP connections.
             self.loop.processReady(pollfds.items, (pollfds.items[1].revents & POLL.IN) != 0);
+            if (self.hub) |*h| h.processReady(pollfds.items);
 
             // 4. External/pending window control connections.
             self.processPendingWindowPolls(pollfds.items, pw_start, pw_count);
@@ -375,6 +403,11 @@ pub const Daemon = struct {
         }
     }
 
+    pub fn onExtraSocketReleased(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
+        if (self.hub) |*h| _ = h.onSocketReleased(fd, pending);
+    }
+
     pub fn daemonRouterMiddleware(
         ctx: ?*anyopaque,
         req: *server_mod.Request,
@@ -383,6 +416,11 @@ pub const Daemon = struct {
     ) anyerror!void {
         _ = next;
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
+        if (self.hub) |*h| {
+            if (std.mem.startsWith(u8, req.path, hub_mod.path_prefix)) {
+                return h.handleHttp(self.http_port, req, res);
+            }
+        }
         if (self.single_app) |app| {
             if (origin_mod.routeHostToSlug(req.header("Host"), self.http_port) == null) {
                 return app.sub_server.dispatch(req, res);
@@ -557,7 +595,126 @@ pub const Daemon = struct {
                 owns_fd = !self.handleWindow(client, parsed.value());
             },
             .close => self.handleClose(client, parsed.value()),
+            .@"hub.list" => self.handleHubList(client),
+            .@"hub.get" => self.handleHubGet(client, parsed.value()),
+            .@"hub.set" => self.handleHubSet(client, parsed.value()),
+            .@"hub.send" => self.handleHubSend(client, parsed.value()),
+            .@"hub.subscribe" => {
+                owns_fd = !self.handleHubSubscribe(client, parsed.value());
+            },
         }
+    }
+
+    fn requireHubChannel(self: *Daemon, client: protocol.Client, req: *const protocol.Params) ?struct { hub: *hub_mod.Hub, channel: []const u8 } {
+        const h = if (self.hub) |*hp| hp else {
+            self.writeError(client, "hub_disabled", "Hub not enabled (start daemon with --hub)");
+            return null;
+        };
+        const ch = req.channel orelse {
+            self.writeError(client, "bad_request", "MissingChannel");
+            return null;
+        };
+        if (!hub_mod.isValidChannel(ch)) {
+            self.writeError(client, "bad_request", "InvalidChannel");
+            return null;
+        }
+        return .{ .hub = h, .channel = ch };
+    }
+
+    pub fn handleHubList(self: *Daemon, client: protocol.Client) void {
+        const h = if (self.hub) |*hp| hp else {
+            self.writeError(client, "hub_disabled", "Hub not enabled (start daemon with --hub)");
+            return;
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const Summary = struct {
+            name: []const u8,
+            hasValue: bool,
+            clients: usize,
+            subscribers: usize,
+            updatedAtMs: i64,
+        };
+        var list: std.ArrayList(Summary) = .empty;
+        var it = h.channels.valueIterator();
+        while (it.next()) |ch_ptr| {
+            const ch = ch_ptr.*;
+            list.append(a, .{
+                .name = ch.name,
+                .hasValue = ch.latest_json != null,
+                .clients = h.clientCount(ch.name),
+                .subscribers = h.subscriberCount(ch.name),
+                .updatedAtMs = ch.updated_at_ms,
+            }) catch continue;
+        }
+        self.writeResult(client, .{ .channels = list.items });
+    }
+
+    pub fn handleHubGet(self: *Daemon, client: protocol.Client, req: *const protocol.Params) void {
+        const ctx = self.requireHubChannel(client, req) orelse return;
+        const ch = ctx.hub.channels.get(ctx.channel);
+        const raw = if (ch) |c| c.latest_json orelse "null" else "null";
+        self.writeResult(client, .{
+            .channel = ctx.channel,
+            .value = message.Raw{ .text = raw },
+            .connected = ctx.hub.clientCount(ctx.channel) > 0,
+            .updatedAtMs = if (ch) |c| c.updated_at_ms else @as(i64, 0),
+        });
+    }
+
+    pub fn handleHubSet(self: *Daemon, client: protocol.Client, req: *const protocol.Params) void {
+        const ctx = self.requireHubChannel(client, req) orelse return;
+        const val = req.value orelse {
+            self.writeError(client, "bad_request", "MissingValue");
+            return;
+        };
+        const json_text = std.json.Stringify.valueAlloc(self.allocator, val, .{}) catch {
+            self.writeError(client, "out_of_memory", "OutOfMemory");
+            return;
+        };
+        defer self.allocator.free(json_text);
+        if (json_text.len > hub_mod.max_payload_bytes) {
+            self.writeError(client, "too_large", "PayloadTooLarge");
+            return;
+        }
+        ctx.hub.setValue(ctx.channel, json_text, true) catch |err| {
+            self.writeError(client, "hub_error", @errorName(err));
+            return;
+        };
+        self.writeResult(client, .{ .ok = true });
+    }
+
+    pub fn handleHubSend(self: *Daemon, client: protocol.Client, req: *const protocol.Params) void {
+        const ctx = self.requireHubChannel(client, req) orelse return;
+        const val = req.value orelse {
+            self.writeError(client, "bad_request", "MissingValue");
+            return;
+        };
+        const json_text = std.json.Stringify.valueAlloc(self.allocator, val, .{}) catch {
+            self.writeError(client, "out_of_memory", "OutOfMemory");
+            return;
+        };
+        defer self.allocator.free(json_text);
+        const sent = ctx.hub.sendToClients(ctx.channel, json_text);
+        self.writeResult(client, .{ .sent = sent });
+    }
+
+    pub fn handleHubSubscribe(self: *Daemon, client: protocol.Client, req: *const protocol.Params) bool {
+        const ctx = self.requireHubChannel(client, req) orelse return false;
+        const ch = ctx.hub.channels.get(ctx.channel);
+        const raw = if (ch) |c| c.latest_json orelse "null" else "null";
+        self.writeResult(client, .{
+            .channel = ctx.channel,
+            .value = message.Raw{ .text = raw },
+            .connected = ctx.hub.clientCount(ctx.channel) > 0,
+            .updatedAtMs = if (ch) |c| c.updated_at_ms else @as(i64, 0),
+        });
+        ctx.hub.addSubscriber(client.fd, ctx.channel) catch {
+            return false;
+        };
+        return true;
     }
 
     pub fn writeResult(self: *Daemon, client: protocol.Client, value: anytype) void {
@@ -676,6 +833,8 @@ pub const Daemon = struct {
 
         // Before apps go: closes WebSockets, finishes in-flight saves and frees upload jobs.
         self.loop.stopAndDestroy();
+        if (self.hub) |*h| h.deinit();
+        self.hub = null;
 
         self.reapPendingUnloads();
 
