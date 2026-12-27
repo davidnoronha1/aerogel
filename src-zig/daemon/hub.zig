@@ -12,11 +12,6 @@
 //! Local desktop tools read snapshots, push updates, send commands back down
 //! producer WebSockets, and subscribe to live `hub.event` lines over the
 //! existing `0600` Unix control socket (`daemon.sock`).
-//!
-//! The hub listens on its own port (`Server`, default 47311), not on the
-//! daemon's app port. App origins are `http://<slug>.localhost:<app port>`, so
-//! putting the hub there would move every app to a new origin, and away from
-//! its stored data, whenever the hub was switched on or off.
 
 const std = @import("std");
 const platform = @import("../platform/platform.zig");
@@ -26,7 +21,6 @@ const log_mod = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const message = @import("../protocol/message.zig");
 const protocol = @import("protocol.zig");
-const EventLoop = @import("../server/event_loop.zig").EventLoop;
 
 pub const path_prefix = "/_hub/";
 pub const default_port: u16 = 47311;
@@ -506,108 +500,5 @@ pub const Hub = struct {
                 else => {},
             }
         }
-    }
-};
-
-/// The hub with its own loopback HTTP listener and event loop. The daemon
-/// polls it alongside its own sockets on the same thread, so all hub state is
-/// still touched by one thread only.
-pub const Server = struct {
-    allocator: std.mem.Allocator,
-    hub: Hub,
-    http_server: *server_mod.BridgeHttpServer,
-    loop: *EventLoop,
-    /// The port actually bound (the preferred one unless it was taken).
-    port: u16,
-    listen_idx: usize = 0,
-    wake_idx: usize = 0,
-
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, preferred_port: u16, options: Options) !*Server {
-        const self = try allocator.create(Server);
-        errdefer allocator.destroy(self);
-
-        var hub = try Hub.init(allocator, options);
-        errdefer hub.deinit();
-
-        const http_server = try server_mod.BridgeHttpServer.init(allocator, io, .{
-            .port = preferred_port,
-            .origin = "http://localhost:0",
-            .assets = .{ .disk = "." },
-        });
-        errdefer http_server.deinit();
-        if (preferred_port != 0 and http_server.port != preferred_port) {
-            log_mod.logger.warn("[hub] Port {d} is taken; the hub listens on {d}. Clients that expect {d} will not connect.", .{ preferred_port, http_server.port, preferred_port });
-        }
-
-        const loop = try EventLoop.init(allocator, io, http_server, null);
-        errdefer loop.stopAndDestroy();
-
-        self.* = .{
-            .allocator = allocator,
-            .hub = hub,
-            .http_server = http_server,
-            .loop = loop,
-            .port = http_server.port,
-        };
-        loop.released_extra_ctx = self;
-        loop.released_extra_fn = onSocketReleasedHook;
-
-        try http_server.use(self, routerMiddleware);
-        const origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{self.port});
-        defer allocator.free(origin);
-        try http_server.setOrigin(origin);
-        return self;
-    }
-
-    pub fn deinit(self: *Server) void {
-        // The loop first: it owns the HTTP connections that may still hold hub sockets.
-        self.loop.stopAndDestroy();
-        self.hub.deinit();
-        self.http_server.deinit();
-        self.allocator.destroy(self);
-    }
-
-    fn routerMiddleware(
-        ctx: ?*anyopaque,
-        req: *server_mod.Request,
-        res: *server_mod.Response,
-        next: *const server_mod.Next,
-    ) anyerror!void {
-        _ = next;
-        const self: *Server = @ptrCast(@alignCast(ctx.?));
-        if (std.mem.startsWith(u8, req.path, path_prefix)) {
-            return self.hub.handleHttp(self.port, req, res);
-        }
-        return res.send(404, "text/plain; charset=utf-8", "Not Found");
-    }
-
-    fn onSocketReleasedHook(ctx: ?*anyopaque, fd: platform.Handle, pending: []const u8) void {
-        const self: *Server = @ptrCast(@alignCast(ctx orelse return));
-        _ = self.hub.onSocketReleased(fd, pending);
-    }
-
-    pub fn sweep(self: *Server) void {
-        self.hub.sweep();
-        self.loop.sweep();
-    }
-
-    pub fn appendPollFds(self: *Server, pollfds: *std.ArrayList(platform.event.PollFd)) !void {
-        const POLL = platform.event.POLL;
-        self.listen_idx = pollfds.items.len;
-        try pollfds.append(self.allocator, platform.event.pollFd(self.loop.engine.listenHandle(), POLL.IN));
-        self.wake_idx = pollfds.items.len;
-        try pollfds.append(self.allocator, platform.event.pollFd(self.loop.wake.pollHandle(), POLL.IN));
-        try self.loop.appendPollFds(pollfds);
-        try self.hub.appendPollFds(pollfds);
-    }
-
-    pub fn processReady(self: *Server, pollfds: []const platform.event.PollFd) void {
-        const POLL = platform.event.POLL;
-        if (self.wake_idx < pollfds.len and (pollfds[self.wake_idx].revents & POLL.IN) != 0) {
-            self.loop.drainWake();
-        }
-        const accept_ready = self.listen_idx < pollfds.len and (pollfds[self.listen_idx].revents & POLL.IN) != 0;
-        self.loop.processReady(pollfds, accept_ready);
-        self.hub.processReady(pollfds);
     }
 };

@@ -9,8 +9,7 @@ md-launch's `@t` mode is the first user: the **md-launch Tabs** Chromium extensi
 `tabs` channel up to date with your open tabs, and md-launch reads it and sends back `focus` and
 `close` commands.
 
-Source: `src-zig/daemon/hub.zig` (channels, HTTP and WebSocket handling, auth, and `Server`, the
-hub's own listener) and the `hub.*`
+Source: `src-zig/daemon/hub.zig` (channels, HTTP and WebSocket handling, auth) and the `hub.*`
 handlers in `src-zig/daemon/daemon.zig`. Client helpers are in `src-zig/daemon/client.zig`.
 
 ---
@@ -27,28 +26,26 @@ aerogel daemon --hub-token "$(openssl rand -hex 16)"
 
 | Flag | Effect |
 |---|---|
-| `--hub` | Enable `/_hub/<channel>` on the hub's own port and the `hub.*` control-socket methods |
+| `--hub` | Enable `/_hub/<channel>` on the daemon's HTTP port and the `hub.*` control-socket methods |
 | `--hub-origin <origins>` | Comma-separated list of exact `Origin` values to accept. Implies `--hub` |
 | `--hub-token <token>` | Bearer token required from clients that send no `Origin` header. Implies `--hub` |
-| `--hub-port <port>` | Port for the hub's own listener (default 47311). Implies `--hub` |
 
-**Port.** The hub has its own loopback listener, on **47311** (`hub.default_port`) unless you pass
-`--hub-port`, so extensions and scripts need no configuration. The daemon's app port doesn't change:
-it stays the stable port derived from the profile directory (or `--port`). That matters because
-the app port is part of every app's origin (`http://<app>.localhost:<port>`), and a new origin
-means a page starts without its stored data. If 47311 is taken, the hub logs a warning and listens
-on another port, and clients that expect 47311 won't connect. `aerogel daemon ping` reports the
-port in use as `hubPort`.
+**Port.** With the hub on and no `--port`, the daemon listens on the fixed port **47311**
+(`hub.default_port`), so extensions and scripts need no configuration. Without the hub, the daemon
+picks a stable port derived from its profile directory. If 47311 is taken, the daemon logs a
+warning and uses another port, and hub clients that expect 47311 won't connect.
 
-**Autostart.** A launcher that starts the daemon passes `--hub` when the environment has
-`AEROGEL_HUB=1`. Set it once in your session (for example in niri's `environment {}` block), so the
-hub is on whichever tool starts the daemon first. Without it, start the daemon yourself with
-`--hub` before any launcher does. `--hub-origin` and `--hub-token` are not passed on autostart.
+The port is part of every app's origin (`http://<app>.localhost:<port>`), so turning the hub on or
+off moves every app to a new origin. Pages then start without their stored data (localStorage,
+IndexedDB) until the daemon runs on the old port again. Pick one and keep it.
+
+**Launchers don't pass these flags.** A launcher that autostarts the daemon starts it without the
+hub. To use the hub, start the daemon yourself first (for example from your compositor's startup),
+and launchers will reuse it.
 
 **Lifetime.** Channels live in memory only. They are lost when the daemon exits, and the hub does
 not keep the daemon alive: it still exits after the idle timeout (5 minutes with no windows by
-default). Producers like the Tabs extension reconnect and push their state again when the daemon
-comes back. Add `--idle-timeout 0` if the hub should stay up all session.
+default). Add `--idle-timeout 0` if the hub should stay up all session.
 
 ---
 
@@ -88,7 +85,7 @@ The control socket (`daemon.sock`, mode `0600`, same-user peer check) needs none
 
 ## 4. HTTP API
 
-All on the hub's port (47311 by default), under `/_hub/<channel>`.
+All on the daemon's port, under `/_hub/<channel>`.
 
 | Request | Body | Response |
 |---|---|---|
@@ -165,7 +162,7 @@ There is no client helper for `hub.subscribe` yet.
 
 ## 7. Example: md-launch tabs
 
-1. Set `AEROGEL_HUB=1` in your session, or start the daemon yourself with `aerogel-prod daemon --hub`.
+1. Start the daemon: `aerogel-prod daemon --hub` (add `--idle-timeout 0` to keep it up).
 2. Load `minidesktop/launch/chromium-tabs/` as an unpacked extension in Chromium. It connects to
    `ws://127.0.0.1:47311/_hub/tabs` and reconnects with backoff.
 3. In md-launch, type `@t`. `launch/src/tabs.zig` reads the channel with `hubGet` and sends

@@ -74,7 +74,7 @@ The messages of `src-zig/protocol/message.zig`, one per line over the Unix domai
 
 | Method | `params` | `result` |
 |---|---|---|
-| `ping` | `{}` | `{"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."],"hubPort":47311}` (`hubPort` only with `--hub`) |
+| `ping` | `{}` | `{"pid":...,"port":...,"browserAlive":true,"apps":1,"windows":1,"idleExitMs":300000,"uptimeMs":...,"browserWrapper":["..."]}` |
 | `list` | `{}` | `{"apps":[{"appId":"...","origin":"...","windows":1,"nativeLoaded":true,"singleInstance":false,"unloadOnClose":false,"targets":["..."]}],"browserWrapper":["..."]}` |
 | `launch` | `{"configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
 | `window` | `{"url":"http://localhost:PORT/path"}` | `{"targetId":"..."}` (the connection stays open; the event `closed` ends it) |
@@ -125,7 +125,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 
 ```bash
 # Start daemon manually (normally autostarted by launchers)
-aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>] [--hub] [--hub-port <port>] [--hub-origin <origins>] [--hub-token <token>]
+aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
 
 # Inspect / control running daemon
 aerogel daemon ping [--socket <path>]
@@ -136,8 +136,6 @@ aerogel daemon shutdown [--socket <path>]
 # Launch an app through the daemon (autostarts daemon if needed)
 aerogel launch [--config <path>] [--app-dir <dir>] [--variant <name>] [--instance-key <key>] [--browser-wrapper <cmd>] [--browser-args <str>] [--file <path>] [--file-rw <path>] [--daemon-only | --no-daemon] [-- <argv...>]
 ```
-
-The `--hub` flags turn on the channel hub on its own port; see [Channel hub](hub.md).
 
 Use `--app-dir` to load `aerogel.cfg.json` (or `config.json`) from an app's directory.
 Use `--config` with it if the config lives elsewhere. Relative paths for files passed with

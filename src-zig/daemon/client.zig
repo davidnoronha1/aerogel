@@ -398,12 +398,6 @@ fn daemonAnswers(allocator: std.mem.Allocator, socket_path: []const u8, requeste
     return true;
 }
 
-/// True when `AEROGEL_HUB` is set to anything but empty or `0`.
-pub fn hubRequested(environ: *const std.process.Environ.Map) bool {
-    const v = environ.get("AEROGEL_HUB") orelse return false;
-    return v.len > 0 and !std.mem.eql(u8, v, "0");
-}
-
 fn spawnDaemonDetached(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -456,9 +450,6 @@ fn spawnDaemonDetached(
     if (requested.explicit_args or requested.raw_args != null) {
         try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested.raw_args orelse ""}));
     }
-    // A launcher that autostarts the daemon can't know whether some other
-    // tool wants the hub, so the session says so once: AEROGEL_HUB=1.
-    if (hubRequested(environ)) try argv.append(a, "--hub");
 
     const path = environ.get("PATH");
     const resolved_bin = platform.process.findProgram(a, io, path, daemon_bin) catch blk: {

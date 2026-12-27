@@ -165,8 +165,6 @@ pub const PingResult = struct {
     uptimeMs: i64,
     browserWrapper: ?[]const []const u8 = null,
     browserArgs: ?[]const []const u8 = null,
-    /// Set when the hub is on (`--hub`).
-    hubPort: ?u16 = null,
 };
 
 pub const ListResult = struct {
@@ -192,7 +190,6 @@ pub const WindowResult = struct {
 pub const Result = struct {
     pid: ?i64 = null,
     port: ?u16 = null,
-    hubPort: ?u16 = null,
     browserAlive: ?bool = null,
     apps: ?std.json.Value = null,
     windows: ?usize = null,
