@@ -5,8 +5,9 @@
 //!     a connected producer WebSocket, or `hub.set` on the control socket.
 //!   - `updated_at_ms`: timestamp of the last update.
 //!
-//! External producers talk to `http://127.0.0.1:<port>/_hub/<channel>` (HTTP
-//! GET/POST/PUT or WebSocket). Browser extensions authenticate via `Origin`
+//! External producers talk to `http://127.0.0.1:47311/_hub/<channel>` (HTTP
+//! GET/POST/PUT or WebSocket). That port is the same everywhere, so they need
+//! no configuration; apps stay on the daemon's own port, and keep their origins. Browser extensions authenticate via `Origin`
 //! (`chrome-extension://...`, or exact matches from `--hub-origin`). Local
 //! scripts without an `Origin` header authenticate via `--hub-token` when set.
 //! Local desktop tools read snapshots, push updates, send commands back down
@@ -23,6 +24,7 @@ const message = @import("../protocol/message.zig");
 const protocol = @import("protocol.zig");
 
 pub const path_prefix = "/_hub/";
+/// Where the hub listens unless told otherwise (`--hub-port`).
 pub const default_port: u16 = 47311;
 pub const max_channel_bytes: usize = 64;
 pub const max_payload_bytes: usize = 4 * 1024 * 1024;
@@ -205,8 +207,12 @@ pub const Hub = struct {
         if (self.options.token) |t| self.allocator.free(t);
     }
 
-    pub fn handleHttp(self: *Hub, port: u16, req: *server_mod.Request, res: *server_mod.Response) !void {
-        if (!isLoopbackHost(req.header("Host"), port)) {
+    /// `ports` are the ones the daemon listens on.
+    pub fn handleHttp(self: *Hub, ports: []const u16, req: *server_mod.Request, res: *server_mod.Response) !void {
+        const host = req.header("Host");
+        for (ports) |port| {
+            if (isLoopbackHost(host, port)) break;
+        } else {
             return res.send(403, "text/plain; charset=utf-8", "Forbidden host");
         }
         const channel = extractChannel(req.path) orelse {

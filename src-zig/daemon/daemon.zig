@@ -60,6 +60,8 @@ pub const Options = struct {
     browser_args: ?[]const u8 = null,
     /// Enable the generic `/_hub/<channel>` endpoint and `hub.*` control methods.
     hub: bool = false,
+    /// The hub's own fixed port, next to the apps' one.
+    hub_port: u16 = hub_mod.default_port,
     /// Comma-separated exact `Origin` allowlist for `/_hub/<channel>`.
     hub_origin: ?[]const u8 = null,
     /// Optional Bearer token required for `/_hub/<channel>` requests without `Origin`.
@@ -122,6 +124,7 @@ pub const Daemon = struct {
     external_windows: std.ArrayList(ExternalWindow) = .empty,
     helper_pids: std.ArrayList(platform.process.Pid) = .empty,
     hub: ?hub_mod.Hub = null,
+    hub_listener: ?socket_mod.Listener = null,
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
@@ -192,12 +195,9 @@ pub const Daemon = struct {
         errdefer if (browser_args_argv) |a| wrapper_mod.freeArgv(allocator, a);
 
         // A stable port keeps each app's origin, and so its stored data,
-        // across daemon restarts. With `--hub`, default to a single fixed
-        // port so external clients (e.g. browser extensions) need no config.
+        // across daemon restarts.
         const preferred_port = if (options.port != 0)
             options.port
-        else if (options.hub)
-            hub_mod.default_port
         else
             socket_mod.stablePort(profile_dir);
         const http_server = try BridgeHttpServer.init(allocator, io, .{
@@ -217,6 +217,16 @@ pub const Daemon = struct {
         errdefer allocator.destroy(self);
 
         const now = time_mod.milliTimestamp();
+
+        var hub_listener: ?socket_mod.Listener = if (options.hub and options.hub_port != http_server.port)
+            socket_mod.Listener.bindAndListen(io, options.hub_port) catch |err| blk: {
+                log_mod.logger.warn("[hub] Could not listen on port {d}: {t}. Browser extensions will not reach the hub.", .{ options.hub_port, err });
+                break :blk null;
+            }
+        else
+            null;
+        errdefer if (hub_listener) |*l| l.close(io);
+        if (hub_listener) |l| platform.handle.setNonBlocking(l.server.socket.handle);
 
         const hub_opt: ?hub_mod.Hub = if (options.hub)
             try hub_mod.Hub.init(allocator, .{ .origin = options.hub_origin, .token = options.hub_token })
@@ -238,6 +248,7 @@ pub const Daemon = struct {
             .cdp = undefined,
             .loop = loop,
             .hub = hub_opt,
+            .hub_listener = hub_listener,
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
@@ -326,6 +337,8 @@ pub const Daemon = struct {
 
             try self.loop.appendPollFds(&pollfds);
             if (self.hub) |*h| try h.appendPollFds(&pollfds);
+            const hub_listen_idx = pollfds.items.len;
+            if (self.hub_listener) |l| try pollfds.append(self.allocator, pollFd(l.server.socket.handle, POLL.IN));
 
             const pw_start = pollfds.items.len;
             const pw_count = self.pending_windows.items.len;
@@ -367,6 +380,9 @@ pub const Daemon = struct {
             // 2. WebSocket and HTTP connections.
             self.loop.processReady(pollfds.items, (pollfds.items[1].revents & POLL.IN) != 0);
             if (self.hub) |*h| h.processReady(pollfds.items);
+            if (self.hub_listener) |l| {
+                if ((pollfds.items[hub_listen_idx].revents & POLL.IN) != 0) self.loop.engine.acceptFrom(l.server.socket.handle);
+            }
 
             // 4. External/pending window control connections.
             self.processPendingWindowPolls(pollfds.items, pw_start, pw_count);
@@ -418,7 +434,7 @@ pub const Daemon = struct {
         const self: *Daemon = @ptrCast(@alignCast(ctx.?));
         if (self.hub) |*h| {
             if (std.mem.startsWith(u8, req.path, hub_mod.path_prefix)) {
-                return h.handleHttp(self.http_port, req, res);
+                return h.handleHttp(&.{ self.http_port, self.options.hub_port }, req, res);
             }
         }
         if (self.single_app) |app| {
@@ -835,6 +851,8 @@ pub const Daemon = struct {
         self.loop.stopAndDestroy();
         if (self.hub) |*h| h.deinit();
         self.hub = null;
+        if (self.hub_listener) |*l| l.close(self.io);
+        self.hub_listener = null;
 
         self.reapPendingUnloads();
 

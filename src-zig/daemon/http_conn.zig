@@ -351,7 +351,12 @@ pub const Engine = struct {
     /// Accept every queued connection (the listener is non-blocking).
     pub fn acceptReady(self: *Engine) void {
         if (self.server.listener == null) return;
-        const listen_fd = self.listenHandle();
+        self.acceptFrom(self.listenHandle());
+    }
+
+    /// Accept what waits on `listen_fd`, which must be non-blocking. For a host
+    /// that serves the same requests on a second port.
+    pub fn acceptFrom(self: *Engine, listen_fd: platform.Handle) void {
         while (platform.ipc.accept(listen_fd)) |fd| {
             if (self.conns.items.len >= self.connection_limit and !self.evictIdle()) {
                 platform.handle.close(fd);

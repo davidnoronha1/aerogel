@@ -517,6 +517,8 @@ pub const App = struct {
         token: ?*const [32]u8 = null,
         proxy: ?[]const u8 = null,
         browser_args: ?[]const u8 = null,
+        /// Run the channel hub (docs/daemon.md) if this starts the daemon.
+        hub: bool = false,
     };
 
     /// Chromium needs a distinct URL for each surface. Keep the original URL
@@ -561,6 +563,7 @@ pub const App = struct {
             });
         }
         if (opts.browser_args) |args| options.browser_args = args;
+        options.hub = opts.hub;
         try server.useFirst(self, desktopIndex);
         self.desktop_window = window;
         if (window.popoutHeight() != null) {

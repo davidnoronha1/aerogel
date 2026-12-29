@@ -114,6 +114,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 - **Tracking**: `Target.targetDestroyed` and `Target.detachedFromTarget` remove targets from the app, revoke that window's launcher-granted file scope (`FileGrants.revokeScope`), and decrement `IdleTimer.active_windows`.
 - **File grant lifecycle**: grants are per-app and isolated by origin. Launcher-argument grants belong to a fresh non-zero scope owned by the requesting window; reusing a window for another launch revokes the old scope and installs the new one before injecting the payload. Removing a target revokes its window scope; every remaining grant (including app-wide grants created by native `grant_file` callbacks, which use scope `0`) is revoked when the app unloads or the daemon exits. A failed launch revokes its not-yet-transferred scope; a pending scope is transferred to the target entry only when the target is fully created.
 - **Native module retention**: configured per app via `"unloadOnClose"` in `aerogel.cfg.json` (default `false` — keep warm until daemon exit, because `dlclose` is unsafe for some native libraries such as GStreamer). When `true`, the daemon drains in-flight HTTP refs, stops the worker thread, tears down the bridge/sub-server, frees the app's `FileGrants` registry (dropping all its grants), and calls `dlclose` when the app's last window closes.
+- **Channel hub**: `--hub` also listens on `127.0.0.1:47311` (`--hub-port`), so that browser extensions can exchange JSON with desktop tools over `/_hub/<channel>` ([hub.zig](../src-zig/daemon/hub.zig)). Apps keep their own port and origins. An app that needs it sets `.hub = true` in its window options, which adds the flag when it starts the daemon. A daemon already running without it is left as it is.
 - **Idle exit**: `--idle-timeout <ms>` (default `300000` = 5 min; `0` disables). When no windows are open for the full timeout, the daemon sends `Browser.close`, waits briefly (falling back to SIGTERM/SIGKILL), stops the HTTP server, unlinks `daemon.sock`, and exits `0`.
 - **Chromium crash recovery**: EOF on the CDP pipe marks `browserAlive = false`, clears tracked targets, unloads `unloadOnClose` apps, and restarts the idle clock. The next `launch` request respawns Chromium and re-attaches automatically.
 
@@ -125,7 +126,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 
 ```bash
 # Start daemon manually (normally autostarted by launchers)
-aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
+aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>] [--hub] [--hub-port <port>] [--hub-origin <origins>] [--hub-token <token>]
 
 # Inspect / control running daemon
 aerogel daemon ping [--socket <path>]
