@@ -31,6 +31,7 @@ const FileGrants = files_mod.FileGrants;
 const Config = config_mod.Config;
 const Tasks = @import("server/tasks.zig").Tasks;
 const client = @import("daemon/client.zig");
+const socket_util = @import("daemon/socket_util.zig");
 const DesktopWindow = @import("desktop.zig");
 const capability_mod = @import("capability.zig");
 
@@ -587,6 +588,11 @@ pub const App = struct {
     /// Show the app in a window of the shared daemon and serve it until the
     /// window closes or stop is requested. `options.stop_flag` is replaced.
     pub fn runInDaemonWindow(self: *App, process_init: std.process.Init, options: client.WindowOptions) !client.WindowExitReason {
+        if (self.builtin_fs) |builtin_fs| {
+            var paths = try socket_util.resolveRuntimePaths(self.allocator, process_init.environ_map, options.socket_path);
+            defer paths.deinit(self.allocator);
+            if (builtin_fs.daemon_socket == null) builtin_fs.daemon_socket = try builtin_fs.allocator.dupe(u8, paths.socket);
+        }
         try self.start();
         var stop: std.atomic.Value(bool) = .init(false);
         // `openWindow` waits for the window to close; the loop serves it meanwhile.

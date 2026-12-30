@@ -5,6 +5,7 @@ const std = @import("std");
 const platform = @import("../platform/platform.zig");
 const message = @import("../protocol/message.zig");
 const time_mod = @import("../util/time.zig");
+const preview = @import("../files/preview.zig");
 
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
@@ -34,6 +35,7 @@ pub const Command = enum {
     @"hub.set",
     @"hub.send",
     @"hub.subscribe",
+    @"files.search",
 };
 
 pub const EnvEntry = struct {
@@ -69,6 +71,11 @@ pub const Params = struct {
     /// omitted when empty (and when older clients send no explicit grants).
     /// Bare `argv` entries are never promoted to grants by the client.
     files: ?[]const LaunchFile = null,
+    /// For `files.search`: canonical folders to search in.
+    roots: ?[]const []const u8 = null,
+    maxDepth: ?u32 = null,
+    query: ?[]const u8 = null,
+    limit: ?u32 = null,
 };
 
 const Request = struct { id: ?u32 = null, method: []const u8, params: Params = .{} };
@@ -186,6 +193,14 @@ pub const WindowResult = struct {
     targetId: []const u8,
 };
 
+/// A file or folder that `files.search` found.
+pub const FoundFile = struct {
+    path: []const u8,
+    size: u64,
+    mtimeMs: i64,
+    kind: preview.Kind,
+};
+
 /// Any result, for clients; only the fields of the one asked for are set.
 pub const Result = struct {
     pid: ?i64 = null,
@@ -210,6 +225,7 @@ pub const Result = struct {
     sent: ?usize = null,
     ok: ?bool = null,
     updatedAtMs: ?i64 = null,
+    found: ?[]const FoundFile = null,
 };
 
 pub const Reply = message.Reply(Result);
@@ -295,6 +311,8 @@ pub const Wait = struct {
     stop_flag: ?*const std.atomic.Value(bool) = null,
     /// After this long for the whole line, `error.TimedOut`.
     timeout_ms: ?i64 = null,
+    /// Nothing follows the line, so more than a byte at a time may be read.
+    only_line: bool = false,
 };
 
 /// Read a single `\n`-terminated line from a handle up to `max_bytes`; null at
@@ -309,7 +327,8 @@ pub fn readLineFd(
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
-    var chunk: [1]u8 = undefined;
+    var chunk_buf: [4096]u8 = undefined;
+    const chunk = if (wait.only_line) &chunk_buf else chunk_buf[0..1];
     while (buf.items.len < max_bytes) {
         if (wait.stop_flag != null or deadline != null) {
             if (wait.stop_flag) |flag| if (flag.load(.acquire)) return error.Stopped;
@@ -321,13 +340,14 @@ pub fn readLineFd(
             };
             if (ready == 0) continue;
         }
-        const n = platform.handle.read(fd, &chunk) catch return error.ReadFailed;
+        const n = platform.handle.read(fd, chunk) catch return error.ReadFailed;
         if (n == 0) {
             if (buf.items.len == 0) return null;
             break;
         }
-        if (chunk[0] == '\n') break;
-        try buf.append(allocator, chunk[0]);
+        const end = std.mem.indexOfScalar(u8, chunk[0..n], '\n');
+        try buf.appendSlice(allocator, chunk[0 .. end orelse n]);
+        if (end != null) break;
     }
     if (buf.items.len >= max_bytes) return error.MessageTooLarge;
     return try buf.toOwnedSlice(allocator);

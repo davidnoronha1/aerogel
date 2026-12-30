@@ -31,6 +31,7 @@ const files_mod = @import("grants.zig");
 const FileGrants = files_mod.FileGrants;
 const preview_mod = @import("preview.zig");
 const index_cache_mod = @import("index_cache.zig");
+const client = @import("../daemon/client.zig");
 
 pub const max_payload_header: usize = 64 * 1024;
 
@@ -104,6 +105,8 @@ pub const BuiltinFs = struct {
     home: []u8 = &.{},
     /// Two-tier file index cache (in-memory + optional SQLite persistence).
     cache: index_cache_mod.IndexCache,
+    /// The daemon to ask when searching, before `cache`. Set by an app that has its window in one.
+    daemon_socket: ?[]u8 = null,
 
     /// Returns null when the config does not opt in. Fails (and the caller
     /// should log and continue without the capability) if a root is missing,
@@ -175,6 +178,7 @@ pub const BuiltinFs = struct {
 
     pub fn deinit(self: *BuiltinFs) void {
         self.cache.deinit();
+        if (self.daemon_socket) |path| self.allocator.free(path);
         for (self.roots) |r| {
             self.allocator.free(r.dir);
             self.allocator.free(r.label);
@@ -394,7 +398,7 @@ pub const BuiltinFs = struct {
     }
 
     /// Search filenames within configured roots (or one validated `root` beneath them).
-    /// Backed by the two-tier in-memory + SQLite `IndexCache` with background refresh.
+    /// The daemon answers from an index it keeps up to date. Without one, `cache` does.
     fn fsSearch(self: *BuiltinFs, a: std.mem.Allocator, out_alloc: std.mem.Allocator, payload: []const u8) ![]u8 {
         const Req = struct {
             query: []const u8 = "",
@@ -417,14 +421,9 @@ pub const BuiltinFs = struct {
             for (self.roots) |r| try roots.append(a, r.dir);
         }
 
-        const hits = try self.cache.search(
-            a,
-            roots.items,
-            @min(req.maxDepth, 12),
-            req.query,
-            req.limit,
-            req.refresh,
-        );
+        const depth = @min(req.maxDepth, 12);
+        const hits = self.searchInDaemon(a, roots.items, depth, req.query, req.limit) catch
+            try self.cache.search(a, roots.items, depth, req.query, req.limit, req.refresh);
 
         const Match = struct {
             path: []const u8,
@@ -453,6 +452,16 @@ pub const BuiltinFs = struct {
             };
         }
         return std.json.Stringify.valueAlloc(out_alloc, Out{ .matches = matches }, .{});
+    }
+
+    fn searchInDaemon(self: *BuiltinFs, a: std.mem.Allocator, roots: []const []const u8, depth: u32, query: []const u8, limit: u32) ![]preview_mod.IndexEntry {
+        const found = try client.searchFiles(a, self.daemon_socket orelse return error.NoDaemon, roots, depth, query, limit);
+        const hits = try a.alloc(preview_mod.IndexEntry, found.len);
+        for (found, hits) |f, *hit| {
+            const path = try a.dupe(u8, f.path);
+            hit.* = .{ .path = path, .name = path[path.len - std.fs.path.basename(path).len ..], .size = f.size, .mtime_ms = f.mtimeMs, .kind = f.kind };
+        }
+        return hits;
     }
 
     fn openAndGrant(self: *BuiltinFs, path: []const u8, allow_write: bool) !struct {

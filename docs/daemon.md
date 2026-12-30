@@ -79,6 +79,7 @@ The messages of `src-zig/protocol/message.zig`, one per line over the Unix domai
 | `launch` | `{"configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
 | `window` | `{"url":"http://localhost:PORT/path"}` | `{"targetId":"..."}` (the connection stays open; the event `closed` ends it) |
 | `close` | `{"targetId":"..."}` | `{}` |
+| `files.search` | `{"roots":["/home/me"],"maxDepth":10,"query":"...","limit":50}` | `{"found":[{"path":"...","size":1,"mtimeMs":1,"kind":"text"}]}`. Runs on the worker ([file_search.zig](../src-zig/daemon/file_search.zig)). The first search of the same roots and depth walks them; later ones follow changes |
 | `shutdown` | `{}` | `{}` |
 
 A launcher that meets a daemon from before this format reports `DaemonVersionMismatch`; end that daemon process and launch again.

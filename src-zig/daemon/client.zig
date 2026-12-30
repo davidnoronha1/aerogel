@@ -236,7 +236,9 @@ fn exchange(allocator: std.mem.Allocator, socket_path: []const u8, method: proto
     const line = try protocol.encodeRequest(allocator, method, params);
     defer allocator.free(line);
     try platform.handle.writeAll(fd, line);
-    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, wait));
+    var one = wait;
+    one.only_line = true;
+    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, one));
 }
 
 /// Send one request to the daemon at the default or overridden socket.
@@ -324,6 +326,25 @@ pub fn hubSend(
     var parsed_val = try std.json.parseFromSlice(std.json.Value, allocator, value_json, .{});
     defer parsed_val.deinit();
     return request(allocator, environ, socket_override, .@"hub.send", .{ .channel = channel, .value = parsed_val.value });
+}
+
+/// Search file names in the daemon's index of `roots`, which it keeps up to date. Fails if
+/// no daemon runs, or one that cannot do this. The result is allocated in `arena`.
+pub fn searchFiles(
+    arena: std.mem.Allocator,
+    socket_path: []const u8,
+    roots: []const []const u8,
+    max_depth: u32,
+    query: []const u8,
+    limit: u32,
+) ![]const protocol.FoundFile {
+    const reply = try exchange(arena, socket_path, .@"files.search", .{
+        .roots = roots,
+        .maxDepth = max_depth,
+        .query = query,
+        .limit = limit,
+    }, .{ .timeout_ms = 2000 });
+    return (reply.value.result orelse return error.SearchFailed).found orelse error.SearchFailed;
 }
 
 // ---------------------------------------------------------------------------

@@ -30,6 +30,7 @@ src-zig/platform/
 ├── sandbox.zig       # per-thread sandbox (Landlock), or an explicit "not sandboxed"
 ├── shortcuts.zig     # desktop shortcuts (.desktop / .app / Start Menu)
 ├── random.zig        # CSPRNG
+├── watch.zig         # which folders had names added, removed or renamed in them
 ├── tests.zig         # native backend vs. generic fallback equivalence tests
 ├── linux/            # Linux-only backends
 ├── posix/            # generic POSIX backends (macOS and the BSDs use these today)
@@ -80,6 +81,7 @@ then use `platform.fs.openReadNoFollow(...)`, `platform.event.poll(...)`, etc.
 | dynlib | `MemoryImage` | memfd + `/proc/self/fd/N` | none, so a temp file is used | none, so a temp file is used | none |
 | sandbox | `apply`, `abiVersion`, `available` | Landlock | none: `apply` returns `.unsupported_os` | same | none |
 | shortcuts | `createShortcut`, `deleteShortcut`, `shortcutExists` | XDG `.desktop` | `.app` bundle (macOS) | Start Menu `.bat` | — |
+| watch | `FolderWatcher` (names added, removed or renamed in a folder) | inotify | `Unsupported` (kqueue planned) | `Unsupported` (ReadDirectoryChangesW planned) | none: callers list folders again |
 | random | `fill`, `hex16` | getrandom (falls back to `/dev/urandom`) | arc4random_buf where libc has it | RtlGenRandom (unverified) | `/dev/urandom` |
 
 "libc" is `std.posix.system`: in a Linux build without libc (`zig build nolibc`) the

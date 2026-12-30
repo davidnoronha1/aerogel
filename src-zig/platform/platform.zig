@@ -33,6 +33,7 @@ pub const dynlib = @import("dynlib.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const shortcuts = @import("shortcuts.zig");
 pub const random = @import("random.zig");
+pub const watch = @import("watch.zig");
 
 /// A pollable OS handle: an fd on POSIX, a HANDLE/SOCKET on Windows.
 pub const Handle = handle.Handle;

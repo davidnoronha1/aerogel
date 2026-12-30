@@ -32,6 +32,7 @@ const apps_mod = @import("hosted_app.zig");
 const launch_mod = @import("launch.zig");
 const windows_mod = @import("windows.zig");
 const hub_mod = @import("hub.zig");
+const file_search = @import("file_search.zig");
 const DaemonApp = apps_mod.DaemonApp;
 const revokeWindowGrants = apps_mod.revokeWindowGrants;
 const PendingLaunch = launch_mod.PendingLaunch;
@@ -125,6 +126,7 @@ pub const Daemon = struct {
     helper_pids: std.ArrayList(platform.process.Pid) = .empty,
     hub: ?hub_mod.Hub = null,
     hub_listener: ?socket_mod.Listener = null,
+    file_search: file_search.FileSearch,
 
     idle_timer: idle_mod.IdleTimer,
     next_launch_id: u64 = 1,
@@ -249,6 +251,7 @@ pub const Daemon = struct {
             .loop = loop,
             .hub = hub_opt,
             .hub_listener = hub_listener,
+            .file_search = .{ .allocator = allocator, .io = io },
             .apps_by_slug = std.StringHashMap(*DaemonApp).init(allocator),
             .apps_by_config = std.StringHashMap(*DaemonApp).init(allocator),
             .target_to_slug = std.StringHashMap([]u8).init(allocator),
@@ -618,6 +621,11 @@ pub const Daemon = struct {
             .@"hub.subscribe" => {
                 owns_fd = !self.handleHubSubscribe(client, parsed.value());
             },
+            .@"files.search" => {
+                if (self.file_search.start(&self.loop.tasks, client, line)) {
+                    owns_fd = false;
+                } else |err| self.writeError(client, "search_failed", @errorName(err));
+            },
         }
     }
 
@@ -849,6 +857,7 @@ pub const Daemon = struct {
 
         // Before apps go: closes WebSockets, finishes in-flight saves and frees upload jobs.
         self.loop.stopAndDestroy();
+        self.file_search.deinit();
         if (self.hub) |*h| h.deinit();
         self.hub = null;
         if (self.hub_listener) |*l| l.close(self.io);

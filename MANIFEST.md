@@ -11,6 +11,7 @@ Dependency inventory for the Linux target. Basic POSIX facilities (open/read/wri
 
 ### Event loop / wakeups
 - **eventfd** — daemon wake signal (`src-zig/platform/linux/event.zig`); falls back to a self-pipe on non-Linux.
+- **inotify**: `src-zig/platform/linux/watch.zig`, so that the daemon's file name index follows changes.
 - **poll(2)** — daemon/browser/control sockets and `wlproxy` I/O loops.
 
 ### Filesystem / memory
@@ -48,7 +49,7 @@ Dependency inventory for the Linux target. Basic POSIX facilities (open/read/wri
 - `wlr-virtual-pointer-unstable-v1` used only by live test scripts.
 
 ### Not used
-No X11/XCB, D-Bus, systemd/logind, libinput/DRM/EGL/Vulkan, PipeWire/PulseAudio, rcgroups/seccomp/ptrace, epoll/io_uring/inotify/fanotify, netlink/BPF, OpenSSL.
+No X11/XCB, D-Bus, systemd/logind, libinput/DRM/EGL/Vulkan, PipeWire/PulseAudio, rcgroups/seccomp/ptrace, epoll/io_uring/fanotify, netlink/BPF, OpenSSL.
 
 ---
 
