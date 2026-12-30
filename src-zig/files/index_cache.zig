@@ -2,7 +2,8 @@
 //!
 //! Stores normalized `(path, name, size, mtime_ms, kind)` rows in SQLite so
 //! cold starts of `md-launch` and other apps answer searches in milliseconds,
-//! while stale snapshots refresh on a background thread.
+//! while stale snapshots refresh on a background thread. A search waits briefly
+//! for that refresh, so that it finds files created or deleted moments ago.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,7 +11,11 @@ const sqlite = @import("../util/sqlite.zig");
 const cache_mod = @import("../util/cache.zig");
 const preview_mod = @import("preview.zig");
 
-pub const default_ttl_ms: i64 = cache_mod.default_ttl_ms;
+/// Short, because a walk of a home folder takes milliseconds: just enough that
+/// typing does not walk again on every key.
+pub const default_ttl_ms: i64 = 2 * 1000;
+/// How long a search waits for a refresh before it answers from the old index.
+const refresh_wait_ms: i64 = 250;
 
 const IndexStorage = struct {
     pub const init_sql: ?[*:0]const u8 =
@@ -33,6 +38,14 @@ const IndexStorage = struct {
 
     pub fn deinitValue(_: Allocator, idx: *preview_mod.Index) void {
         idx.deinit();
+    }
+
+    pub fn eql(a: *const preview_mod.Index, b: *const preview_mod.Index) bool {
+        if (a.entries.items.len != b.entries.items.len) return false;
+        for (a.entries.items, b.entries.items) |x, y| {
+            if (x.size != y.size or x.mtime_ms != y.mtime_ms or x.kind != y.kind or !std.mem.eql(u8, x.path, y.path)) return false;
+        }
+        return true;
     }
 
     pub fn load(allocator: Allocator, db: *sqlite.Db, namespace: []const u8, key: []const u8) ?cache_mod.Loaded(preview_mod.Index) {
@@ -247,13 +260,14 @@ pub const IndexCache = struct {
         defer self.inner.allocator.free(key);
 
         if (!force_refresh) {
-            if (try self.inner.getWith(key, out_alloc, SearchCtx{ .query = query, .limit = limit }, []preview_mod.IndexEntry, searchCopy)) |hit| {
-                if (hit.stale) {
-                    if (makeWalkJob(self.inner.allocator, roots, max_depth)) |job| {
-                        self.inner.scheduleRefresh(key, job, buildWalk, freeWalkJob);
-                    }
-                }
-                return hit.value;
+            const ctx: SearchCtx = .{ .query = query, .limit = limit };
+            if (try self.inner.getWith(key, out_alloc, ctx, []preview_mod.IndexEntry, searchCopy)) |hit| {
+                if (!hit.stale) return hit.value;
+                const job = makeWalkJob(self.inner.allocator, roots, max_depth) orelse return hit.value;
+                self.inner.scheduleRefresh(key, job, buildWalk, freeWalkJob);
+                if (!self.inner.waitRefresh(refresh_wait_ms)) return hit.value;
+                const fresh = try self.inner.getWith(key, out_alloc, ctx, []preview_mod.IndexEntry, searchCopy);
+                return if (fresh) |f| f.value else hit.value;
             }
         }
 
