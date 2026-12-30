@@ -229,3 +229,16 @@ test "files: a search on a stale IndexCache sees created and deleted files" {
     try std.testing.expectEqual(@as(usize, 1), (try cache.search(a, &.{root}, 4, "zzzz_new_999", 10, false)).len);
     try std.testing.expectEqual(@as(usize, 0), (try cache.search(a, &.{root}, 4, "zzzz_old_999", 10, false)).len);
 }
+
+test "files: several words match a name in any order and whatever is between them" {
+    var idx = core.Index.init(alloc);
+    defer idx.deinit();
+    try idx.addFile("/h/my-yearly-report.pdf", 1, 0);
+    try idx.addFile("/h/my.txt", 1, 0);
+    for ([_][]const u8{ "my report", "report my" }) |query| {
+        const hits = try idx.search(alloc, query, 10);
+        defer alloc.free(hits);
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("my-yearly-report.pdf", hits[0].name);
+    }
+}
