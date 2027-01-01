@@ -34,7 +34,7 @@
 
 ## Architecture
 
-Aerogel separates application execution into two high-performance planes: an embedded streaming HTTP server for web assets and a binary WebSocket dataplane for zero-copy native function dispatch.
+Aerogel runs every app on one non-blocking `poll()` event loop. The loop serves the web assets over HTTP, carries the binary WebSocket bridge, and talks to the browser over its CDP pipe, with no thread per connection. Native calls go to a worker thread per app that is sandboxed with Landlock before it runs any native code. A standalone app runs the same loop as the shared daemon, with one app in it. [daemon.md](docs/daemon.md) has the full thread budget.
 
 ### 1. Thread Model & Dataplane Architecture
 
@@ -49,27 +49,21 @@ flowchart TD
     end
 
     subgraph HostProcess ["Aerogel Host Process (Zig)"]
-        subgraph MainThread ["Main / Supervisor Thread"]
+        subgraph LoopThread ["Event Loop Thread (one poll() loop)"]
             CLI["CLI & Config Loader"]
-            CDP["CDP / Browser Supervisor"]
-        end
-
-        subgraph HTTPServerThread ["HTTP Server Thread"]
+            CDP["CDP Pipe / Browser Supervisor"]
             BridgeHttpServer["Streaming HTTP Server"]
             ShimInjector["HTML Token & Shim Injector"]
             BlobServer["Raw Binary Blob Endpoint"]
-        end
-
-        subgraph BridgeThread ["WebSocket Bridge Thread"]
-            WSServer["WebSocket Server (:PORT/_aerogel/ws)"]
+            WSServer["WebSocket Bridge (:PORT/_aerogel/ws)"]
             OriginValidator["Strict Origin & Token Validator"]
             Gatekeeper["Function Permission Gatekeeper"]
-            TopicQueue["Topic Message Dispatcher"]
+            TopicQueue["Outbox & Topic Messages"]
         end
 
-        subgraph WorkerThread ["Sandboxed Worker Thread (Landlock LSM)"]
+        subgraph WorkerThread ["Sandboxed Worker Thread, one per app (Landlock LSM)"]
             SandboxEnv["Landlock LSM + PR_SET_NO_NEW_PRIVS"]
-            BridgeDispatcher["Call Dispatcher"]
+            BridgeDispatcher["Call Queue & Dispatcher"]
             ArenaAlloc["Monotonic Arena Allocator"]
         end
     end
@@ -92,13 +86,13 @@ flowchart TD
     JSBridge <-->|"ws://localhost:PORT/_aerogel/ws"| OriginValidator
     OriginValidator --> WSServer
     WSServer <--> Gatekeeper
-    Gatekeeper <-->|"In-Memory Queue"| BridgeDispatcher
+    Gatekeeper <-->|"Call Queue"| BridgeDispatcher
 
     BridgeDispatcher --> SandboxEnv
     SandboxEnv --> CExport
     CExport --> ArenaAlloc
     CExport -.->|"Spawns (Inherits Sandbox)"| AsyncThread
-    AsyncThread -->|"send_message 'topic'"| TopicQueue
+    AsyncThread -->|"send_message 'topic' (wakes the loop)"| TopicQueue
     TopicQueue --> WSServer
     WSServer --> JSBridge
 ```
@@ -253,7 +247,7 @@ Comprehensive guides and specifications:
 ## Prerequisites
 
 - **[Zig](https://ziglang.org/)**: `0.17` (at least `0.17.0-dev.1893`, from `build.zig.zon`)
-- **[Bun](https://bun.sh/)** or **Node.js**: For frontend asset bundling
+- **[Bun](https://bun.sh/)**: For frontend asset bundling (the Makefiles call `bun`)
 - **[UPX](https://github.com/upx/upx)** *(optional)*: For binary compression
 
 ---
@@ -279,18 +273,23 @@ make -C demos/bridge_demo generate-types  # or: aerogel-tool types --library dem
 ### 2. Package a Microapp into a Standalone Binary
 
 ```bash
-# Package DiskSpace into a single executable
-make -C diskspace package
+# Build the production host, then package DiskSpace into a single executable
+make package-diskspace
 ./diskspace/diskspace-package
+
+# Or package the bridge demo as ./demo-app
+make package
 ```
 
 ### 3. Run in Development Mode
 
 Clone with `--recurse-submodules`, or run `git submodule update --init`: `diskspace/` and `gsnode/` are submodules.
 
-
 ```bash
-# Run Aerogel with live frontend reload (standalone mode)
+# Build the demos' native libraries first (or use make run-diskspace, which does both)
+make build-native
+
+# Run Aerogel with live frontend reload (standalone mode; the config starts `bun run dev`)
 ./zig-out/bin/aerogel --config diskspace/aerogel.cfg.json
 
 # Or launch via the shared daemon (autostarts on demand, exits when idle)
@@ -310,18 +309,20 @@ aerogel/
 │   ├── main.zig          # CLI entry point: standalone, `daemon`, `launch`, `app` (delegates runtime to app.zig)
 │   ├── lib.zig           # Public library API (`@import("aerogel")`)
 │   ├── app.zig           # App lifecycle, package detection, middleware hooks, installer wiring
+│   ├── app_core.zig      # What an app needs behind its pages, in standalone mode and in the daemon
 │   ├── config.zig        # Configuration parser, variant merger, and permissions validator
 │   ├── capability.zig    # Native features a program compiles in and hands to `App.init`
 │   ├── desktop.zig       # Localhost app windows through the daemon (widgets, dialogs; docs/desktop.md)
 │   ├── web_app.zig       # `aerogel app`: front-end-only web apps
+│   ├── pwa_install.zig   # `aerogel install-pwa`: installing a front-end-only web app
 │   ├── tool.zig          # `aerogel-tool`: package / inspect / unpack / types
 │   ├── packager/         # Build, inspect and unpack self-extracting packages; TypeScript codegen
-│   ├── daemon/           # Shared daemon: control socket, launch, windows, idle exit, channel hub
+│   ├── daemon/           # Shared daemon: control socket, launch, windows, idle exit, channel hub, file search
 │   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, channels, and blob server
 │   ├── browser/          # Browser launch flags, JS API shim, wrapper and singleton handling
 │   ├── protocol/         # CDP, PWA, layer-proxy and the shared JSON message format
 │   ├── files/            # File grants, built-in filesystem functions, previews
-│   ├── server/           # Embedded streaming HTTP server and event loop
+│   ├── server/           # Embedded streaming HTTP server, the poll() event loop and its tasks
 │   ├── net/              # Loopback sockets and WebSocket framing
 │   ├── security/         # Sandbox config (Landlock backend lives in platform/)
 │   ├── util/             # Logging, MIME, compression, caching, paths, SQLite
