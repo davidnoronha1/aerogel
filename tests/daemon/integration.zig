@@ -463,6 +463,7 @@ test "daemon: external window lifecycle updates idle timer and sends closed even
         .io = io,
         .environ_map = &env,
         .options = .{},
+        .file_search = .{ .allocator = alloc, .io = std.testing.io },
         .paths = .{
             .dir = try alloc.dupe(u8, "/tmp"),
             .socket = try alloc.dupe(u8, sock_path),

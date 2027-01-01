@@ -235,6 +235,7 @@ Comprehensive guides and specifications:
 - **[md-layer-proxy](wlproxy/README.md)** and its **[design notes](docs/layer-proxy-design.md)**: Showing Chromium windows as Wayland layer-shell panels (Linux only).
 - **[Progressive Web Apps & Window Controls Overlay](PWA.md)**: PWA installation, custom title bars, and OS shortcuts.
 - **[Platform Layer](docs/platform.md)**: Where OS-specific code lives, and how to keep other targets compiling.
+- **[Manifest](MANIFEST.md)**: Every Linux kernel interface, library, tool and path aerogel depends on.
 
 ---
 
@@ -295,7 +296,7 @@ Clone with `--recurse-submodules`, or run `git submodule update --init`: `disksp
 # Or launch via the shared daemon (autostarts on demand, exits when idle)
 ./zig-out/bin/aerogel launch --config demos/bridge_demo/aerogel.cfg.json -- file.txt
 
-# Start the shared daemon yourself, with the channel hub on port 47311
+# Start the shared daemon yourself, with the channel hub also listening on port 47311
 ./zig-out/bin/aerogel daemon --hub
 ```
 

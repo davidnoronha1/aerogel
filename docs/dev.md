@@ -301,14 +301,16 @@ has the helpers for conditional writes and conflicts.
 
 **Built-in filesystem functions.** `builtinFs.roots` lets the page list, open and save inside chosen
 folders, with no native code: `fs_roots`, `fs_stat`, `fs_list`, `fs_open`, `fs_revoke`, `fs_save_as`,
-`fs_mkdir`. Each must also be in `permissions.functions`.
+`fs_mkdir`, and `fs_search` to find files by name. Each must also be in `permissions.functions`.
+When the window runs in the shared daemon, the daemon answers `fs_search` from one index that it
+keeps up to date by watching the folders, so a search only looks at folders whose names changed.
 
 ```zig
 const roots = [_]aerogel.builtin_fs.Root{.{ .path = "~", .access = .read }};
 .config = .{ .builtinFs = .{ .roots = &roots }, ... }
 ```
 
-**In minidesktop:** md-launch's file search uses a read-only root at `~`.
+**In minidesktop:** md-launch's file search uses a read-only root at `~`, and finds files as you type.
 
 **Blobs.** Native code that produces something for the browser to show (an image, a video) can hand
 it over as a one-shot blob URL instead of inline bytes.
@@ -359,12 +361,13 @@ More detail: [desktop.md](desktop.md), [layer-proxy-design.md](layer-proxy-desig
 ## 9. The shared daemon and launching
 
 One daemon process holds one warm Chromium for every app. It starts on the first launch and exits
-after 5 minutes with no windows. Each app gets its own origin, `http://<app>.localhost:47311`, so
-apps keep separate storage. The daemon always uses port 47311 unless given `--port`.
+after 5 minutes with no windows. Each app gets its own origin, `http://<app>.localhost:<port>`, so
+apps keep separate storage. The port comes from the profile folder, so it stays the same across
+restarts and apps keep their data. `--port` picks one yourself.
 
 ```sh
 aerogel launch --app-dir <dir> [--file <path>] [--file-rw <path>] [-- <argv...>]
-aerogel daemon [--port <port>] [--idle-timeout <ms>] [--hub] ...
+aerogel daemon [--port <port>] [--idle-timeout <ms>] [--hub] [--hub-port <port>] ...
 aerogel daemon ping | list | close --target <id> | shutdown
 ```
 
@@ -381,7 +384,8 @@ More detail: [daemon.md](daemon.md).
 
 ## 10. The channel hub
 
-With `aerogel daemon --hub`, the daemon also keeps named JSON channels that programs outside aerogel
+With `aerogel daemon --hub`, the daemon also listens on `127.0.0.1:47311` (`--hub-port` to change it)
+and keeps named JSON channels that programs outside aerogel
 can write to, such as a browser extension, and that desktop tools can read and send commands
 through.
 
@@ -391,13 +395,20 @@ through.
 | A desktop tool | `aerogel.client.hubGet`, `hubSet`, `hubSend`, `hubList`, or `hub.subscribe` on the control socket |
 
 `--hub-origin <origins>` limits which extension origins may connect, and `--hub-token <token>`
-requires a bearer token from clients with no `Origin`.
+requires a bearer token from clients with no `Origin`. Apps keep their own port, so turning the hub
+on or off doesn't touch their data.
 
-**In minidesktop:** the md-launch Tabs extension
+An app that needs the hub sets `.hub = true` in its window options. When that app is the one that
+starts the daemon, the daemon starts with `--hub`. A daemon that is already running without it is
+left as it is.
+
+**In minidesktop:** md-launch and md-bar set `.hub = true`
+([launch/src/main.zig](https://github.com/davidnoronha1/minidesktop/blob/master/launch/src/main.zig)), so
+whichever starts first brings the hub up. The md-launch Tabs extension
 ([launch/chromium-tabs/](https://github.com/davidnoronha1/minidesktop/tree/master/launch/chromium-tabs))
 keeps the `tabs` channel up to date over a WebSocket. md-launch's `@t` mode reads it with `hubGet`
 and sends `{"action":"focus","tabId":…}` back down with `hubSend`
-([launch/src/tabs.zig](https://github.com/davidnoronha1/minidesktop/blob/master/launch/src/tabs.zig)).
+([md-shared/src/tabs.zig](https://github.com/davidnoronha1/minidesktop/blob/master/md-shared/src/tabs.zig)).
 
 ---
 

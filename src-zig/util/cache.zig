@@ -46,6 +46,7 @@ pub const Options = struct {
 /// - `pub fn save(db: *sqlite.Db, namespace: []const u8, key: []const u8, updated_ms: i64, val: *const T) void`
 /// - `pub fn remove(db: *sqlite.Db, namespace: []const u8, key: []const u8) void`
 /// - `pub fn clear(db: *sqlite.Db, namespace: []const u8) void`
+/// - `pub fn eql(a: *const T, b: *const T) bool`: a refresh that changed nothing is then not saved again
 pub fn Cache(comptime T: type, comptime Storage: type) type {
     return struct {
         const Self = @This();
@@ -254,6 +255,17 @@ pub fn Cache(comptime T: type, comptime Storage: type) type {
             self.mutex.unlock(self.io);
         }
 
+        /// Wait for the running refresh, if any. False if it takes longer than `timeout_ms`.
+        pub fn waitRefresh(self: *Self, timeout_ms: i64) bool {
+            // Polls, because an `Io.Event` cannot be reset while another search may still be waking from it.
+            const start = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            while (self.refreshing.load(.acquire)) {
+                if (std.Io.Clock.awake.now(self.io).toMilliseconds() - start >= timeout_ms) return false;
+                self.io.sleep(.fromMilliseconds(1), .awake) catch return false;
+            }
+            return true;
+        }
+
         fn putLocked(self: *Self, key: []const u8, value: T, updated_ms: i64) !void {
             if (self.entries.getPtr(key)) |existing| {
                 Storage.deinitValue(self.allocator, &existing.value);
@@ -294,7 +306,11 @@ pub fn Cache(comptime T: type, comptime Storage: type) type {
                 Storage.deinitValue(self.allocator, &fresh);
                 return;
             }
-            if (@hasDecl(Storage, "save")) {
+            const unchanged = if (@hasDecl(Storage, "eql"))
+                if (self.entries.getPtr(task.key)) |old| Storage.eql(&old.value, &fresh) else false
+            else
+                false;
+            if (@hasDecl(Storage, "save") and !unchanged) {
                 if (self.db) |*db| Storage.save(db, self.namespace, task.key, now, &fresh);
             }
             self.putLocked(task.key, fresh, now) catch {

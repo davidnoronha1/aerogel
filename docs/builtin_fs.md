@@ -72,6 +72,16 @@ promise whose message is the error name, for example `OutsideRoots`,
 | `fs_search` | `{ query, limit?, root?, maxDepth? }` | `{ matches: [{ path, name, size, mtimeMs, kind, mime, language }] }` |
 | `fs_preview` | `{ path }` (a regular file) | `{ path, kind, mime, language, text, token, size }` |
 
+An app with its window in the shared daemon has `fs_search` answered by the daemon
+(`files.search` in [daemon.md](daemon.md)). The daemon keeps the index in memory and watches
+its folders, so a search lists only the folders in which names changed since the last one.
+
+Without a daemon, or where folders cannot be watched (only Linux has a watcher so far),
+`fs_search` keeps its own index. When it is more than 2 seconds old, a search
+walks the roots again and waits up to 250 ms for the result. If the walk takes longer, that
+search answers from the old index and later ones use the new one. Pass `refresh: true` to
+always wait. Hidden files, `node_modules` and anything below `maxDepth` are not indexed.
+
 `fs_open` makes a file grant, the same kind as `/_aerogel/file/<token>`. Read the
 bytes with `fetch(window.aerogel.fileUrl(token))`, including `Range` requests. Writes
 go back through a `PUT` to the same URL, with the usual `If-Match` check. A grant

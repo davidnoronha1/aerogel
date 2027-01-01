@@ -206,3 +206,39 @@ test "files: IndexCache caches in memory, persists to SQLite, and refreshes on d
         try std.testing.expectEqualStrings("zzzz_beta_999.txt", persisted[0].name);
     }
 }
+
+test "files: a search on a stale IndexCache sees created and deleted files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/zzzz_old_999.txt", .data = "a" });
+    const root = try tmp.dir.realPathFileAlloc(io, "docs", alloc);
+    defer alloc.free(root);
+
+    var cache = try index_cache_mod.IndexCache.init(alloc, io, null);
+    defer cache.deinit();
+    cache.inner.ttl_ms = -1; // always stale
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(usize, 1), (try cache.search(a, &.{root}, 4, "zzzz_old_999", 10, false)).len);
+
+    try tmp.dir.deleteFile(io, "docs/zzzz_old_999.txt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/zzzz_new_999.txt", .data = "b" });
+    try std.testing.expectEqual(@as(usize, 1), (try cache.search(a, &.{root}, 4, "zzzz_new_999", 10, false)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try cache.search(a, &.{root}, 4, "zzzz_old_999", 10, false)).len);
+}
+
+test "files: several words match a name in any order and whatever is between them" {
+    var idx = core.Index.init(alloc);
+    defer idx.deinit();
+    try idx.addFile("/h/my-yearly-report.pdf", 1, 0);
+    try idx.addFile("/h/my.txt", 1, 0);
+    for ([_][]const u8{ "my report", "report my" }) |query| {
+        const hits = try idx.search(alloc, query, 10);
+        defer alloc.free(hits);
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("my-yearly-report.pdf", hits[0].name);
+    }
+}

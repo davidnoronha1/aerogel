@@ -22,6 +22,7 @@ test {
     _ = @import("tests/daemon/worker.zig");
     _ = @import("tests/files/builtin_fs.zig");
     _ = @import("tests/files/grants.zig");
+    _ = @import("tests/files/live_index.zig");
     _ = @import("tests/files.zig");
     _ = @import("tests/sqlite_cache.zig");
     _ = @import("tests/installer.zig");

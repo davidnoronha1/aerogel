@@ -81,6 +81,8 @@ pub const LaunchOptions = struct {
     /// overriding `AEROGEL_BROWSER_ARGS` and forwarded when autostarting the
     /// daemon.
     browser_args: ?[]const u8 = null,
+    /// Run the channel hub (hub.zig) in an autostarted daemon.
+    hub: bool = false,
     /// Force standalone mode even if the daemon is running.
     no_daemon: bool = false,
     /// Wait budget (ms) for an autostarted daemon to accept `ping`.
@@ -234,7 +236,9 @@ fn exchange(allocator: std.mem.Allocator, socket_path: []const u8, method: proto
     const line = try protocol.encodeRequest(allocator, method, params);
     defer allocator.free(line);
     try platform.handle.writeAll(fd, line);
-    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, wait));
+    var one = wait;
+    one.only_line = true;
+    return parseReply(allocator, try protocol.readLineFd(allocator, fd, protocol.MAX_MESSAGE_BYTES, one));
 }
 
 /// Send one request to the daemon at the default or overridden socket.
@@ -322,6 +326,25 @@ pub fn hubSend(
     var parsed_val = try std.json.parseFromSlice(std.json.Value, allocator, value_json, .{});
     defer parsed_val.deinit();
     return request(allocator, environ, socket_override, .@"hub.send", .{ .channel = channel, .value = parsed_val.value });
+}
+
+/// Search file names in the daemon's index of `roots`, which it keeps up to date. Fails if
+/// no daemon runs, or one that cannot do this. The result is allocated in `arena`.
+pub fn searchFiles(
+    arena: std.mem.Allocator,
+    socket_path: []const u8,
+    roots: []const []const u8,
+    max_depth: u32,
+    query: []const u8,
+    limit: u32,
+) ![]const protocol.FoundFile {
+    const reply = try exchange(arena, socket_path, .@"files.search", .{
+        .roots = roots,
+        .maxDepth = max_depth,
+        .query = query,
+        .limit = limit,
+    }, .{ .timeout_ms = 2000 });
+    return (reply.value.result orelse return error.SearchFailed).found orelse error.SearchFailed;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +473,8 @@ fn spawnDaemonDetached(
     if (requested.explicit_args or requested.raw_args != null) {
         try argv.append(a, try std.fmt.allocPrint(a, "--browser-args={s}", .{requested.raw_args orelse ""}));
     }
+
+    if (options.hub) try argv.append(a, "--hub");
 
     const path = environ.get("PATH");
     const resolved_bin = platform.process.findProgram(a, io, path, daemon_bin) catch blk: {
@@ -722,6 +747,8 @@ pub const WindowOptions = struct {
     /// overriding `AEROGEL_BROWSER_ARGS` and forwarded when autostarting the
     /// daemon.
     browser_args: ?[]const u8 = null,
+    /// Run the channel hub (hub.zig) in an autostarted daemon.
+    hub: bool = false,
     /// Wait budget (ms) for an autostarted daemon to accept `ping`.
     wait_timeout_ms: u32 = 20_000,
     /// Optional atomic flag checked while opening and waiting for the window.
@@ -775,6 +802,7 @@ fn openAndWait(init: std.process.Init, options: WindowOptions) !WindowExitReason
             .daemon_idle_timeout_ms = options.daemon_idle_timeout_ms,
             .browser_wrapper = options.browser_wrapper,
             .browser_args = options.browser_args,
+            .hub = options.hub,
             .wait_timeout_ms = options.wait_timeout_ms,
             .fallback_standalone = false,
         },

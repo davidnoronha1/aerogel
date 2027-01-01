@@ -32,7 +32,7 @@ One long-lived `aerogel daemon` process owns:
    - Evaluated Zig 0.17.1's `std.Io.Uring` backend, which is not wired into `std.process.Init` by default and depends on kernel `io_uring` being enabled (often disabled in hardened containers); a small explicit `poll()` loop is simpler, portable across Linux kernels, and avoids fiber/runtime overhead.
    - Window opening (`PendingLaunch` state machine in `src-zig/daemon/launch.zig`) uses non-blocking `cdp.sendAsync` callbacks so `Page.navigate` and `PWA.install` never deadlock the single event loop while Chromium fetches HTTP/WebSocket resources from the daemon.
 2. **One Chromium instance** with an isolated profile (`$XDG_DATA_HOME/aerogel/daemon-browser` or `--profile-dir`), launched lazily on the first `launch` request with `--remote-debugging-pipe` and `--no-startup-window`.
-3. **One HTTP server** bound to `127.0.0.1:<port>` (`--port`, else the fixed port 47311, hub on or off, so origins survive restarts; if it is taken, the next 50 and then any port, with a warning). The same port is reserved on `[::1]`, because Chromium resolves `*.localhost` to both with a top-level `Host`-header router (`daemon_router`).
+3. **One HTTP server** bound to `127.0.0.1:<port>` (`--port`, else a port in 20000–29999 derived from the profile directory, so origins survive restarts; if it is taken, the next 50 and then any port, with a warning). The same port is reserved on `[::1]`, because Chromium resolves `*.localhost` to both with a top-level `Host`-header router (`daemon_router`).
    - Each app gets its own `BridgeHttpServer` that does not listen (`.listen = false`) and hands upgraded WebSockets to the event loop (`.ws_handoff`), with the standard static file server, reusing HTML shim injection, manifest rewriting, mtime-keyed gzip caching (4 MB bounded cap; flate window and ~224 KB `Compress` struct are heap-allocated off-stack), CSP headers, and `isPathAllowed`.
 4. **Per-app native modules, file grants & Landlock worker threads** (explicit 512 KB stack; `std_options.signal_stack_size = null` removes Zig's 256 KB `.tdata` TLS block per thread):
    - Loaded lazily via `dlopen` (`NativeCapability.load`) the first time an app is launched.
@@ -79,6 +79,7 @@ The messages of `src-zig/protocol/message.zig`, one per line over the Unix domai
 | `launch` | `{"configPath":"...","appDir":"...","variant":"...","argv":["..."],"cwd":"...","env":{...},"instanceKey":"...","files":[{"path":"/abs/file.pdf","read":true,"write":false}]}` | `{"appId":"...","origin":"...","url":"...","targetId":"...","reused":false,"windowIdentity":"chrome-<id>-Default"}` |
 | `window` | `{"url":"http://localhost:PORT/path"}` | `{"targetId":"..."}` (the connection stays open; the event `closed` ends it) |
 | `close` | `{"targetId":"..."}` | `{}` |
+| `files.search` | `{"roots":["/home/me"],"maxDepth":10,"query":"...","limit":50}` | `{"found":[{"path":"...","size":1,"mtimeMs":1,"kind":"text"}]}`. Runs on the worker ([file_search.zig](../src-zig/daemon/file_search.zig)). The first search of the same roots and depth walks them; later ones follow changes |
 | `shutdown` | `{}` | `{}` |
 
 A launcher that meets a daemon from before this format reports `DaemonVersionMismatch`; end that daemon process and launch again.
@@ -114,6 +115,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 - **Tracking**: `Target.targetDestroyed` and `Target.detachedFromTarget` remove targets from the app, revoke that window's launcher-granted file scope (`FileGrants.revokeScope`), and decrement `IdleTimer.active_windows`.
 - **File grant lifecycle**: grants are per-app and isolated by origin. Launcher-argument grants belong to a fresh non-zero scope owned by the requesting window; reusing a window for another launch revokes the old scope and installs the new one before injecting the payload. Removing a target revokes its window scope; every remaining grant (including app-wide grants created by native `grant_file` callbacks, which use scope `0`) is revoked when the app unloads or the daemon exits. A failed launch revokes its not-yet-transferred scope; a pending scope is transferred to the target entry only when the target is fully created.
 - **Native module retention**: configured per app via `"unloadOnClose"` in `aerogel.cfg.json` (default `false` — keep warm until daemon exit, because `dlclose` is unsafe for some native libraries such as GStreamer). When `true`, the daemon drains in-flight HTTP refs, stops the worker thread, tears down the bridge/sub-server, frees the app's `FileGrants` registry (dropping all its grants), and calls `dlclose` when the app's last window closes.
+- **Channel hub**: `--hub` also listens on `127.0.0.1:47311` (`--hub-port`), so that browser extensions can exchange JSON with desktop tools over `/_hub/<channel>` ([hub.zig](../src-zig/daemon/hub.zig)). Apps keep their own port and origins. An app that needs it sets `.hub = true` in its window options, which adds the flag when it starts the daemon. A daemon already running without it is left as it is.
 - **Idle exit**: `--idle-timeout <ms>` (default `300000` = 5 min; `0` disables). When no windows are open for the full timeout, the daemon sends `Browser.close`, waits briefly (falling back to SIGTERM/SIGKILL), stops the HTTP server, unlinks `daemon.sock`, and exits `0`.
 - **Chromium crash recovery**: EOF on the CDP pipe marks `browserAlive = false`, clears tracked targets, unloads `unloadOnClose` apps, and restarts the idle clock. The next `launch` request respawns Chromium and re-attaches automatically.
 
@@ -125,7 +127,7 @@ The `window` command opens a plain app window of the daemon's running Chromium f
 
 ```bash
 # Start daemon manually (normally autostarted by launchers)
-aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>]
+aerogel daemon [--socket <path>] [--port <port>] [--idle-timeout <ms>] [--profile-dir <dir>] [--browser <path>] [--browser-wrapper <cmd>] [--browser-args <str>] [--hub] [--hub-port <port>] [--hub-origin <origins>] [--hub-token <token>]
 
 # Inspect / control running daemon
 aerogel daemon ping [--socket <path>]

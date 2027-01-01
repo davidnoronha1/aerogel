@@ -309,7 +309,7 @@ pub const Index = struct {
         }
     }
 
-    /// Fuzzy search favoring prefix > substring > basename subsequence > path subsequence.
+    /// Fuzzy search favoring prefix > substring > every word in the basename > basename subsequence > path subsequence.
     pub fn search(self: *const Index, allocator: Allocator, query: []const u8, limit: usize) ![]const IndexEntry {
         const cap = if (limit == 0) 50 else @min(limit, 500);
         const Scored = struct { entry: IndexEntry, score: u16 };
@@ -345,6 +345,7 @@ pub const Index = struct {
 fn fuzzyScore(name: []const u8, path: []const u8, query: []const u8) u16 {
     if (startsWithIgnoreCase(name, query)) return 1000;
     if (containsIgnoreCase(name, query)) return 800;
+    if (containsWords(name, query)) return 700;
     if (subsequenceScore(name, query)) |s| return 400 + s;
     if (containsIgnoreCase(path, query)) return 300;
     if (subsequenceScore(path, query)) |s| return 100 + s;
@@ -383,6 +384,16 @@ fn subsequenceScore(haystack: []const u8, needle: []const u8) ?u16 {
 fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len > haystack.len) return false;
     return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+/// Whether `query` is several words that are all in `haystack`: "my report" in "my-report.pdf".
+fn containsWords(haystack: []const u8, query: []const u8) bool {
+    var words = std.mem.tokenizeScalar(u8, query, ' ');
+    var count: usize = 0;
+    while (words.next()) |word| : (count += 1) {
+        if (!containsIgnoreCase(haystack, word)) return false;
+    }
+    return count > 1;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
