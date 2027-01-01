@@ -222,12 +222,20 @@ console.log(node.children[0].name);   // "src"
 
 Comprehensive guides and specifications:
 
+- **[Developer Guide](docs/dev.md)**: The whole API in one place, from config and capabilities to the page API, files, desktop windows, the daemon and the channel hub, with examples from minidesktop.
 - **[Shared Daemon Mode](docs/daemon.md)**: Run many microapp windows inside one warm host + shared Chromium instance with per-app origins, lazy native loading, Landlock worker threads, and `aerogel.client.launch`.
 - **[Front-End-Only Web Apps (`aerogel app`)](docs/web_app.md)**: Serve a plain web folder in a window or install it and open a file in it, with no bridge, shim or secret.
 - **[Creating a New Microapp](docs/new_microapp.md)**: End-to-end tutorial covering project setup, `aerogel.cfg.json`, schema definition, native compilation (Zig, CMake, Meson), and frontend integration.
 - **[Using Aerogel as a Zig Library](docs/library.md)**: Consume `aerogel` as a Zig package dependency, attach middleware to `BridgeHttpServer`, and package/install custom host executables.
 - **[C Interface & Arena Memory Model](docs/c_interface.md)**: In-depth technical specification of the flat arena allocator, the `AEROGEL_MESSAGE` macros, wire types, and export dispatchers.
 - **[Bridge & Dataplane Architecture](docs/bridge.md)**: Specification of the binary WebSocket dataplane, 8-byte framing format, token authentication, and security sandbox policies.
+- **[File Grants (`/_aerogel/file/<token>`)](docs/files.md)**: Capability tokens for streaming large local files in both directions, with byte ranges, atomic saves and strong ETags.
+- **[Built-in Filesystem Functions (`builtinFs`)](docs/builtin_fs.md)**: Read and save files from an app without writing a native library. Off by default.
+- **[Desktop Windows on Wayland](docs/desktop.md)**: Widgets, fixed-size dialogs and popouts with `app.runDesktopWindow`.
+- **[md-layer-proxy](wlproxy/README.md)** and its **[design notes](docs/layer-proxy-design.md)**: Showing Chromium windows as Wayland layer-shell panels (Linux only).
+- **[Progressive Web Apps & Window Controls Overlay](PWA.md)**: PWA installation, custom title bars, and OS shortcuts.
+- **[Platform Layer](docs/platform.md)**: Where OS-specific code lives, and how to keep other targets compiling.
+- **[Manifest](MANIFEST.md)**: Every Linux kernel interface, library, tool and path aerogel depends on.
 
 ---
 
@@ -244,7 +252,7 @@ Comprehensive guides and specifications:
 
 ## Prerequisites
 
-- **[Zig](https://ziglang.org/)**: `0.14.0+`
+- **[Zig](https://ziglang.org/)**: `0.17` (at least `0.17.0-dev.1893`, from `build.zig.zon`)
 - **[Bun](https://bun.sh/)** or **Node.js**: For frontend asset bundling
 - **[UPX](https://github.com/upx/upx)** *(optional)*: For binary compression
 
@@ -278,12 +286,18 @@ make -C diskspace package
 
 ### 3. Run in Development Mode
 
+Clone with `--recurse-submodules`, or run `git submodule update --init`: `diskspace/` and `gsnode/` are submodules.
+
+
 ```bash
 # Run Aerogel with live frontend reload (standalone mode)
 ./zig-out/bin/aerogel --config diskspace/aerogel.cfg.json
 
 # Or launch via the shared daemon (autostarts on demand, exits when idle)
 ./zig-out/bin/aerogel launch --config demos/bridge_demo/aerogel.cfg.json -- file.txt
+
+# Start the shared daemon yourself, with the channel hub also listening on port 47311
+./zig-out/bin/aerogel daemon --hub
 ```
 
 ---
@@ -293,17 +307,24 @@ make -C diskspace package
 ```text
 aerogel/
 ├── src-zig/              # Aerogel host runtime & tool written in Zig
-│   ├── main.zig          # CLI entry point (delegates runtime to app.zig)
+│   ├── main.zig          # CLI entry point: standalone, `daemon`, `launch`, `app` (delegates runtime to app.zig)
 │   ├── lib.zig           # Public library API (`@import("aerogel")`)
 │   ├── app.zig           # App lifecycle, package detection, middleware hooks, installer wiring
 │   ├── config.zig        # Configuration parser, variant merger, and permissions validator
-│   ├── package.zig       # Self-extracting archive reader and single-binary unpacker
-│   ├── tool.zig          # Unified CLI: package / inspect / unpack / types (TypeScript codegen)
-│   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, and blob server
-│   ├── browser/          # CDP browser launcher and JS API shim generation
-│   ├── server/           # Embedded streaming HTTP file server with strict origin guards
-│   ├── net/              # Raw HTTP, WebSocket, and platform socket abstractions
+│   ├── capability.zig    # Native features a program compiles in and hands to `App.init`
+│   ├── desktop.zig       # Localhost app windows through the daemon (widgets, dialogs; docs/desktop.md)
+│   ├── web_app.zig       # `aerogel app`: front-end-only web apps
+│   ├── tool.zig          # `aerogel-tool`: package / inspect / unpack / types
+│   ├── packager/         # Build, inspect and unpack self-extracting packages; TypeScript codegen
+│   ├── daemon/           # Shared daemon: control socket, launch, windows, idle exit, channel hub
+│   ├── bridge/           # Binary WebSocket bridge, function gatekeeper, channels, and blob server
+│   ├── browser/          # Browser launch flags, JS API shim, wrapper and singleton handling
+│   ├── protocol/         # CDP, PWA, layer-proxy and the shared JSON message format
+│   ├── files/            # File grants, built-in filesystem functions, previews
+│   ├── server/           # Embedded streaming HTTP server and event loop
+│   ├── net/              # Loopback sockets and WebSocket framing
 │   ├── security/         # Sandbox config (Landlock backend lives in platform/)
+│   ├── util/             # Logging, MIME, compression, caching, paths, SQLite
 │   └── platform/         # The only OS-specific code: fs, ipc, event, process, dynlib, sandbox… (docs/platform.md)
 ├── wlproxy/              # md-layer-proxy: Chromium windows as Wayland panels (Linux only)
 ├── runtime/              # Zero-copy ABI headers and client-side bridge runtime
@@ -312,8 +333,10 @@ aerogel/
 │   ├── aerogel_export.h  # RPC export dispatcher macros (C)
 │   └── aerogel.js        # JavaScript runtime with JIT accessor compiler and frame decoder
 ├── ui/                   # @aerogel/ui: Preact components and design tokens for microapp frontends
-├── diskspace/            # DiskSpace microapp (Preact Canvas + C libarchive engine)
-├── gsnode/               # GSNode microapp (ReactFlow + C GStreamer engine)
+├── docs/                 # Guides and specifications (see Documentation above)
+├── tests/                # Zig and shell tests (`zig build test`)
+├── diskspace/            # Submodule: DiskSpace microapp (Preact Canvas + C libarchive engine)
+├── gsnode/               # Submodule: GSNode microapp (ReactFlow + C GStreamer engine)
 └── demos/
     ├── bridge_demo/      # Minimal pure-Zig microapp (TypedBridgeClient demo)
     └── install_demo/     # Installer and PWA desktop shortcut demo
